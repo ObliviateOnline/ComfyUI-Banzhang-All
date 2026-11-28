@@ -64,6 +64,15 @@ Note: model weights carry their own license — the MiniMax H3 Community License
 
 ## Changelog
 
+### 2026-11-28
+
+- New: **Plato's Key** text-encoder projection — projects a small native CLIP into H3's 5120-dim space; the result plugs straight into H3's CLIP input.
+- New: **H3 character swap** all-in-one node and legacy-audio node.
+- New: **MOGE chunked** depth estimation and a route-split node.
+- Improved: face restoration can take an upstream H3 AV latent; the fixed output is re-encoded and repacked into an AV latent for direct second-pass input (no extra encoding when not connected).
+- Improved: face crop mode auto-detects camera motion (static / pan / zoom) per shot; pause-and-confirm state is respected.
+- Updated: producer H3 templates, SLA attention patch, selflift memory handling.
+
 ### 2026-11-23
 
 - New: **Depth Pro 2** all-in-one node — image/video to depth map, metric depth, colored preview and optional point cloud export.
@@ -186,6 +195,15 @@ Please open a GitHub Issue and include your ComfyUI version plus the last lines 
 注意：模型权重有独立许可，MiniMax H3 Community License 含地域与营收门槛等限制，商用前请自行确认；`NOTICE.md` 所列第三方组件（尤其 `_h3mc/`，GPLv3）也不在可授权范围内，仍须遵守各自许可。
 
 ## 更新日志
+
+### 2026-11-28
+
+- 新增：**Plato's Key** 文本编码器投影 —— 把原生加载的小编码器投进 H3 的 5120 维空间，输出可直接接 H3 的 CLIP。
+- 新增：**H3 角色替换**一体机节点、旧版音频节点。
+- 新增：**MOGE 分块**深度估计、路由拆分节点。
+- 改进：人脸修复可接一采／上游的 H3 AV 潜空间；修好脸的画面重新编码并与原音频打包成 AV 潜空间，可直接连二采；不接时零额外编码开销。
+- 改进：人脸裁剪模式按每个镜头内的人脸位移与缩放自动择优（静止／平移／推拉）；暂停确认阶段修改的勾选状态以确认结果为准。
+- 更新：制片中枢 H3 模板、SLA 注意力补丁、SelfLift 显存处理。
 
 ### 2026-11-23
 
