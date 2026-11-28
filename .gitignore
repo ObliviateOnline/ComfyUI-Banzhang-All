@@ -13,6 +13,7 @@ __pycache__/
 # ===== 运行时产物：每次运行都会变，进存档只会污染 diff =====
 /caches/
 /ui-preview/
+hotreload_config.json
 
 # ===== 自测脚本的中间产物 =====
 # 用例会把源码剥掉 import 后落盘成临时模块再动态 import，跑完自删；

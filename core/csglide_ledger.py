@@ -36,6 +36,32 @@ def video_latent_t(frame_count):
     return ((frame_count - FRAME_BASE) // FRAME_GRID) * 5 + 2
 
 
+AUDIO_LATENT_FPS = 40   # 音频潜空间格率：1 格 = 800 样本 @32kHz = 25ms
+
+
+def audio_latent_t(frame_count):
+    """画面帧数 → 音频潜空间格数（**单段**口径，与存量档案逐值一致）。
+
+    比例是常量 40/24 = 5/3，与画布宽高无关。不要再用「音频总格数 / 画面总帧数」
+    反推比例：那个总格数本身就是本函数取整出来的，反推等于拿被污染的值当尺子，
+    误差会二次传播（banzhang_h3_pin.pin_extent_T 20261123 前就是这么算的）。
+
+    5/3 不是整数，单段边界必然有 ±1/3 格量化差 —— 这个差**不允许跨段累积**，
+    多段拼接 / 裁头尾一律走 audio_span()。
+    """
+    return int(round(int(frame_count) * AUDIO_LATENT_FPS / float(FPS)))
+
+
+def audio_span(from_frames, to_frames):
+    """画面区间 [from, to) 对应的音频格数 —— 拼接与裁头尾的唯一换算口。
+
+    每段各自取整再相加会漂移：8 段 ×107 帧 = 1424 格，精确值 1426.67，按累积
+    帧数取整应是 1427 —— 差 2.67 格 = 66.7ms。表现就是接缝一个脉冲 + 越往后
+    音画越不同步。先累积再取整，误差不跨段传递：总长永远对齐，单段边界最多差 1 格。
+    """
+    return max(0, audio_latent_t(to_frames) - audio_latent_t(from_frames))
+
+
 @dataclass(frozen=True)
 class FrameSpec:
     """一段的帧账：gross = 模型实际生成，net = 进整片的净长。"""

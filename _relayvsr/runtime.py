@@ -66,39 +66,71 @@ class RelayVSREngine:
         self.loaded = False
 
     # ---------------------------------------------------------------- 装配
-    def load(self):
-        """把整套权重装进显存后常驻。
+    def _should_offload_wan(self):
+        """空闲显存不足以同时常驻 Wan+Flash 权重并留出推理余量时，自动开启 Wan 逐块搬运。"""
+        if self.device.type != "cuda" or not torch.cuda.is_available():
+            return False
+        try:
+            free_bytes, _ = torch.cuda.mem_get_info(self.device)
+            weight_bytes = self.bundle.wan_path.stat().st_size + self.bundle.flash_path.stat().st_size
+            # 预留 4.5 GiB 给 KV 缓存、局部注意力与中间激活；放不下就自动把 Wan 30 层放 CPU。
+            return free_bytes < weight_bytes + int(4.5 * (1024 ** 3))
+        except Exception:
+            return False
 
-        不做「逐块从内存搬运」的降级路径：显存真装不下时只会变得更慢
-        （Windows 的 WDDM 不抛 OOM，而是把溢出挪到共享内存，表现为显存不涨、
-        速度掉一个数量级），不如直接让显存不足暴露出来，改用更小的权重包
-        （_W4A8）或更大的空间分块。
-        """
+    def load(self):
+        """装配权重：显存充裕时全常驻 GPU；显存吃紧时自动把 Wan 30 层放 CPU 逐块搬运。"""
         wan_config = checkpoint_config(self.bundle.wan_path, "wan", self.geometry.scale)
         flash_config = checkpoint_config(self.bundle.flash_path, "flash", self.geometry.scale)
         validate_configs(wan_config, flash_config, self.geometry.scale)
+
+        wan_offload = self._should_offload_wan()
+        block_device = torch.device("cpu") if wan_offload else self.device
+        if wan_offload:
+            print("💡 [班长 RelayVSR] 检测到空闲显存紧张 → 自动启用 Wan 逐块搬运省显存模式（Flash 仍常驻 GPU）")
 
         with safe_open(str(self.bundle.wan_path), framework="pt", device="cpu") as handle:
             wan = Checkpoint(handle)
             pre_weights = load_wan_pre(wan, self.device, self.dtype)
             self.wan_pre = WanPre(pre_weights, wan_config, self.geometry, self.dtype)
             self.temb, self.modulation, self.context = self.wan_pre.conditioning()
+            # 固定 prompt/timestep 嵌入已算完，释放一次性权重避免白占显存。
+            for unused in ("text1_w", "text1_b", "text2_w", "text2_b",
+                           "time1_w", "time1_b", "time2_w", "time2_b", "timep_w", "timep_b", "prompt"):
+                pre_weights.pop(unused, None)
             self.latent_channels = int(pre_weights["patch_w"].shape[1])
             eps = self.wan_pre.eps
 
             num_layers = int(wan_config.get("num_layers", 30))
             blocks, cross_kv = [], []
             for index in range(num_layers):
-                block = load_wan_block(wan, index, self.device, self.dtype)
+                block = load_wan_block(wan, index, block_device, self.dtype)
+                ck_w = block.pop("ck_w").to(self.device)
+                ck_b = block.pop("ck_b").to(self.device)
+                ckn = block.pop("ckn").to(self.device)
+                cv_w = block.pop("cv_w").to(self.device)
+                cv_b = block.pop("cv_b").to(self.device)
                 key = rms_norm(
-                    F.linear(self.context, block["ck_w"], block["ck_b"]), block["ckn"], eps
+                    F.linear(self.context, ck_w, ck_b), ckn, eps
                 ).view(-1, self.wan_pre.num_heads, self.wan_pre.head_dim)
-                value = F.linear(self.context, block["cv_w"], block["cv_b"]).view(
+                value = F.linear(self.context, cv_w, cv_b).view(
                     -1, self.wan_pre.num_heads, self.wan_pre.head_dim
                 )
+                del ck_w, ck_b, ckn, cv_w, cv_b
                 cross_kv.append((key, value))
+                if wan_offload:
+                    # 非量化普通 CPU 张量 pin_memory，加速 PCIe 异步搬运；sst 已在 mod_vectors 里。
+                    for k, v in list(block.items()):
+                        if type(v) is torch.Tensor and v.device.type == "cpu":
+                            try:
+                                block[k] = v.pin_memory()
+                            except Exception:
+                                pass
                 blocks.append(block)
             post_weights = load_wan_post(wan, self.device, self.dtype)
+
+        # context 已全部烘焙进 cross_kv，不再占用显存。
+        self.context = None
 
         with safe_open(str(self.bundle.flash_path), framework="pt", device="cpu") as handle:
             flash = Checkpoint(handle)
@@ -133,7 +165,11 @@ class RelayVSREngine:
             self.dtype,
             self.device,
             self.attn_fn,
+            offload=wan_offload,
         )
+        if wan_offload:
+            for block in blocks:
+                block.pop("sst", None)
         self.flash_pre = FlashPre(flash_pre_weights, flash_config, self.geometry)
         self.flash = FlashTransformer(
             flash_blocks, flash_post_weights, flash_config, self.geometry, self.flash_rope,
@@ -287,6 +323,7 @@ class RelayVSREngine:
                     if first_window or offset > 0:
                         yield self._postprocess(prediction, target)
                 first_window = False
+                del conditions
                 start, start_condition = window[-1], end_condition
                 if len(window) < chunk_len:
                     return

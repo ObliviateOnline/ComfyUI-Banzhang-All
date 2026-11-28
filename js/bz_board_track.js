@@ -37,6 +37,8 @@ export function mountBoardLane(opts) {
   const lane = box.querySelector(".bzsb-lane");
   const hint = box.querySelector(".bzsb-hint");
   const errEl = box.querySelector(".bzsb-err");
+  /* 阻止分镜轨内的点击/删锚穿透到外层时间轴触发红指针拖动。 */
+  box.addEventListener("pointerdown", (e) => e.stopPropagation());
 
   let entries = [], film = null, subName = "", unsub = null;
   /* loaded = 本工程的锚表**成功**从后端读回来过。整表覆写口径下它是唯一的
@@ -136,9 +138,16 @@ export function mountBoardLane(opts) {
     hint.style.display = entries.length ? "none" : "";
     const ctx = {
       pxOf, fmt, imgUrl, fullUrl, ppf, clampAt, frameAtClientX, save, visLeft,
-      del: (ent) => entries.splice(entries.indexOf(ent), 1),
+      del: (ent) => {
+        const i = entries.indexOf(ent);
+        if (i >= 0) entries.splice(i, 1);
+      },
     };
-    entries.forEach((ent) => lane.appendChild(anchorEl(ent, ctx)));
+    const tot = totalOf();
+    entries.forEach((ent) => {
+      if (tot > 0 && Number(ent && ent.at) >= tot) return;
+      lane.appendChild(anchorEl(ent, ctx));
+    });
   }
 
   /* 错误走轨右上角那行常驻小字（.bzsb-err），不借 hint —— hint 在有锚时会被
@@ -188,8 +197,10 @@ export function mountBoardLane(opts) {
   }
 
   async function onDrop(e) {
+    const isImgFile = (f) => ((f.type || "").startsWith("image/")
+      || /\.(png|jpe?g|webp|gif|bmp)$/i.test(String(f.name || "")));
     const files = Array.from((e.dataTransfer && e.dataTransfer.files) || [])
-      .filter((f) => (f.type || "").startsWith("image/"));
+      .filter(isImgFile);
     if (!files.length || !nameOf()) return;
     e.preventDefault();
     e.stopPropagation();
@@ -203,9 +214,11 @@ export function mountBoardLane(opts) {
     hint.textContent = "正在上传 " + files.length + " 张图…";
     hint.style.display = "";
     try {
+      const uploaded = [];
       for (let i = 0; i < files.length; i++) {
-        entries.push({ file: await upload(files[i]), at: spots[i] });
+        uploaded.push({ file: await upload(files[i]), at: spots[i] });
       }
+      entries.push(...uploaded);
       await save();
     } catch (err) {
       note("拖入失败：" + ((err && err.message) || err));
@@ -267,12 +280,18 @@ export function mountBoardLane(opts) {
     void onDrop(e);
   });
 
+  /* 监听后端 board 广播（删段/重排平移锚点或其他标签页改锚后立即拉取最新锚表）。 */
+  const onBoardEvent = (ev) => {
+    const d = (ev && ev.detail) || {};
+    if (d.type === "board" && d.name && String(d.name) === String(nameOf())) {
+      void loadBoard(d.name);
+    }
+  };
+  api.addEventListener("bz.chain.event", onBoardEvent);
+
   ensureSub();
-  /* 节点被删后 box.isConnected 为假，自然停转，不另设卸载接口。
-     读回没成功时每 6 秒再试一次（轮询本身 1.5 秒一次，别把失败刷成刷屏）：
-     后端那条 GET 恢复后不需要用户再动手，锚自己就回来了。 */
   let lastTry = Date.now();
-  setInterval(() => {
+  const pollTimer = setInterval(() => {
     if (!box.isConnected) return;
     ensureSub();
     if (!loaded && subName && Date.now() - lastTry > 6000) {
@@ -281,7 +300,17 @@ export function mountBoardLane(opts) {
     }
   }, 1500);
 
-  const apiObj = { box, sync: render, refresh: ensureSub };
+  const apiObj = {
+    box,
+    sync: render,
+    refresh: ensureSub,
+    destroy: () => {
+      clearInterval(pollTimer);
+      api.removeEventListener("bz.chain.event", onBoardEvent);
+      if (unsub) { try { unsub(); } catch (_) {} unsub = null; }
+      box.remove();
+    },
+  };
   host.__bzsb = apiObj;
   return apiObj;
 }

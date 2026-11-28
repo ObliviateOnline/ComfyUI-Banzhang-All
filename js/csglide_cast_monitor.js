@@ -989,6 +989,34 @@ export function installMonitor(ui) {
   };
   lanesTools.append(btnRunAll);
 
+  /* 低显存分阶开关（方案3 · 2026-11-26）：同时启用多阶段时，自动把每段拆成
+     「一采 → 清缓存 → 二采 → 清缓存 → 三采 → 卸模型」连续子单再进入下一段，
+     8G/12G 小显存与 32G 内存防 OOM；状态持久化在 node.properties。 */
+  ui.stagedVram = !!(ui.node.properties && ui.node.properties.gcast_staged_vram);
+  const btnStagedVram = el("button", "gcast-btn", "⚡ 低显存分阶");
+  btnStagedVram.type = "button";
+  const paintStagedVram = () => {
+    const on = !!ui.stagedVram;
+    btnStagedVram.classList.toggle("active", on);
+    btnStagedVram.setAttribute("aria-pressed", on ? "true" : "false");
+    btnStagedVram.textContent = on ? "⚡ 低显存分阶：开" : "⚡ 低显存分阶";
+    btnStagedVram.title = on
+      ? "已开启低显存分阶（段1: 1→2→3 → 段2: 1→2→3）：每段按启用阶段自动拆成连续子单，阶段间释放解码帧缓存并在潜空间↔视频阶段间卸载旧模型，防爆显存/内存。"
+      : "点击开启低显存分阶：同时启用多阶段点「运行全部分段」时，每段自动拆成连续子单并在阶段间清缓存/卸模型（8G/12G 卡推荐）。";
+  };
+  btnStagedVram.onclick = (e) => {
+    e.stopPropagation();
+    if (isReallyRendering() || ui._bzRunPreparing) return;
+    ui.stagedVram = !ui.stagedVram;
+    if (ui.node.properties) ui.node.properties.gcast_staged_vram = ui.stagedVram;
+    paintStagedVram();
+    ui.lanesFlash?.(ui.stagedVram
+      ? "已开启「低显存分阶」：运行全部分段时每段自动分阶段执行并清理显存/缓存"
+      : "已关闭「低显存分阶」：按常规单次提交运行启用阶段");
+  };
+  paintStagedVram();
+  lanesTools.append(btnStagedVram);
+
   const btnSaveFilm = el("button", "gcast-btn gcast-export-btn", "⬇ 导出成片");
   btnSaveFilm.type = "button";
   btnSaveFilm.title = "把时间轴上所有段拼成一条完整视频存进档案目录"
@@ -1008,21 +1036,6 @@ export function installMonitor(ui) {
     void ui.pushFilm(btnPushFilm);
   };
   lanesTools.append(btnPushFilm);
-
-  /* 「整片潜空间」推送（20261102 用户定）：原先它是设置面板高级区里的一个
-     勾选框，勾着忘了取消 → 平时每次渲染都白拼一条整片 latent；忘了勾 → 下游
-     拿到空线报错。改成和「推送整片」完全同构的**一次性按钮**：点一下才开、
-     排完立刻关。紧挨着「推送整片」放，因为它们是同一件事的两个出口
-     （一个发 mp4、一个发 latent）。 */
-  const btnPushFilmLatent = el("button", "gcast-btn gcast-export-btn", "🧬 推送整片潜空间");
-  btnPushFilmLatent.type = "button";
-  btnPushFilmLatent.title = "把所有段拼成一条完整潜空间，从「整片潜空间」口送给下游"
-    + "（不重跑一采；下游二采或时间分块重绘仍会采样）";
-  btnPushFilmLatent.onclick = (e) => {
-    e.stopPropagation();
-    void ui.pushFilmLatent(btnPushFilmLatent);
-  };
-  lanesTools.append(btnPushFilmLatent);
 
   /* 历史旧工程切换（20261013 用户定）：点开档案目录里的旧工程，一键切回；
      不是操作记录，是 output/h3_chain 下的工程档案。菜单见 csglide_cast_history.js。 */
@@ -1067,6 +1080,8 @@ export function installMonitor(ui) {
     /* 渲染一开就把裁切剃刀收起来 —— 段块在跑，不能再切。 */
     if (busy && ui.cutMode) { try { setCutMode(false); } catch (e) { /* 尚未就绪 */ } }
     btnRunAll.disabled = !n || busy;
+    btnStagedVram.disabled = busy;
+    paintStagedVram();
     btnRunAll.textContent = n ? `▶ 运行全部分段（${active}/${n}）` : "▶ 运行全部分段";
     btnRunAll.title = !n ? "请先添加一些分段"
       : `按当前阶段开关依次运行 ${active} 段，跳过 ${n - active} 段；接续遵循各段设置。`;
@@ -1081,12 +1096,6 @@ export function installMonitor(ui) {
     btnPushFilm.title = !n ? "请先添加一些分段"
       : "不重跑渲染，把时间轴上的整片直接送到「整片」口连的视频合并节点"
         + "（只加载模型、不采样；视频合并直接采用，不重新编码）";
-    /* 推送整片潜空间同理：渲染中不该排；自己挂牌时也别重复点。它比上面那个
-       更重（要跑一次导演台读全部档案），正式跑之前先把"没段"挡掉。 */
-    btnPushFilmLatent.disabled = !n || busy || btnPushFilmLatent.dataset.busy === "1";
-    btnPushFilmLatent.title = !n ? "请先添加一些分段"
-      : "把所有段拼成一条完整潜空间，从「整片潜空间」口送给下游"
-        + "（不重跑一采；下游二采或时间分块重绘仍会采样）";
     /* 裁切剃刀：没段 / 渲染中都禁用（跟其它编辑按钮一致）。 */
     btnCut.disabled = !n || busy;
     /* 20261107：取消接续按钮的 disabled 也依赖 busy，但通用重绘入口不一定

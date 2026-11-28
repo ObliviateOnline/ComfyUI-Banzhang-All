@@ -499,28 +499,36 @@ def concat_preview_fast(jobs, out_path: str, seam_frames: int = SEAM_BLEND_FRAME
                       "setpts=PTS-STARTPTS[v%d]" % (i, fps2, skip, i))
         if use_audio:
             # 音轨仍按秒裁（样本级，进位影响不到 1 个采样）；去掉了 -ss，
-            # 起点得自己在 atrim 里补上。
+            # 起点得自己在 atrim 里补上。段间交界加 6ms 微淡入/微淡出（与 PyAV
+            # 兜底路径同口径），消除非零交叉硬切产生的音频爆音/咔哒声。
             a0 = skip / fps2
+            fades = []
+            if i > 0:
+                fades.append("afade=t=in:st=0:d=0.006")
+            if i < len(parsed) - 1 and dur > 0.02:
+                fades.append("afade=t=out:st=%.6f:d=0.006" % max(0.0, dur - 0.006))
+            fstr = ("," + ",".join(fades)) if fades else ""
             if dur > 0:
-                fc.append("[%d:a]atrim=start=%.6f:end=%.6f,asetpts=PTS-STARTPTS[a%d]"
-                          % (i, a0, a0 + dur, i))
+                fc.append("[%d:a]atrim=start=%.6f:end=%.6f,asetpts=PTS-STARTPTS%s[a%d]"
+                          % (i, a0, a0 + dur, fstr, i))
             else:
-                fc.append("[%d:a]atrim=start=%.6f,asetpts=PTS-STARTPTS[a%d]"
-                          % (i, a0, i))
+                fc.append("[%d:a]atrim=start=%.6f,asetpts=PTS-STARTPTS%s[a%d]"
+                          % (i, a0, fstr, i))
     nseg = len(parsed)
     fc.append("%sconcat=n=%d:v=1:a=0[catv]"
               % ("".join("[v%d]" % i for i in range(nseg)), nseg))
     if use_audio:
         fc.append("%sconcat=n=%d:v=0:a=1[outa]"
                   % ("".join("[a%d]" % i for i in range(nseg)), nseg))
-    # 接缝平滑：交界前后各 half 帧与「下一帧」按权重混合，把单帧突变摊到几帧里。
-    # split + trim/tpad 得到一条错位一帧的同长流，blend 的 N 只在这些帧上生效；
-    # 输出帧数与原片完全相同，段落档案一个字节都不动。
+    # 接缝平滑：只对真正的续接交界（下一段 skip > 0）做 4 帧混合；
+    # 下一段 skip == 0 代表用户刻意取消接续（unlink 硬切），不做混合避免切口重影。
     juncs, cum = [], 0
-    for _src, _fps, _skip, _take in parsed[:-1]:
+    for idx_j, (_src, _fps, _skip, _take) in enumerate(parsed[:-1]):
         cum += int(_take or 0)
-        juncs.append(cum)
-    do_seam = (seam_frames > 0 and nseg > 1
+        next_skip = int(parsed[idx_j + 1][2] or 0)
+        if next_skip > 0:
+            juncs.append(cum)
+    do_seam = (seam_frames > 0 and len(juncs) > 0
                and all(int(p[3] or 0) > seam_frames for p in parsed))
     if do_seam:
         half = seam_frames // 2

@@ -11,7 +11,7 @@ import comfy.utils
 import folder_paths
 
 from .shotcut import ShotCutDetector
-from .tiling import axis_alphas, axis_tiles, stitch
+from .tiling import StitchPlan, axis_alphas, axis_tiles, stitch
 from .video_io import CODECS, PRESETS, FrameSequenceReader, VideoReader, VideoWriter
 
 
@@ -34,11 +34,15 @@ def reference_count(frame_count, chunk_len):
     return 1 + -(-max(0, frame_count - 1) // max(1, chunk_len - 1))
 
 
-def upscale_chunk(engine, frames, sr_ratio, chunk_len, seed, tiles_y, tiles_x, y_alphas, x_alphas, check):
+def upscale_chunk(
+    engine, frames, sr_ratio, chunk_len, seed, tiles_y, tiles_x, y_alphas, x_alphas, check,
+    stitch_plan=None,
+):
     refs = reference_count(len(frames), chunk_len)
     if len(tiles_y) == 1 and len(tiles_x) == 1:
         return list(engine.restore(frames, seed, sr_ratio, chunk_len, check, max_references=refs))
 
+    plan = stitch_plan if stitch_plan is not None else StitchPlan(tiles_y, tiles_x, y_alphas, x_alphas, sr_ratio)
     tiles = []
     for y0, y1 in tiles_y:
         for x0, x1 in tiles_x:
@@ -48,7 +52,7 @@ def upscale_chunk(engine, frames, sr_ratio, chunk_len, seed, tiles_y, tiles_x, y
 
     outputs = []
     for offset in range(len(frames)):
-        outputs.append(stitch([tile[offset] for tile in tiles], tiles_y, tiles_x, y_alphas, x_alphas, sr_ratio))
+        outputs.append(plan.stitch([tile[offset] for tile in tiles]))
         for tile in tiles:
             tile[offset] = None
     return outputs
@@ -100,6 +104,78 @@ def _shot_blocks(reader, chunk_len, overlap):
         buf, marks, audio = buf[len(buf) - tail:], marks[len(marks) - tail:], []
 
 
+def iter_upscaled_chunks(
+    engine,
+    reader,
+    sr_ratio,
+    chunk_len,
+    seed,
+    chunk_overlap,
+    spatial_grid_cols,
+    spatial_grid_rows,
+    spatial_overlap,
+    check,
+    show_progress=True,
+):
+    """按镜头切块流式超分，逐块 yield (uint8 HWC 帧列表, audio)。
+
+    全链路（视频直出 / 惰性帧流对象 / 图像超分）共用同一套时间块、空间分块与
+    镜头硬切逻辑，保证任何入口都只需 2 个 KV 槽位且不堆整段内存。
+    函数结束（或生成器关闭）时自动关闭 reader。
+    """
+    chunk_len = max(2, int(chunk_len))
+    overlap = min(max(0, int(chunk_overlap)), chunk_len - 1)
+
+    try:
+        blocks = _shot_blocks(reader, chunk_len, overlap)
+        first = next(blocks, None)
+        if first is None or not first[0]:
+            raise ValueError("RelayVSR: 输入视频没有可解码的帧")
+
+        height, width = first[0][0].shape[-2:]
+        tiles_y = axis_tiles(height, spatial_grid_rows, spatial_overlap, engine.geometry.wan_stride)
+        tiles_x = axis_tiles(width, spatial_grid_cols, spatial_overlap, engine.geometry.wan_stride)
+        y_alphas = axis_alphas(tiles_y, sr_ratio)
+        x_alphas = axis_alphas(tiles_x, sr_ratio)
+        plan = (
+            StitchPlan(tiles_y, tiles_x, y_alphas, x_alphas, sr_ratio)
+            if (len(tiles_y) > 1 or len(tiles_x) > 1) else None
+        )
+
+        progress = (
+            comfy.utils.ProgressBar(reader.frame_estimate)
+            if (show_progress and reader.frame_estimate) else None
+        )
+        written = 0
+        pending = None
+
+        for frames, audio, tail in chain((first,), blocks):
+            check()
+            if not frames:
+                yield [], audio
+                continue
+            outputs = upscale_chunk(
+                engine, frames, sr_ratio, chunk_len, seed,
+                tiles_y, tiles_x, y_alphas, x_alphas, check,
+                stitch_plan=plan,
+            )
+            if pending is not None:
+                for index, previous in enumerate(pending):
+                    weight = (index + 0.5) / len(pending)
+                    blended = previous.astype(np.float32) * (1.0 - weight) + outputs[index].astype(np.float32) * weight
+                    outputs[index] = np.clip(blended, 0, 255).round().astype(np.uint8)
+
+            keep = len(outputs) - tail
+            ready = outputs[:keep]
+            pending = outputs[keep:] if tail else None
+            yield ready, audio
+            written += keep
+            if progress is not None:
+                progress.update_absolute(min(written, reader.frame_estimate))
+    finally:
+        reader.close()
+
+
 def stream_upscale(
     engine,
     reader,
@@ -121,63 +197,36 @@ def stream_upscale(
 
     返回 (输出文件路径, 文件名, 子目录)。
     """
-    chunk_len = max(2, int(chunk_len))
-    overlap = min(max(0, int(chunk_overlap)), chunk_len - 1)
-
     writer = None
+    chunks = iter_upscaled_chunks(
+        engine, reader, sr_ratio, chunk_len, seed, chunk_overlap,
+        spatial_grid_cols, spatial_grid_rows, spatial_overlap, check,
+        show_progress=True,
+    )
     try:
-        blocks = _shot_blocks(reader, chunk_len, overlap)
-        first = next(blocks, None)
-        if first is None or not first[0]:
+        for ready, audio in chunks:
+            if writer is None and ready:
+                in_h, in_w = ready[0].shape[0] // sr_ratio, ready[0].shape[1] // sr_ratio
+                out_width, out_height = _output_size(in_w, in_h, sr_ratio, upscale_width)
+                folder, name, counter, subfolder, _ = folder_paths.get_save_image_path(
+                    filename_prefix, folder_paths.get_output_directory(), out_width, out_height
+                )
+                file_name = "{}_{:05}_.{}".format(name, counter, CODECS[codec][1])
+                out_path = os.path.join(folder, file_name)
+                writer = VideoWriter(
+                    out_path, out_width, out_height, reader.fps, codec, crf, preset,
+                    reader.audio_layout, reader.audio_rate,
+                    reader.audio_stream if reader.audio_copy else None,
+                )
+            if writer is not None:
+                writer.write(ready, audio)
+
+        if writer is None:
             raise ValueError("RelayVSR: 输入视频没有可解码的帧")
-
-        height, width = first[0][0].shape[-2:]
-        out_width, out_height = _output_size(width, height, sr_ratio, upscale_width)
-        tiles_y = axis_tiles(height, spatial_grid_rows, spatial_overlap, engine.geometry.wan_stride)
-        tiles_x = axis_tiles(width, spatial_grid_cols, spatial_overlap, engine.geometry.wan_stride)
-        y_alphas = axis_alphas(tiles_y, sr_ratio)
-        x_alphas = axis_alphas(tiles_x, sr_ratio)
-
-        folder, name, counter, subfolder, _ = folder_paths.get_save_image_path(
-            filename_prefix, folder_paths.get_output_directory(), out_width, out_height
-        )
-        file_name = "{}_{:05}_.{}".format(name, counter, CODECS[codec][1])
-        out_path = os.path.join(folder, file_name)
-        writer = VideoWriter(
-            out_path, out_width, out_height, reader.fps, codec, crf, preset,
-            reader.audio_layout, reader.audio_rate,
-            reader.audio_stream if reader.audio_copy else None,
-        )
-
-        progress = comfy.utils.ProgressBar(reader.frame_estimate) if reader.frame_estimate else None
-        written = 0
-        pending = None
-
-        for frames, audio, tail in chain((first,), blocks):
-            check()
-            if not frames:
-                writer.write([], audio)
-                continue
-            outputs = upscale_chunk(
-                engine, frames, sr_ratio, chunk_len, seed, tiles_y, tiles_x, y_alphas, x_alphas, check
-            )
-            if pending is not None:
-                for index, previous in enumerate(pending):
-                    weight = (index + 0.5) / len(pending)
-                    blended = previous.astype(np.float32) * (1.0 - weight) + outputs[index].astype(np.float32) * weight
-                    outputs[index] = np.clip(blended, 0, 255).round().astype(np.uint8)
-
-            keep = len(outputs) - tail
-            writer.write(outputs[:keep], audio)
-            pending = outputs[keep:] if tail else None
-            written += keep
-            if progress is not None:
-                progress.update_absolute(min(written, reader.frame_estimate))
-
         writer.finish()
         writer = None
         return out_path, file_name, subfolder
     finally:
-        reader.close()
+        chunks.close()
         if writer is not None:
             writer.abort()

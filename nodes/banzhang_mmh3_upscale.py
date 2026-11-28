@@ -241,7 +241,8 @@ def normalization(channels):
 
 def zero_module(module):
     for p in module.parameters():
-        p.detach().zero_()
+        if not getattr(p, "is_meta", False):
+            p.detach().zero_()
     return module
 
 
@@ -306,8 +307,10 @@ class TemporalConv(nn.Module):
                                 padding=(padding, 0, 0),
                                 groups=channels)
         self.pwconv = _DWI.Conv3d(channels, channels, kernel_size=1)
-        nn.init.zeros_(self.pwconv.weight)
-        nn.init.zeros_(self.pwconv.bias)
+        if not getattr(self.pwconv.weight, "is_meta", False):
+            nn.init.zeros_(self.pwconv.weight)
+        if self.pwconv.bias is not None and not getattr(self.pwconv.bias, "is_meta", False):
+            nn.init.zeros_(self.pwconv.bias)
 
     def forward(self, x):
         identity = x
@@ -347,7 +350,8 @@ class LatentResizer3D(nn.Module):
         self.norm_out = normalization(channels)
         self.conv_out = _DWI.Conv3d(channels, in_channels, 3, padding=1)
 
-    def forward(self, x, scale=None, target_size=None, enable_chunking=True, chunk=None):
+    def forward(self, x, scale=None, target_size=None, enable_chunking=True, chunk=None,
+                compute_device=None, compute_dtype=None):
         if target_size is not None:
             size = target_size
         elif scale is not None:
@@ -374,9 +378,12 @@ class LatentResizer3D(nn.Module):
         chunk = int(chunk) if chunk else 32
         chunk = max(overlap * 2 + 1, min(chunk, T))
 
-        # 计算设备是权重所在设备；x 允许留在 CPU（流式路径由 _run_upscale 选）。
-        calc_dev = self.conv_in.weight.device
-        calc_dtype = self.conv_in.weight.dtype
+        # 计算设备优先取调用方显式指定或 ModelPatcher 挂载的 self.device；
+        # 动态显存（ModelPatcherDynamic）下原始权重留在 CPU，conv_in.weight.device
+        # 是 cpu，不能拿它决定前向设备，否则整个 3D 卷积会误退到 CPU 上跑。
+        calc_dev = (compute_device if compute_device is not None
+                    else getattr(self, "device", None) or self.conv_in.weight.device)
+        calc_dtype = compute_dtype if compute_dtype is not None else self.conv_in.weight.dtype
         if not enable_chunking or T <= chunk:
             seg = x.to(device=calc_dev, dtype=calc_dtype)
             return self._forward_seg(seg, scale, size).to(device=x.device, dtype=x.dtype)
@@ -426,7 +433,8 @@ class LatentResizer3D(nn.Module):
             if start % (chunk * 4) == 0:
                 gc.collect()
 
-        out_full = out_full / weight_full.clamp(min=1e-8)
+        del x_padded
+        out_full.div_(weight_full.clamp_(min=1e-8))
         return out_full
 
     def _forward_seg(self, x, scale, size):
@@ -469,17 +477,22 @@ MODEL_CACHE_LIMIT = 2
 
 
 def _release_patcher(patcher):
-    """把放大器从 ComfyUI 的显存账本里摘掉，并把权重搬回 CPU。
+    """把放大器从 ComfyUI 的显存账本里摘掉，并确保权重回到 CPU。
 
     不摘的话 ComfyUI 会一直以为它还占着那份显存 —— 账本对不上，该腾的时候不腾，
     最后变成「放大器早就不用了，扩散模型却加载不进来」。
     """
     comfy.model_management.unload_model_and_clones(
         patcher, unload_additional_models=False)
+    # 权重原本即留在 CPU（DynamicVRAM 按需换入 VBAR，普通模式由 patcher 搬移）；
+    # unload/detach 完成后兜底确认无残留参数滞留 GPU，防止显存泄漏。
     if not patcher.is_dynamic():
-        # 动态显存模式下权重由 vbar 托管，参数可能已被替换成 vbar 张量，不能自己搬；
-        # 只有普通模式才需要手动搬回 CPU。
         patcher.model.to("cpu")
+    else:
+        if any((not getattr(p, "is_meta", False)) and p.device.type != "cpu"
+               for p in patcher.model.parameters()):
+            patcher.model.to("cpu")
+    patcher.model.device = torch.device("cpu")
 
 
 def _cache_put(key, patcher):
@@ -615,7 +628,7 @@ def _detect_arch(sd):
                 break
     else:
         cfg["temporal_every"] = 0
-    cfg["attn"] = False
+    cfg["attn"] = any(k.endswith(".proj_out.weight") for k in sd.keys())
     return cfg
 
 
@@ -684,45 +697,39 @@ def load_model(name, device):
         raise FileNotFoundError(f"模型文件未找到：{name}") from e
     raw_sd = _load_raw_sd(path)
     up_sd = _extract_upscaler_sd(raw_sd)
+    del raw_sd
     native = _sd_native_dtype(up_sd)
     # 混合精度 ckpt 一个字节都不能统一 cast（见 _is_mixed_dtype），保持原生；
     # 单一精度的才按 ComfyUI 全局策略降精度省显存。
     mixed = _is_mixed_dtype(up_sd)
-    dtype = native if mixed else _resolve_compute_dtype(native, device)
+    compute_dtype = _resolve_compute_dtype(native, device)
+    dtype = native if mixed else compute_dtype
     cfg = _detect_arch(up_sd)
-    # 实例化前先腾一次：权重 1GB 级，跟扩散模型抢地方时容易在 .to(device) 这步就炸。
-    # 之后交给 ModelPatcher / load_models_gpu 按账本管理。
-    # （注意别用 free_memory(0, dev)：实测它什么都不卸 —— memory_to_free = 0 - 空闲 < 0，
-    #   判据不成立，只做 soft_empty_cache。必须传真实需求量才会真的腾。）
-    if device.type == "cuda":
-        comfy.model_management.free_memory(
-            int(sum(v.numel() * dtype.itemsize for v in up_sd.values()) * 2), device)
-    model = LatentResizer3D(
-        in_channels=cfg["in_channels"], in_blocks=cfg["in_blocks"], out_blocks=cfg["out_blocks"],
-        channels=cfg["channels"], dropout=cfg["dropout"], attn=cfg["attn"],
-        temporal_every=cfg["temporal_every"], temporal_kernel=cfg["temporal_kernel"],
-    )
-    model.load_state_dict(up_sd, strict=True)
-    # 权重已进模型，原始 state_dict（可达 1GB+）不再常驻
-    del raw_sd, up_sd
+    if not mixed:
+        # 在 CPU 上按需原地转换单精度权重，不保留旧 state_dict 副本
+        for k in list(up_sd.keys()):
+            v = up_sd[k]
+            if v.is_floating_point() and v.dtype != dtype:
+                up_sd[k] = v.to(dtype=dtype)
+    # 在 meta 设备上建空骨架 + assign=True 直接接管 CPU 张量：
+    # 避免先分配 ~2.6GB 的 FP32 临时空权重再拷贝（RAM 峰值立省一半以上），
+    # 同时保留混合精度 ckpt 每个张量各自的 dtype。
+    with torch.device("meta"):
+        model = LatentResizer3D(
+            in_channels=cfg["in_channels"], in_blocks=cfg["in_blocks"], out_blocks=cfg["out_blocks"],
+            channels=cfg["channels"], dropout=cfg["dropout"], attn=cfg["attn"],
+            temporal_every=cfg["temporal_every"], temporal_kernel=cfg["temporal_kernel"],
+        )
+    model.load_state_dict(up_sd, strict=True, assign=True)
+    del up_sd
     gc.collect()
-    model = model.to(device, dtype).eval().requires_grad_(False)
-    # 包进 ComfyUI 的账本：size 给准确值，ComfyUI 才知道它占多大、该为它腾多少。
-    #
-    # 用 CoreModelPatcher 而不是直接写死 ModelPatcherDynamic：
-    #   · 本次启动启用了 DynamicVRAM（aimdo 初始化成功）→ 它就是动态版，放大器
-    #     权重按层换入换出，这是小显存扛住大画布的关键；
-    #   · 没启用（--disable-dynamic-vram / 不支持的 GPU / 运行期被关）→ 它就是普通版，
-    #     自动降级成整体常驻，**不会崩**。
-    # 必须走属性访问（comfy.model_patcher.CoreModelPatcher）而不是 from-import：
-    # CoreModelPatcher 这个模块级名字会在启动后被重新绑定，from-import 会拿到旧值。
-    #
-    # 前提：放大器的层已全部换成 comfy.ops 的等价物（见 _DWI），否则动态版也管不了
-    # 它们 —— 原生 nn.Conv3d 没有 comfy_cast_weights 标记，会被整体常驻在显存里。
-    #
-    # load_device 必须**带编号**（cuda:0，而不是 cuda）：动态显存路径用
-    # load_device.index 去 aimdo 取设备上下文，而 torch.device("cuda") 的 index 是 None，
-    # 一进来就 int(None) 崩溃（放大器根本加载不起来）。用 ComfyUI 自己的取法补上编号。
+    # 关键：保持原始权重在 CPU（offload_device），绝不在包 CoreModelPatcher 之前
+    # .to(device)！否则 DynamicVRAM（ModelPatcherDynamic）下权重会永久钉死在 GPU，
+    # 卸载释放不了且与 VBAR / CPU Pinned HostBuffer 多重占坑。
+    # 实际搬上 GPU 由 _run_upscale 里的 load_models_gpu([patcher]) 统一按账本管理。
+    model.eval().requires_grad_(False)
+    model.device = torch.device("cpu")
+    model._bz_compute_dtype = compute_dtype
     load_dev = device
     if load_dev.type == "cuda" and load_dev.index is None:
         load_dev = comfy.model_management.get_torch_device()
@@ -730,15 +737,15 @@ def load_model(name, device):
         model, load_device=load_dev, offload_device=torch.device("cpu"),
         size=sum(p.numel() * p.element_size() for p in model.parameters()))
     _cache_put(cache_key, patcher)
-    print(f"[H3放大] 已加载放大模型：{name} | 计算精度：{dtype}"
+    print(f"[H3放大] 已加载放大模型：{name} | 计算精度：{compute_dtype}"
           f"（权重原生 {native}"
-          f"{'｜混合精度 ckpt，保持原生不统一 cast' if mixed else '，已按 ComfyUI 全局精度策略对齐'}）| "
+          f"{'｜混合精度 ckpt，保持各张量原生精度' if mixed else '，已按 ComfyUI 全局精度策略对齐'}）| "
           f"参数量：{sum(p.numel() for p in model.parameters()):,} | "
-          f"显存托管：{'动态（按层换入换出）' if patcher.is_dynamic() else '普通（整体常驻）'}")
+          f"显存托管：{'动态（按层换入换出，权重常驻 CPU）' if patcher.is_dynamic() else '普通（按需进出显存）'}")
     return patcher
 
 
-def _run_upscale(video, param):
+def _run_upscale(video, param, out_device=None):
     """内置执行 3D 放大（只放大视频，返回放大后的 video tensor）。"""
     model_name = param["model_name"]
     if model_name.startswith('('):
@@ -821,33 +828,24 @@ def _run_upscale(video, param):
     patcher = load_model(model_name, dev)
     # 经 ComfyUI 账本加载：显存放得下就原地放（不惊动别的模型），放不下时由
     # ComfyUI 按真实体积挑该卸的卸 —— 比手工 free_memory 估得准。
-    # force_full_load 必须开：放大器不是 diffusion model，一旦被切成部分加载，
-    # 前向会逐层搬权重，慢到不可接受（就是「运行极慢」那个坑的真正来源）。
-    comfy.model_management.load_models_gpu([patcher], force_full_load=True)
+    # 动态显存模式交由 VBAR 按层换入换出；普通模式保持 force_full_load 避免逐层慢搬。
+    comfy.model_management.load_models_gpu(
+        [patcher], force_full_load=(not patcher.is_dynamic()))
     model = patcher.model
     # 按已解析的计算精度跑（见 _resolve_compute_dtype）
-    compute_dtype = next(model.parameters()).dtype
+    compute_dtype = getattr(model, "_bz_compute_dtype", None) or next(model.parameters()).dtype
+    calc_dev = patcher.load_device if dev.type == "cuda" else dev
     if dev.type == "cuda":
-        # 峰值 ≈ 输入 + 输出 + 权重：放大器内部虽有自动时间分块（3D 卷积按块跑），
-        # 但输入/输出两张整条 latent 是常驻的，长片大倍数下这一步仍可能是全链路最高点。
-        # 估一次并在不够时把可操作的退路直接打给用户，而不是让他等一场 OOM。
-        # C3：整条输入 / 输出 latent 留在内存，预算只按「权重 + 单个时间块」算。
+        # 峰值 ≈ 权重 + 单块激活：整条输入 / 输出 latent 留在内存，峰值与片长解耦。
         _w_bytes = sum(p.numel() * p.element_size() for p in model.parameters())
+        _loaded_bytes = int(patcher.loaded_size()) if hasattr(patcher, "loaded_size") else 0
+        _unloaded_w = max(0, _w_bytes - _loaded_bytes)
         _per_frame = c * h_out * w_out * compute_dtype.itemsize
-        _est = int(_w_bytes + _per_frame * _UP_ACT_PER_STEP * _UP_CHUNK_DEFAULT)
-        _free = comfy.model_management.get_free_memory(dev)
-        print(f"[H3放大] 显存预估（单块口径）：权重 {_fmt_mem(_w_bytes)} + "
-              f"单块激活约 {_fmt_mem(_est - _w_bytes)} = {_fmt_mem(_est)} / "
+        _est = int(_unloaded_w + _per_frame * _UP_ACT_PER_STEP * _UP_CHUNK_DEFAULT)
+        _free = comfy.model_management.get_free_memory(calc_dev)
+        print(f"[H3放大] 显存预估（单块口径）：待载权重 {_fmt_mem(_unloaded_w)}（总 {_fmt_mem(_w_bytes)}） + "
+              f"默认块激活约 {_fmt_mem(_est - _unloaded_w)} = {_fmt_mem(_est)} / "
               f"当前空闲 {_fmt_mem(_free)}；整条 latent 在内存，峰值与片长解耦")
-        if _est > _free:
-            print("[H3放大] ⚠ 显存可能不够。可依次尝试：\n"
-                  "  ① 降低「放大倍数」（显存随像素数平方增长，2.0→1.5 省约 44%），"
-                  "或填 1.0 暂时跳过放大\n"
-                  "  ② 先停掉占显存的其它节点 / 模型，再重试\n"
-                  "  ③ 放大器内部 3D 卷积的块长已按空闲显存自动取到最小档（12）——\n"
-                  "     仍不够就说明这张卡跑不了当前画布 × 倍数\n"
-                  "  ④ 启动参数去掉 --disable-smart-memory / --highvram，"
-                  "让 ComfyUI 能部分换出权重")
     # C2：整条 latent 与归一化都放内存，显卡上只留权重和当前时间块。
     # 用 fp32 在 CPU 侧累加，比原来 GPU fp16 累加更稳，不会引入新伪影。
     cpu = torch.device("cpu")
@@ -864,10 +862,14 @@ def _run_upscale(video, param):
             break
     _chunk = int(param.get("temporal_chunk", 0) or 0)
     if _chunk <= 0:
+        _w_bytes_all = sum(p.numel() * p.element_size() for p in model.parameters())
+        _loaded_bytes_all = int(patcher.loaded_size()) if hasattr(patcher, "loaded_size") else 0
+        _w_remain = max(0, _w_bytes_all - _loaded_bytes_all)
+        _free_for_chunk = (comfy.model_management.get_free_memory(calc_dev)
+                           if dev.type == "cuda" else 0)
         _chunk = _auto_upscale_chunk(
-            comfy.model_management.get_free_memory(dev), _tk, c, h_out, w_out,
-            compute_dtype.itemsize,
-            sum(p.numel() * p.element_size() for p in model.parameters()))
+            _free_for_chunk, _tk, c, h_out, w_out,
+            compute_dtype.itemsize, _w_remain)
         print(f"[H3放大] 时间分块：自动档按空闲显存取块长 {_chunk}（上限 {_UP_CHUNK_DEFAULT}）"
               f" | 单块预算约 {_fmt_mem(int(c * h_out * w_out * compute_dtype.itemsize * _UP_ACT_PER_STEP * _chunk))}"
               f" | 整条 latent 在内存")
@@ -875,24 +877,26 @@ def _run_upscale(video, param):
             print(f"[H3放大] ⚠ 当前显存只够块长 {_UP_CHUNK_MIN} —— 这已经是最碎的一档：\n"
                   "        再省只能降低「放大倍数」，或先释放其它模型占用的显存。")
     with torch.inference_mode():
-        s_norm = (s - norm_mean) / norm_std
+        # 原地归一化与反归一化：避免在 CPU 上再复制 2 份全尺寸 FP32 潜空间
+        s.sub_(norm_mean).div_(norm_std)
+        out = model(s, scale=effective_scale, target_size=(t, h_out, w_out),
+                    chunk=_chunk, compute_device=calc_dev, compute_dtype=compute_dtype)
         del s
-        out = model(s_norm, scale=effective_scale, target_size=(t, h_out, w_out),
-                    chunk=_chunk)
-        del s_norm
-        out = out * norm_std + norm_mean
+        out.mul_(norm_std).add_(norm_mean)
     if force_unload:
-        # 用完即焚：从 ComfyUI 账本里摘掉 + 权重搬回 CPU，不留在显存里跟扩散模型抢地方。
+        # 用完即焚：从 ComfyUI 账本里摘掉 + 确保权重留在 CPU，不留在显存里跟扩散模型抢地方。
         _release_patcher(patcher)
-        print("[H3放大] ✅ 放大模型已移出显存（权重搬回 CPU，留在缓存里供复用）。")
+        print("[H3放大] ✅ 放大模型已移出显存（权重留在 CPU 缓存供复用）。")
     # 不卸载时**故意留在账本里**：后面扩散模型要显存时，ComfyUI 会自己把它换出，
     # 这正是包 ModelPatcher 换来的好处 —— 换之前它只是个谁也看不见的裸模块。
     if dev.type == "cuda":
         comfy.model_management.soft_empty_cache()
         gc.collect()
 
-    # 放大器移出显存之后才把成品搬回目标设备，避免「权重 + 整条输出」同时占卡。
-    return out.to(device=orig_device, dtype=orig_dtype)
+    # 放大器移出显存之后才把成品搬回目标设备，避免「权重 + 整条输出」同时占卡；
+    # 若调用方指定 out_device=cpu（如后续开启时间分块），则直接留在内存不再上卡。
+    target_dev = orig_device if out_device is None else out_device
+    return out.to(device=target_dev, dtype=orig_dtype)
 
 
 def is_h3_av_latent(samples):
@@ -919,9 +923,11 @@ def build_guider(model, cond):
 
 
 def _build_sigmas(model, scheduler, steps, denoise):
+    if denoise is not None and float(denoise) <= 0.0:
+        return torch.FloatTensor([])
     total_steps = int(steps)
     if denoise is not None and denoise < 1.0:
-        total_steps = int(steps / denoise)
+        total_steps = max(int(steps), int(steps / denoise))
     sigmas = comfy.samplers.calculate_sigmas(
         model.get_model_object("model_sampling"), _bz_sched.resolve(scheduler),
         total_steps).cpu()
@@ -971,8 +977,8 @@ def sample_piece(piece, cond, model, noise_tensor, seed, sampler, sigmas, callba
 # 单块 token 反而比一采整幅还多。压到 20 格 tile / 6 格重叠后：切 4 块、每块 30 格、
 # token 降 25%。6 格（96 像素）仍高于会出亮条的 4 格下限，接缝风险可控。
 _VRAM_PRESETS = {
-    "4 GB":  {"tile": 224, "overlap": 8},
-    "6 GB":  {"tile": 288, "overlap": 8},
+    "4 GB":  {"tile": 224, "overlap": 6},
+    "6 GB":  {"tile": 288, "overlap": 6},
     "8 GB":  {"tile": 320, "overlap": 6},
     "12 GB": {"tile": 448, "overlap": 8},
     "16 GB": {"tile": 512, "overlap": 8},
@@ -1071,6 +1077,13 @@ class BanZhang_MMH3_UpscaleParams:
                 #   重映射完成（12 项 / 9 项两种老布局），不要在这里补占位控件。
                 #   新增参数一律追加到本字典**末尾**，并同步更新那份迁移表。
             },
+            "optional": {
+                # 纯连接口（不生成 widget，不影响 widgets_values 位置与旧工作流迁移）。
+                "🔗 顺序等待": ("*", {
+                    "tooltip": "可选：接前一阶段最后完成的节点（如一采的「视频合并」）的任意输出，"
+                               "强制等它跑完再放行二采；不读取数据、不改参数，不连则按默认顺序执行。",
+                }),
+            },
         }
 
     RETURN_TYPES = (H3_UPSCALE_PARAM, H3_SPATIAL_PARAM, H3_TEMPORAL_PARAM)
@@ -1078,8 +1091,24 @@ class BanZhang_MMH3_UpscaleParams:
     FUNCTION = "build"
     CATEGORY = "👨‍🏫班长/MiniMax H3"
 
+    @classmethod
+    def VALIDATE_INPUTS(cls, 放大模型=None):
+        """仅接管「放大模型」校验，放行老工作流遗留的 ⚡ 免模型插值标签，
+        其余参数保持 ComfyUI 框架原生范围/下拉校验。"""
+        if not isinstance(放大模型, str) or not 放大模型.strip():
+            return "请先选择有效的放大模型。"
+        if _is_free_model(放大模型):
+            return True
+        avail = scan_models()
+        if 放大模型 in avail:
+            return True
+        return (f"放大模型未找到：{放大模型}\n"
+                "请确认文件位于 models/latent_upscale_models 目录并刷新节点定义。")
+
     def build(self, 放大模型, 放大倍数=2.0, 显存预设="24 GB",
-              每块帧数=73, 重叠帧数=22):
+              每块帧数=73, 重叠帧数=22, **kwargs):
+        # 「🔗 顺序等待」只用于生成 ComfyUI 拓扑依赖（由 kwargs 接住但不读取）
+        _ = kwargs.get("🔗 顺序等待")
         # 2026-11-08 起界面只留 5 项。三个被移除的能力按下面方式收口：
         #   · 尺寸口径恒为倍率（mode_code=scale），width/height/megapixels 保留
         #     占位键，避免老代码 / 外部构造的 param 字典在 _run_upscale 里 KeyError；
@@ -1113,7 +1142,11 @@ class BanZhang_MMH3_UpscaleParams:
         空间 = {"tw": tw, "th": th, "ol_w": ol_w, "ol_h": ol_h, "mt": mt}
         # 时间分块只带两个用户意图值；合法档位吸附与窗口划分放在主节点做——
         # 那里才拿得到 latent 的真实长度。
-        时间 = {"chunk_frames": int(每块帧数), "overlap_frames": int(重叠帧数)}
+        cf, of = int(每块帧数), int(重叠帧数)
+        if of >= cf:
+            print(f"[H3放大参数] ⚠ 重叠帧数({of}) ≥ 每块帧数({cf})，"
+                  "主节点会自动将重叠吸附到严格小于块长的合法 5+17k 档位。")
+        时间 = {"chunk_frames": cf, "overlap_frames": of}
         return (放大, 空间, 时间)
 
 
@@ -1287,12 +1320,12 @@ def _tail_health_check(out_v, tag="[H3尾部体检]"):
     花屏的签名）。只打印，不改任何数据。
     """
     try:
-        v = out_v.detach().float()
+        v = out_v.detach()
         if v.dim() != 5 or v.shape[2] < 3:
             return
-        # 每步对空间/通道求均值，得到 T 个标量；相邻差分得到 T-1 个 jump
-        prof = v.mean(dim=(0, 1, 3, 4))                       # [T]
-        jump = (prof[1:] - prof[:-1]).abs()                    # [T-1]
+        # 每步对空间/通道直接归约成标量（不把整条潜空间复制成 FP32），再搬回 CPU 算统计量
+        prof = v.mean(dim=(0, 1, 3, 4), dtype=torch.float32).cpu()  # [T]
+        jump = (prof[1:] - prof[:-1]).abs()                         # [T-1]
         med = torch.median(jump)
         mad = torch.median((jump - med).abs()) + 1e-6
         thr = med + 8.0 * mad
@@ -1568,7 +1601,8 @@ def _tile_clean_mask(tile_h, tile_w, T, core_lo, core_hi, axis, device):
     else:
         w1d.fill_(1.0)
     mask = w1d.view(1, 1, 1, -1, 1) if axis == "H" else w1d.view(1, 1, 1, 1, -1)
-    return mask.expand(1, 1, T, tile_h, tile_w).contiguous()
+    # 保持零拷贝 expand 视图，避免把所有 tile 的 1D 掩码在 GPU 上物理展开成多份完整 5D FP32 张量
+    return mask.expand(1, 1, T, tile_h, tile_w)
 
 
 def _adapt_keyframes_cond(cond, h, w):
@@ -1654,6 +1688,17 @@ def _sample_synchronized_euler(model, cond, full_nested, full_noise, seed, sampl
 
     regions = []
     T = full_nested.tensors[0].shape[2]
+    # 外部掩码（时间分块锁定 / 上游人脸 2D 局部掩码 / 跨段接力软羽化）与「空间分块核心区归属」
+    # 必须解耦：
+    #   · tile_core_mask（纯 1D 二值）只管空间分块的核心区归属与融合权重，确保全幅 weights 恒为 1；
+    #   · ext_mask（完整 5D 或可广播）只管模型侧 denoise_mask 交集与输出侧 (1-ext_mask)*lock_ref 回混。
+    # 否则 2D 局部掩码会被 1D 边缘切片毁掉、软掩码会被分子/分母约分抵消、时间锁定会误报 uncovered。
+    ext_mask = None
+    lock_ref_full = None
+    if time_mask is not None:
+        ext_mask = time_mask.to(device=audio.device, dtype=torch.float32)
+        lock_ref_full = full_nested.tensors[0].to(device=audio.device, copy=True)
+
     for tile_idx, ax_start in enumerate(starts):
         ax_end = min(ax_start + tile_size, axis_total)
         actual_size = ax_end - ax_start
@@ -1662,62 +1707,32 @@ def _sample_synchronized_euler(model, cond, full_nested, full_noise, seed, sampl
         c_lo = 0 if tile_idx == 0 else min(axis_total, ax_start + overlap) - ax_start
         c_hi = (axis_total - ax_start if tile_idx == last
                 else min(axis_total, starts[tile_idx + 1] + overlap) - ax_start)
-        # 本块干净上下文掩码（1=生成 0=保留，与逐块路径 _tile_clean_mask 同构）：
-        # 核心区正常去噪，overlap 边带标保留；预测前注入 conds 的 model_conds，
-        # H3 forward 据此把保留行钉在视觉条件时间步（t≈0.999）并置零其速度。
-        # 它同时就是本块的融合窗口（硬约束：两者必须同形，见文件头注释）。
         tile_h = actual_size if axis == "H" else H
         tile_w = actual_size if axis == "W" else W
-        clean_mask = _tile_clean_mask(tile_h, tile_w, T, c_lo, c_hi, axis, audio.device)
-        # 时间分块的锁定步叠加进来：空间维为 1，广播即可，无需按轴切片。
-        if time_mask is not None:
-            clean_mask = clean_mask * time_mask
-        regions.append((ax_start, ax_end, clean_mask))
+        tile_core_mask = _tile_clean_mask(tile_h, tile_w, T, c_lo, c_hi, axis, audio.device)
+        regions.append((ax_start, ax_end, tile_core_mask))
 
-    # 权重表必须保留时间维：叠加时间分块的锁定步后，同一空间位置在不同时间步的
-    # 掩码不再相同，只取时间维第 0 帧会把整块误判成「未被任何块覆盖」。
-    weight_shape = (1, 1, T, axis_total, 1) if axis == "H" else (1, 1, T, 1, axis_total)
+    # 空间融合权重只沿分块轴计算（纯核心区二值覆盖，不受外部掩码干扰）
+    weight_shape = (1, 1, 1, axis_total, 1) if axis == "H" else (1, 1, 1, 1, axis_total)
     weights = torch.zeros(weight_shape, dtype=torch.float32, device=audio.device)
-    for ax_start, ax_end, mask in regions:
-        # 只需掩码沿分块轴的剖面，故把另一空间维切到长度 1；时间维要留着。
+    for ax_start, ax_end, core_mask in regions:
         if axis == "H":
-            weights[:, :, :, ax_start:ax_end, :] += mask[:, :, :, :, :1]
+            weights[:, :, :, ax_start:ax_end, :] += core_mask[:, :, :1, :, :1]
         else:
-            weights[:, :, :, :, ax_start:ax_end] += mask[:, :, :, :1, :]
+            weights[:, :, :, :, ax_start:ax_end] += core_mask[:, :, :1, :1, :]
     weights = weights.clamp(min=1e-8)
-    # 兜底：未被任何块核心区覆盖的列（权值≈0）不能被合并除法压成 0（解码后就是画面
-    # 右缘的脏竖条），标记出来逐步由上下文底图原地留守。
     uncovered_mask = weights < 1e-6
     uncovered = bool(uncovered_mask.any())
     if uncovered:
         print(f"[H3空间] ⚠ {int(uncovered_mask.sum())} 列未被任何分块覆盖，逐步由上下文底图留守")
 
-    # 干净上下文画布：块外像素让模型"看得见"。每步每块预测前，把「掩码=0 的块外
-    # 余量」换成静态放大底图按视觉条件时间步注入（aug 干净 + 1-aug 噪声，与
-    # KSamplerX0Inpaint.scale_latent_inpaint / 逐块路径逐位同构，t≈0.999 自洽）；
-    # 同时把本块掩码注入 conds 的 model_conds，H3 forward 据此把保留行 t 钉 0.999、
-    # 速度置零——块外真实像素从第一步即为已知条件，空背景块不凭空补主体（防小人）、
-    # 相邻块边界两侧看到同一份内容逐步收敛（防接缝）。
-    # 上下文源固定为静态底图 x0_init（不随步更新）：与逐块路径注入的 tile latent
-    # 完全一致，避免"移动靶"导致边界内容每步被二次描画（重影）。
-    # 注入用的噪声与 x 初始化同源（full_noise），保证跨块/跨步一致。
-    x0_init = full_nested.tensors[0].to(device=audio.device, dtype=torch.float32)
-    noise_full = full_noise.tensors[0].to(device=audio.device, dtype=torch.float32)
+    # 活动上下文画布：直接用原 dtype（bf16/fp16）常驻，不额外保留一份死占显存的 FP32 x0_init；
+    # 噪声同样保持原 dtype，仅在单块切片上参与运算，大幅减少全幅 GPU 显存驻留。
     aug = float(_VISUAL_COND_TIMESTEP)
-
-    # 注：此处曾有一道「低起始 sigma 闸门」（sigma<0.55 时自动关闭干净上下文），
-    # 已移除。原因：该闸门的依据是「边带静态副本与核心区构成矛盾双描述→重影」，
-    # 但实测 H3 的 inpaint 在二值 mask 下 x_blend_weight 恒为 0、并不产生混合带，
-    # 前提不成立；而关闭干净上下文会失去其防接缝作用，分块时反而可能新增接缝。
-    # 故恢复为无条件启用干净上下文。
     print(f"[H3空间] 干净上下文画布已启用（{len(regions)} 块，边带按 t≈0.999 注入 + 原生 denoise_mask）")
 
-    # 【A｜活动上下文】原先 ctx 源固定为静态底图 x0_init（:987/:991），整趟采样不动，
-    # 于是边带与核心区始终是「同一内容的两个版本」：低 sigma 下核心区那份被模型
-    # 改动过，边带那份原封不动 → 两者错位 = 重影。改为每步融合完成后用本次结果
-    # 覆盖 ctx 源，让边带与核心区来自同一条收敛轨迹、轮廓逐步对齐（latent 迭代
-    # 回灌的思路）。第一步仍以 x0_init 起步，保证有可信初始条件。
-    ctx_state = x0_init.clone()
+    ctx_state = full_nested.tensors[0].to(device=audio.device, copy=True)
+    noise_full = full_noise.tensors[0].to(device=audio.device)
 
     guider = build_guider(model, cond)
     x0_output = {}
@@ -1730,6 +1745,10 @@ def _sample_synchronized_euler(model, cond, full_nested, full_noise, seed, sampl
     def synchronized_euler(model_k, x, step_sigmas, extra_args=None, callback=None, disable=None,
                            s_churn=0.0, s_tmin=0.0, s_tmax=float("inf"), s_noise=1.0, **_unused):
         extra_args = {} if extra_args is None else extra_args
+        # denoise_mask=None 时 KSamplerX0Inpaint 不会访问 latent_image/noise，
+        # 立即释放这两份由 outer_sample 搬上卡的整幅 FP32 显存。
+        model_k.latent_image = None
+        model_k.noise = None
         s_in = x.new_ones([x.shape[0]])
         prepared_model = model_k.inner_model.inner_model
         saved_model_shapes = getattr(prepared_model, "latent_shapes", None)
@@ -1761,6 +1780,13 @@ def _sample_synchronized_euler(model, cond, full_nested, full_noise, seed, sampl
                             saved_conds.setdefault(id(dm), (dm, dm.cond))
                             dm.cond = clean_mask
 
+        # 循环外预分配一次累加缓冲，每步复用 .zero_()，避免反复申请/释放导致显存碎片
+        _init_streams = comfy.utils.unpack_latents(x, full_shapes)
+        video_denoised = torch.zeros_like(_init_streams[0], dtype=torch.float32)
+        audio_denoised = (torch.zeros_like(_init_streams[1], dtype=torch.float32)
+                          if len(_init_streams) > 1 else None)
+        del _init_streams
+
         try:
             for step_idx in comfy.utils.model_trange(len(step_sigmas) - 1, disable=disable):
                 if s_churn > 0:
@@ -1772,14 +1798,16 @@ def _sample_synchronized_euler(model, cond, full_nested, full_noise, seed, sampl
                 if gamma > 0:
                     eps = torch.randn_like(x) * s_noise
                     x = x + eps * (sigma_hat ** 2 - step_sigmas[step_idx] ** 2) ** 0.5
+                    del eps
 
                 streams = comfy.utils.unpack_latents(x, full_shapes)
                 video_x = streams[0]
                 audio_x = streams[1] if len(streams) > 1 else None
-                video_denoised = torch.zeros_like(video_x, dtype=torch.float32)
-                audio_denoised = torch.zeros_like(audio_x, dtype=torch.float32) if audio_x is not None else None
+                video_denoised.zero_()
+                if audio_denoised is not None:
+                    audio_denoised.zero_()
 
-                for ax_start, ax_end, clean_mask in regions:
+                for ax_start, ax_end, tile_core_mask in regions:
                     # 逐步同步路径：每步每块一次前向，块间检查取消（同步路径块数多、
                     # 步数多，是最容易点完取消还在干等的地方）
                     comfy.model_management.throw_exception_if_processing_interrupted()
@@ -1791,23 +1819,33 @@ def _sample_synchronized_euler(model, cond, full_nested, full_noise, seed, sampl
                         video_tile = video_x[:, :, :, :, ax_start:ax_end]
                         ctx_t = ctx_state[:, :, :, :, ax_start:ax_end]
                         eps_t = noise_full[:, :, :, :, ax_start:ax_end]
-                    # 干净上下文：1 区（生成区=本块核心区）保留带噪 tile；0 区（块外余量）
-                    # 换成 ctx 源按视觉条件时间步注入（aug 干净 + 1-aug 噪声，
-                    # t≈0.999 自洽，与 scale_latent_inpaint 同构）。混合权重用掩码本身：
-                    # 掩码 1 区的输入是纯带噪 tile，与模型侧 m=1 的 timestep 自洽。
-                    # 注：此处曾有一项「边带扰动」（sigma 低时把 aug 从 0.999 削弱到 0.90），
-                    # 已随「低起始 sigma 闸门」一并移除——两者依据同一假设（边带静态副本
-                    # 与核心区构成矛盾双描述），该假设已被实测否证（二值 mask 下 H3 的
-                    # x_blend_weight 恒为 0，不产生混合带）。恢复为恒定 aug=0.999。
-                    clean_ctx = ctx_t * aug + eps_t * (1.0 - aug)
-                    tile_v_in = (video_tile.to(clean_ctx.dtype) * clean_mask
-                                 + clean_ctx.to(video_tile.dtype) * (1.0 - clean_mask)).contiguous()
+
+                    if ext_mask is not None:
+                        if axis == "H":
+                            ext_t = ext_mask[:, :, :, ax_start:ax_end, :] if ext_mask.shape[3] > 1 else ext_mask
+                            ref_t = lock_ref_full[:, :, :, ax_start:ax_end, :]
+                        else:
+                            ext_t = ext_mask[:, :, :, :, ax_start:ax_end] if ext_mask.shape[4] > 1 else ext_mask
+                            ref_t = lock_ref_full[:, :, :, :, ax_start:ax_end]
+                        # 块外用活动上下文 ctx_state，外部保留/锁定区锚定在原始底图 lock_ref_full
+                        model_mask = tile_core_mask * ext_t
+                        ext_cast = ext_t.to(video_tile.dtype)
+                        ctx_base = ctx_t.to(video_tile.dtype) * ext_cast + ref_t.to(video_tile.dtype) * (1.0 - ext_cast)
+                        del ext_cast
+                    else:
+                        model_mask = tile_core_mask
+                        ctx_base = ctx_t.to(video_tile.dtype)
+
+                    clean_ctx = ctx_base * aug + eps_t.to(video_tile.dtype) * (1.0 - aug)
+                    cm_cast = model_mask.to(video_tile.dtype)
+                    tile_v_in = (video_tile * cm_cast + clean_ctx * (1.0 - cm_cast)).contiguous()
+                    del clean_ctx, cm_cast, ctx_base
                     tile_streams = [tile_v_in]
                     if audio_x is not None:
                         tile_streams.append(audio_x)
                     tile_x, tile_shapes = comfy.utils.pack_latents(tile_streams)
-                    del tile_v_in
-                    set_tile_shapes(tile_shapes, clean_mask)
+                    del tile_v_in, tile_streams
+                    set_tile_shapes(tile_shapes, model_mask)
                     # 全局坐标注入：把本块 video 段空间坐标换成整幅坐标系下的真实位置，
                     # 模型才知道自己处理的是画面第几块（防分身/防接缝）。
                     _mo = extra_args.get("model_options") or {}
@@ -1824,28 +1862,30 @@ def _sample_synchronized_euler(model, cond, full_nested, full_noise, seed, sampl
                         _clear_tile_offset(_to)
                     pred_streams = comfy.utils.unpack_latents(tile_pred, tile_shapes)
                     pred_video = pred_streams[0].float()
-                    # 不做输出侧底图回混：融合窗口与掩码同形，窗口非零处恒为 m=1，
-                    # H3 forward 的 out = out * m 在 m=1 处是恒等变换；掩码 0 区（块外余量）
-                    # 的预测会被掩码本身乘成 0，不会进入结果。
+                    # 空间融合只用纯二值 tile_core_mask，避免外部 2D/软掩码破坏分块权重
                     if axis == "H":
-                        video_denoised[:, :, :, ax_start:ax_end, :] += pred_video * clean_mask
+                        video_denoised[:, :, :, ax_start:ax_end, :] += pred_video * tile_core_mask
                     else:
-                        video_denoised[:, :, :, :, ax_start:ax_end] += pred_video * clean_mask
+                        video_denoised[:, :, :, :, ax_start:ax_end] += pred_video * tile_core_mask
                     if audio_denoised is not None:
                         audio_denoised += pred_streams[1].float()
+                    del tile_x, tile_pred, pred_streams, pred_video, model_mask
 
-                video_denoised = video_denoised / weights
+                video_denoised.div_(weights)
                 if uncovered:
-                    video_denoised = torch.where(uncovered_mask, ctx_state, video_denoised)
-                # 【A】本次融合结果回灌为下一步的边带上下文源：边带与核心区自此
-                # 来自同一条收敛轨迹，轮廓对齐 → 消除「静态副本 vs 已改动核心区」
-                # 的错位重影。原地覆盖，避免额外占用一份全幅显存。
-                ctx_state = video_denoised.to(ctx_state.dtype)
+                    video_denoised = torch.where(uncovered_mask, ctx_state.float(), video_denoised)
+                # 外部掩码（时间锁定 / 人脸 2D 局部掩码 / 跨段软过渡）统一在全幅输出侧回混，
+                # 与 KSamplerX0Inpaint 语义逐位一致，绝不被分块除法约分抵消。
+                if ext_mask is not None and lock_ref_full is not None:
+                    video_denoised.mul_(ext_mask).addcmul_(lock_ref_full.float(), 1.0 - ext_mask)
+                # 【A】本次融合结果回灌为下一步的边带上下文源（原地 copy_ 避免多占一份全幅显存）
+                ctx_state.copy_(video_denoised.to(ctx_state.dtype))
                 merged = [video_denoised.to(dtype=video_x.dtype)]
                 if audio_denoised is not None:
-                    audio_denoised = audio_denoised / float(len(regions))
+                    audio_denoised.div_(float(len(regions)))
                     merged.append(audio_denoised.to(dtype=audio_x.dtype))
                 denoised, _ = comfy.utils.pack_latents(merged)
+                del merged
 
                 prepared_model.latent_shapes = full_shapes
                 if callback is not None:
@@ -1853,8 +1893,10 @@ def _sample_synchronized_euler(model, cond, full_nested, full_noise, seed, sampl
                               "sigma_hat": sigma_hat, "denoised": denoised})
                 d = to_d(x, sigma_hat, denoised)
                 x = x + d * (step_sigmas[step_idx + 1] - sigma_hat)
+                del denoised, d
             return x
         finally:
+            del video_denoised, audio_denoised
             prepared_model.latent_shapes = saved_model_shapes
             for cond_obj, old_value in saved_conds.values():
                 cond_obj.cond = old_value
@@ -1871,29 +1913,35 @@ def _sample_synchronized_euler(model, cond, full_nested, full_noise, seed, sampl
         out_a = samples.tensors[1].to(audio.device, audio.dtype)
     out_v = (samples.tensors[0] if getattr(samples, "is_nested", False) else samples)
     out_v = out_v.to(audio.device, audio.dtype)
-    del weights, regions
+    del ctx_state, noise_full, weights, regions, uncovered_mask, samples, ext_mask, lock_ref_full
     if audio.device.type == "cuda":
-        torch.cuda.empty_cache()
+        comfy.model_management.soft_empty_cache()
     return out_v, out_a
 
 
 def _sample_tiles_sequential(model, cond, full_nested, full_noise, seed, sampler, sigmas,
                              axis, starts, tile_size, overlap, H, W, audio,
-                             time_mask=None):
-    """非 Euler 的逐块完整采样 + 核心区独占融合（融合窗口 = 干净上下文掩码 = 核心区二值）。"""
+                             time_mask=None, prev_mask=None):
+    """非 Euler 的逐块完整采样 + 核心区独占融合（融合窗口 = 核心区二值，CPU 侧累加防爆显存）。"""
     axis_total = H if axis == "H" else W
-    device = audio.device
-    output = torch.zeros_like(full_nested.tensors[0], dtype=torch.float32, device=device)
-    # 权重表保留时间维（原因同逐步同步路径：叠加时间锁定后掩码不再时间均匀）
-    T_all = int(full_nested.tensors[0].shape[2])
-    wshape = (1, 1, T_all, axis_total, 1) if axis == "H" else (1, 1, T_all, 1, axis_total)
-    weights = torch.zeros(wshape, dtype=torch.float32, device=device)
-    disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
-    video_tensor = full_nested.tensors[0].to(device=device)
-    audio_tensor = audio.to(device=device)
-    video_noise = full_noise.tensors[0].to(device=device)
-    audio_noise = full_noise.tensors[1].to(device=device)
-    audio_out = torch.zeros_like(audio_tensor, dtype=torch.float32)
+    cpu = torch.device("cpu")
+    work_dev = comfy.model_management.get_torch_device()
+    v_dtype = full_nested.tensors[0].dtype
+    a_dtype = audio.dtype
+
+    # 整幅输入 / 噪声 / 累加缓冲全部留在 CPU，每块仅将当前单瓦片搬上 GPU，
+    # 算完后立刻搬回 CPU 累加，GPU 峰值严格锁定在单瓦片（省去 4 份全幅 GPU 潜空间）。
+    video_cpu = full_nested.tensors[0].detach().to(cpu)
+    audio_cpu = audio.detach().to(cpu)
+    video_noise_cpu = full_noise.tensors[0].detach().to(cpu)
+    audio_noise_cpu = full_noise.tensors[1].detach().to(cpu)
+    time_mask_cpu = None if time_mask is None else time_mask.detach().to(cpu, dtype=torch.float32)
+    prev_mask_cpu = None if prev_mask is None else prev_mask.detach().to(cpu, dtype=torch.float32)
+
+    output = torch.zeros_like(video_cpu, dtype=torch.float32, device=cpu)
+    wshape = (1, 1, 1, axis_total, 1) if axis == "H" else (1, 1, 1, 1, axis_total)
+    weights = torch.zeros(wshape, dtype=torch.float32, device=cpu)
+    audio_out = torch.zeros_like(audio_cpu, dtype=torch.float32, device=cpu)
 
     starts_, tile_size_ = starts, tile_size
     for tile_idx, ax_start in enumerate(starts_):
@@ -1901,15 +1949,17 @@ def _sample_tiles_sequential(model, cond, full_nested, full_noise, seed, sampler
         comfy.model_management.throw_exception_if_processing_interrupted()
         ax_end = min(ax_start + tile_size_, axis_total)
         if axis == "H":
-            tile_latent = video_tensor[:, :, :, ax_start:ax_end, :].contiguous()
-            tile_vn = video_noise[:, :, :, ax_start:ax_end, :].contiguous()
-            tile_prev = (None if prev_mask is None else
-                         prev_mask[:, :, :, ax_start:ax_end, :].contiguous())
+            tile_latent = video_cpu[:, :, :, ax_start:ax_end, :].to(work_dev).contiguous()
+            tile_vn = video_noise_cpu[:, :, :, ax_start:ax_end, :].to(work_dev).contiguous()
+            tile_prev = (None if prev_mask_cpu is None else
+                         (prev_mask_cpu[:, :, :, ax_start:ax_end, :] if prev_mask_cpu.shape[3] > 1 else prev_mask_cpu)
+                         .to(work_dev).contiguous())
         else:
-            tile_latent = video_tensor[:, :, :, :, ax_start:ax_end].contiguous()
-            tile_vn = video_noise[:, :, :, :, ax_start:ax_end].contiguous()
-            tile_prev = (None if prev_mask is None else
-                         prev_mask[:, :, :, :, ax_start:ax_end].contiguous())
+            tile_latent = video_cpu[:, :, :, :, ax_start:ax_end].to(work_dev).contiguous()
+            tile_vn = video_noise_cpu[:, :, :, :, ax_start:ax_end].to(work_dev).contiguous()
+            tile_prev = (None if prev_mask_cpu is None else
+                         (prev_mask_cpu[:, :, :, :, ax_start:ax_end] if prev_mask_cpu.shape[4] > 1 else prev_mask_cpu)
+                         .to(work_dev).contiguous())
 
         has_prev = tile_idx > 0
         has_next = tile_idx < len(starts_) - 1
@@ -1918,21 +1968,22 @@ def _sample_tiles_sequential(model, cond, full_nested, full_noise, seed, sampler
         c_hi = (axis_total - ax_start if not has_next
                 else min(axis_total, starts_[tile_idx + 1] + overlap) - ax_start)
 
-        piece = {"samples": comfy.nested_tensor.NestedTensor((tile_latent, audio_tensor))}
-        tn = comfy.nested_tensor.NestedTensor((tile_vn, audio_noise))
+        tile_audio = audio_cpu.to(work_dev)
+        tile_an = audio_noise_cpu.to(work_dev)
+        piece = {"samples": comfy.nested_tensor.NestedTensor((tile_latent, tile_audio))}
+        tn = comfy.nested_tensor.NestedTensor((tile_vn, tile_an))
         # 高清 keyframe 必须按当前 tile 精确裁切并补齐 2×2 网格，避免 model forward shape mismatch
         tile_cond = _crop_kf_axis(cond, axis, ax_start, ax_end)
-        # 干净上下文：核心区=生成、overlap 边带=保留（放大后的原始像素），防小人/防接缝
+        # 空间核心区二值掩码（用于融合）与外部时间锁定掩码（仅注入模型）分离：
+        # sample_piece 内部 KSamplerX0Inpaint 已对锁定区严格回填，不再污染空间 weights。
         tile_h = tile_latent.shape[3]
         tile_w = tile_latent.shape[4]
         T = tile_latent.shape[2]
-        clean_mask = _tile_clean_mask(tile_h, tile_w, T, c_lo, c_hi, axis, device)
-        # 时间分块的锁定步叠加进来：空间维为 1，广播即可，无需按轴切片。
-        if time_mask is not None:
-            clean_mask = clean_mask * time_mask
-        # 全局坐标注入：把本块的空间坐标换成整幅坐标系下的真实位置。不注入时模型把
-        # 每块当成从 (0,0) 开始的独立画布 → 每块都重绘一整幅画面（小人/接缝）。
-        # offset 写进 model_options.transformer_options，采样时 diffusion wrapper 读取。
+        tile_core_mask = _tile_clean_mask(tile_h, tile_w, T, c_lo, c_hi, axis, work_dev)
+        model_mask = tile_core_mask
+        if time_mask_cpu is not None:
+            model_mask = model_mask * time_mask_cpu.to(work_dev)
+        # 全局坐标注入：把本块的空间坐标换成整幅坐标系下的真实位置。
         _to = model.model_options.setdefault("transformer_options", {})
         if axis == "H":
             _set_tile_offset(_to, H, W, ax_end - ax_start, W, ax_start // 2, 0)
@@ -1940,37 +1991,33 @@ def _sample_tiles_sequential(model, cond, full_nested, full_noise, seed, sampler
             _set_tile_offset(_to, H, W, H, ax_end - ax_start, 0, ax_start // 2)
         try:
             out = sample_piece(piece, tile_cond, model, tn, seed, sampler, sigmas,
-                               denoise_mask=_merge_masks(clean_mask, tile_prev))
+                               denoise_mask=_merge_masks(model_mask, tile_prev))
         finally:
             _clear_tile_offset(_to)
-        tile_v = (out.tensors[0] if getattr(out, "is_nested", False) else out)
-        tile_v = tile_v.to(device=device)
-        # 音频无空间维：每块都带完整音频预测，取各块均值即为重绘结果
+        tile_v = (out.tensors[0] if getattr(out, "is_nested", False) else out).detach().to(cpu, dtype=torch.float32)
         if getattr(out, "is_nested", False) and len(out.tensors) > 1:
-            audio_out += out.tensors[1].to(device=device).float()
+            audio_out.add_(out.tensors[1].detach().to(cpu, dtype=torch.float32))
 
-        # 融合窗口就是本块的干净上下文掩码（核心区二值）：相邻块核心区严格互补覆盖，
-        # 每个像素只由唯一一块生成，故不存在交叉淡化带来的重影/双份画面。
+        core_cpu = _tile_clean_mask(tile_h, tile_w, T, c_lo, c_hi, axis, cpu)
         if axis == "H":
-            output[:, :, :, ax_start:ax_end, :] += tile_v.float() * clean_mask
-            weights[:, :, :, ax_start:ax_end, :] += clean_mask[:, :, :, :, :1]
+            output[:, :, :, ax_start:ax_end, :].addcmul_(tile_v, core_cpu)
+            weights[:, :, :, ax_start:ax_end, :].add_(core_cpu[:, :, :1, :, :1])
         else:
-            output[:, :, :, :, ax_start:ax_end] += tile_v.float() * clean_mask
-            weights[:, :, :, :, ax_start:ax_end] += clean_mask[:, :, :, :1, :]
-        del tile_latent, tile_vn, tile_v, clean_mask
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
+            output[:, :, :, :, ax_start:ax_end].addcmul_(tile_v, core_cpu)
+            weights[:, :, :, :, ax_start:ax_end].add_(core_cpu[:, :, :1, :1, :])
+        del tile_latent, tile_vn, tile_audio, tile_an, tile_prev, tile_v, out, tile_core_mask, model_mask, core_cpu
+        if work_dev.type == "cuda":
+            comfy.model_management.soft_empty_cache()
 
-    output = output / weights.clamp(min=1e-8)
-    # 兜底：未被任何块核心区覆盖的列（权值为 0）用放大底图原地留守。宁可这几列维持
-    # 底图画质，也不让「0 ÷ 最小值」把整列压成 0——那解码出来就是画面右缘的脏竖条。
+    output.div_(weights.clamp_(min=1e-8))
     uncovered = weights < 1e-6
     if bool(uncovered.any()):
         print(f"[H3空间] ⚠ {int(uncovered.sum())} 列未被任何分块覆盖，已用放大底图回填")
-        output = torch.where(uncovered, video_tensor.float(), output)
-    audio_out = (audio_out / max(1, len(starts_))).to(device, audio_tensor.dtype)
+        output = torch.where(uncovered, video_cpu.float(), output)
+    audio_out.div_(max(1, len(starts_)))
 
-    return output.to(device, full_nested.tensors[0].dtype), audio_out
+    out_dev = comfy.model_management.intermediate_device()
+    return output.to(out_dev, v_dtype), audio_out.to(out_dev, a_dtype)
 
 
 def _sample_spatial_tiled(chunk_v, chunk_a, cond, model, seed, sampler, sigmas,
@@ -2007,8 +2054,12 @@ def _sample_spatial_tiled(chunk_v, chunk_a, cond, model, seed, sampler, sigmas,
     #    的跨设备报错）；两者同设备时保持原样，交给 ComfyUI 按需搬 —— 小显存卡靠
     #    「整条 latent 留在 cpu、只让当前这段上卡」省显存。
     need_dev = comfy.model_management.get_torch_device()
+    euler = getattr(getattr(sampler, "sampler_function", None), "__name__", "") == "sample_euler"
+    will_sync_euler = (n_tiles > 1 and euler and not has_hard_kf)
     dev_v, dev_a = chunk_v.device, chunk_a.device
-    if n_tiles > 1 or dev_v != dev_a:
+    # 仅「逐步同步 Euler」或「音视频跨设备」时才在入口统一到 GPU；
+    # 逐块路径（非 Euler / 高清硬关键帧）保持整条在 CPU、逐块上卡，省去全幅 GPU 占坑。
+    if will_sync_euler or (n_tiles <= 1 and dev_v != dev_a):
         device = need_dev
         if chunk_v.device != device:
             chunk_v = chunk_v.to(device)
@@ -2019,7 +2070,15 @@ def _sample_spatial_tiled(chunk_v, chunk_a, cond, model, seed, sampler, sigmas,
         if chunk_noise_a.device != device:
             chunk_noise_a = chunk_noise_a.to(device)
     else:
-        device = dev_v
+        device = dev_v if dev_v == dev_a else torch.device("cpu")
+        if chunk_v.device != device:
+            chunk_v = chunk_v.to(device)
+        if chunk_a.device != device:
+            chunk_a = chunk_a.to(device)
+        if chunk_noise_v.device != device:
+            chunk_noise_v = chunk_noise_v.to(device)
+        if chunk_noise_a.device != device:
+            chunk_noise_a = chunk_noise_a.to(device)
     time_mask = _mask_to(time_mask, device)
     # 上游局部掩码只留视频那一路（音频不参与空间掩码，与 time_mask 同一口径）
     if prev_mask is not None:
@@ -2044,6 +2103,8 @@ def _sample_spatial_tiled(chunk_v, chunk_a, cond, model, seed, sampler, sigmas,
     axis_size = H if axis == "H" else W
     starts, tile_size = _compute_tile_starts(axis_size, n_tiles, overlap)
     if len(starts) <= 1 or tile_size >= axis_size * 0.9:
+        print(f"[H3空间] ⓘ 画布长边 {axis_size} 格 / 单瓦片 {tile_size} 格（≥90%），"
+              "切分无收益，自动退回整幅一次性采样")
         piece = {"samples": full_nested}
         out = sample_piece(piece, ccond, model, full_noise, seed, sampler, sigmas,
                            denoise_mask=_merge_masks(time_mask, prev_mask))
@@ -2062,7 +2123,6 @@ def _sample_spatial_tiled(chunk_v, chunk_a, cond, model, seed, sampler, sigmas,
         print("[H3时间] 空间分块下音频锁定不生效（重叠段音频会重生成）；"
               "重绘音频收尾被整条丢弃，成片恒用一采原始音频，不影响出片。")
 
-    # （video / audio / 噪声已在入口统一到推理设备，此处无需再搬）
     # 块数多又没有图像锚（首帧参考图）时，把「主体被每块各生成一遍」的风险先说出来，
     # 免得用户对着好几个莫名其妙的人不知道该调哪个参数。
     if len(starts) >= 4 and not has_hard_kf:
@@ -2073,19 +2133,19 @@ def _sample_spatial_tiled(chunk_v, chunk_a, cond, model, seed, sampler, sigmas,
               "② 接首帧参考图（分块会按块裁切）；"
               "③ 把「显存预设」往上调一档（块更少）。")
 
-    euler = getattr(getattr(sampler, "sampler_function", None), "__name__", "") == "sample_euler"
-    if euler and not has_hard_kf:
+    combined_tmask = _merge_masks(time_mask, prev_mask)
+    if will_sync_euler:
         print(f"[H3空间] ⚡ Euler 逐步同步分块（长边{axis} 共{len(starts)}块）")
         return _sample_synchronized_euler(model, ccond, full_nested, full_noise, seed,
                                           sampler, sigmas, axis, starts, tile_size, overlap,
-                                          H, W, chunk_a.to(device), time_mask=time_mask)
+                                          H, W, chunk_a.to(device), time_mask=combined_tmask)
     if has_hard_kf:
         print(f"[H3空间] 🔀 检测到高清硬关键帧，改用逐块采样 + 按 tile 裁切关键帧（长边{axis} 共{len(starts)}块）")
     else:
         print(f"[H3空间] 🔀 逐块采样 + 核心区独占融合（长边{axis} 共{len(starts)}块）")
     return _sample_tiles_sequential(model, ccond, full_nested, full_noise, seed,
                                     sampler, sigmas, axis, starts, tile_size, overlap, H, W,
-                                    chunk_a.to(device), time_mask=time_mask)
+                                    chunk_a, time_mask=time_mask, prev_mask=prev_mask)
 
 
 # ------------------------------------------------------------
@@ -2130,17 +2190,13 @@ def _temporal_segments(T, audio_total, windows):
 
 
 def _sample_temporal_sync(video, audio, cond, model, seed, sampler, sigmas,
-                          noise_v, noise_a, windows):
+                          noise_v, noise_a, windows, prev_mask=None):
     """整条时间轴共享一条去噪轨迹：每步遍历全部窗口，重叠区羽化加权融合。
 
-    为什么不是「各写各的核心区」（20261027）：共享轨迹只统一了 x 怎么演化，
-    没统一「每帧能看到多少上下文」。核心区独占意味着每帧只由唯一一个窗口负责，
-    落在窗口边缘的那几帧在模型前向时看不到窗口外的内容，预测比中心帧弱 ——
-    成片表现为「同一场景里画面轻微像被 0.5 强度重绘了一下」。
-    改为 Gen-L-Video 的 temporal co-denoising 写法（G-U-N/Gen-L-Video，Apache-2.0）：
-    每个窗口的**整个窗口输出**都参与，重叠区按三角羽化权重累加后归一化。
-    这样每帧至少被两个窗口覆盖，边缘帧也拿得到窗口外上下文，段间不再有
-    「预测质量台阶」，且不需要任何额外前向（重叠本来就送进了模型）。
+    2026-11-26 方案4（防爆显存）：全局缓冲（x / v_den / a_den / 权重表 / 锁定参考）
+    一律驻留 CPU 内存，每步遍历窗口时只把当前单个窗口 [s:e] 搬上 GPU 前向，算完立刻
+    搬回 CPU 累加。GPU 显存峰值严格恒定为「单窗口」，长片 / 整片潜空间不再随段数 OOM。
+    同时支持 prev_mask（跨段二采锁头 / 人脸局部掩码）在每步 CPU 侧按权重回混钉住。
     """
     T = int(video.shape[2])
     audio_total = int(audio.shape[-1])
@@ -2178,24 +2234,38 @@ def _sample_temporal_sync(video, audio, cond, model, seed, sampler, sigmas,
         seg_kf.append(kfs)
 
     device = comfy.model_management.get_torch_device()
-    # 整条 latent 上卡是同步轨迹的前提（每步要在同一份全局 x 上切窗口）。
-    # H3 的 latent 很小，量级报出来给显存紧的用户一个判断依据。
-    _extra_mb = (video.numel() + noise_v.numel()) * video.element_size() * 2 / (1024 ** 2)
-    print(f"[H3时间] 整条 latent 上卡，额外占用约 {_extra_mb:.0f} MB"
-          "（单窗口激活不变，显存峰值仍由最长的那个窗口决定）")
-    video = video.to(device).contiguous()
-    audio = audio.to(device).contiguous()
-    noise_v = noise_v.to(device).contiguous()
-    noise_a = noise_a.to(device).contiguous()
-    full_shapes = [tuple(video.shape), tuple(audio.shape)]
-    full_nested = comfy.nested_tensor.NestedTensor((video, audio))
-    full_noise = comfy.nested_tensor.NestedTensor((noise_v, noise_a))
+    cpu = torch.device("cpu")
+    # 真正 CPU 驻留流式滑窗：不把整条全长潜空间塞进 guider.sample()（否则 ComfyUI
+    # CFGGuider.outer_sample 会强制把整条 latent + noise + x 全搬上 GPU 常驻）。
+    # 只用「单个最大窗口」尺寸的哑占位驱动 guider.sample() 走完 ComfyUI 原生生命周期与
+    # 单窗显存预算，整条潜空间 0 次整体上 GPU，CPU 侧预分配复写 + 分片原地 Euler 更新。
+    _cpu_mb = (video.numel() * video.element_size() + video.numel() * 4) / (1024 ** 2)
+    print(f"[H3时间] CPU 驻留流式滑窗（整条驻留内存约 {_cpu_mb:.0f} MB，"
+          "GPU 峰值严格锁定在单窗口，整条 0 次上卡）")
+    video_cpu = video.detach().to(cpu).contiguous()
+    audio_cpu = audio.detach().to(cpu).contiguous()
+    noise_v_cpu = noise_v.detach().to(cpu).contiguous()
+    noise_a_cpu = noise_a.detach().to(cpu).contiguous()
+    lock_mask_cpu = None
+    if prev_mask is not None:
+        pm = prev_mask.unbind()[0] if getattr(prev_mask, "is_nested", False) else prev_mask
+        lock_mask_cpu = pm.detach().to(cpu, dtype=torch.float32)
 
-    # 羽化权重：三角窗，中心 1、两端递降到 ~0。端点取 i+0.5 而不是 i ——
-    # 权重永远严格大于 0，片头（只有第一个窗口覆盖）和片尾（只有最后一个覆盖）
-    # 那一端归一化后仍然是它自己的值，不会 0/0 变成黑段。
+    # 哑占位：取最大单窗口尺寸，确保 prepare_sampling 按单窗口估算显存、
+    # 且 outer_sample / KSamplerX0Inpaint 在 GPU 上最多只占 1 个窗口大小。
+    max_vt = max(e - s for s, e, *_ in segs)
+    max_at = max(max(1, a1 - a0) for _s, _e, _lk, a0, a1, _al in segs)
+    dummy_v = torch.zeros((video_cpu.shape[0], video_cpu.shape[1], max_vt, H, W),
+                          dtype=video_cpu.dtype, device=cpu)
+    dummy_a = torch.zeros(audio_cpu.shape[:-1] + (max_at,),
+                          dtype=audio_cpu.dtype, device=cpu)
+    dummy_nested = comfy.nested_tensor.NestedTensor((dummy_v, dummy_a))
+    dummy_noise = comfy.nested_tensor.NestedTensor(
+        (torch.zeros_like(dummy_v), torch.zeros_like(dummy_a)))
+
+    # 羽化权重：三角窗，中心 1、两端递降到 ~0（留在 CPU 与累加缓冲同设备）。
     def _feather(n):
-        i = torch.arange(n, device=device, dtype=torch.float32) + 0.5
+        i = torch.arange(n, device=cpu, dtype=torch.float32) + 0.5
         return torch.minimum(i, n - i) / (n * 0.5)
 
     seg_wv = [_feather(e - s) for s, e, *_ in segs]
@@ -2207,30 +2277,81 @@ def _sample_temporal_sync(video, audio, cond, model, seed, sampler, sigmas,
     disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
     original_extra = dict(getattr(sampler, "extra_options", {}) or {})
     original_inpaint = dict(getattr(sampler, "inpaint_options", {}) or {})
+    result_holder = [None, None]
 
     @torch.no_grad()
     def temporal_sync_euler(model_k, x, step_sigmas, extra_args=None, callback=None, disable=None,
                             s_churn=0.0, s_tmin=0.0, s_tmax=float("inf"), s_noise=1.0, **_unused):
         extra_args = {} if extra_args is None else extra_args
-        s_in = x.new_ones([x.shape[0]])
+        # 立即释放哑占位挂在 KSamplerX0Inpaint 上的 GPU 引用
+        model_k.latent_image = None
+        model_k.noise = None
+        x_orig_dtype = x.dtype
+        s_in = torch.ones([x.shape[0]], device=device, dtype=x_orig_dtype)
+        step_sigmas_cpu = step_sigmas.detach().to(cpu)
+
         prepared_model = model_k.inner_model.inner_model
         saved_shapes = getattr(prepared_model, "latent_shapes", None)
         saved_conds = {}
+        added_mask_keys = []
+        aug = float(_VISUAL_COND_TIMESTEP)
+
+        # 在 CPU 上精确执行 process_latent_in + noise_scaling，整条潜空间不碰 GPU
+        has_nonzero = bool(torch.count_nonzero(video_cpu).item() > 0
+                           or torch.count_nonzero(audio_cpu).item() > 0)
+        if has_nonzero:
+            lat_in = prepared_model.process_latent_in(
+                comfy.nested_tensor.NestedTensor((video_cpu.float(), audio_cpu.float())))
+            v_in_cpu, a_in_cpu = lat_in.unbind()
+            del lat_in
+        else:
+            v_in_cpu = video_cpu.float()
+            a_in_cpu = audio_cpu.float()
+
+        lock_ref_cpu = v_in_cpu.clone() if lock_mask_cpu is not None else None
+        max_denoise = sync_sampler.max_denoise(model_k.inner_model, step_sigmas_cpu)
+        ms = prepared_model.model_sampling
+        x_v = ms.noise_scaling(step_sigmas_cpu[0], noise_v_cpu.float(), v_in_cpu, max_denoise).to(x_orig_dtype)
+        x_a = ms.noise_scaling(step_sigmas_cpu[0], noise_a_cpu.float(), a_in_cpu, max_denoise).to(x_orig_dtype)
+        del v_in_cpu, a_in_cpu
 
         def iter_model_conds():
             for group in getattr(model_k.inner_model, "conds", {}).values():
                 if not group:
                     continue
                 for cd in group:
-                    mc = cd.get("model_conds", {}) if isinstance(cd, dict) else {}
-                    if mc:
-                        yield mc
+                    if isinstance(cd, dict):
+                        mc = cd.get("model_conds")
+                        if isinstance(mc, dict):
+                            yield mc
 
-        def bind_seg(idx, x_v, x_a):
-            """把本窗口的 latent 切片、latent_shapes、关键帧条件装进模型。"""
+        def bind_seg(idx):
+            """只把当前单个窗口切片搬上 GPU，组装 latent_shapes、局部关键帧与局部锁定掩码。"""
             s, e, lock, a0, a1, a_lock = segs[idx]
-            tile_x, tile_shapes = comfy.utils.pack_latents(
-                [x_v[:, :, s:e].contiguous(), x_a[..., a0:a1].contiguous()])
+            xv_win = x_v[:, :, s:e].to(device=device, dtype=x_orig_dtype, non_blocking=False).contiguous()
+            xa_win = x_a[..., a0:a1].to(device=device, dtype=x_orig_dtype, non_blocking=False).contiguous()
+
+            # 若本窗口存在外部锁定/局部保留区（跨段接力锁头或人脸修复掩码），
+            # 在单窗输入侧注入 t≈0.999 干净上下文，并把掩码写入 model_conds["denoise_mask"]，
+            # 让模型前向真正感知到锁定区，而不仅仅是 CPU 事后硬混。
+            win_mask_dev = None
+            if lock_mask_cpu is not None and lock_ref_cpu is not None:
+                lm_cpu = lock_mask_cpu[:, :, s:e] if lock_mask_cpu.shape[2] > 1 else lock_mask_cpu
+                if float(lm_cpu.amin().item()) < 1.0 - 1e-3:
+                    win_mask_dev = lm_cpu.to(device=device, dtype=torch.float32)
+                    if win_mask_dev.shape[2] == 1 and (e - s) > 1:
+                        win_mask_dev = win_mask_dev.expand(1, 1, e - s, win_mask_dev.shape[3], win_mask_dev.shape[4])
+                    if win_mask_dev.shape[3] == 1 or win_mask_dev.shape[4] == 1:
+                        win_mask_dev = win_mask_dev.expand(1, 1, e - s, H, W)
+                    ref_win = lock_ref_cpu[:, :, s:e].to(device=device, dtype=x_orig_dtype)
+                    eps_win = noise_v_cpu[:, :, s:e].to(device=device, dtype=x_orig_dtype)
+                    clean_win = ref_win * aug + eps_win * (1.0 - aug)
+                    m_cast = win_mask_dev.to(x_orig_dtype)
+                    xv_win = (xv_win * m_cast + clean_win * (1.0 - m_cast)).contiguous()
+                    del ref_win, eps_win, clean_win, m_cast
+
+            tile_x, tile_shapes = comfy.utils.pack_latents([xv_win, xa_win])
+            del xv_win, xa_win
             prepared_model.latent_shapes = tile_shapes
             for mc in iter_model_conds():
                 sc = mc.get("latent_shapes")
@@ -2241,68 +2362,116 @@ def _sample_temporal_sync(video, audio, cond, model, seed, sampler, sigmas,
                 if kf is not None and hasattr(kf, "cond"):
                     saved_conds.setdefault(id(kf), (kf, kf.cond))
                     kf.cond = seg_kf[idx]
+                if win_mask_dev is not None:
+                    dm = mc.get("denoise_mask")
+                    if dm is None:
+                        mc["denoise_mask"] = comfy.conds.CONDRegular(win_mask_dev)
+                        added_mask_keys.append(mc)
+                    else:
+                        saved_conds.setdefault(id(dm), (dm, dm.cond))
+                        dm.cond = win_mask_dev
+                elif mc in added_mask_keys:
+                    mc.pop("denoise_mask", None)
             return tile_x, tile_shapes, s, e, lock, a0, a1, a_lock
 
+        # 循环外预分配一次累加缓冲，每步复用 .zero_()，不再反复分配/拷贝整条 FP32
+        v_den = torch.empty_like(x_v, dtype=torch.float32)
+        a_den = torch.empty_like(x_a, dtype=torch.float32)
+        v_wsum = torch.empty(T, device=cpu, dtype=torch.float32)
+        a_wsum = torch.empty(audio_total, device=cpu, dtype=torch.float32)
+        vw_shape = (1, 1, -1) + (1,) * (x_v.dim() - 3)
+
         try:
-            for step_idx in comfy.utils.model_trange(len(step_sigmas) - 1, disable=disable):
+            for step_idx in comfy.utils.model_trange(len(step_sigmas_cpu) - 1, disable=disable):
                 if s_churn > 0:
-                    gamma = min(s_churn / (len(step_sigmas) - 1), 2 ** 0.5 - 1) \
-                        if s_tmin <= step_sigmas[step_idx] <= s_tmax else 0.0
+                    gamma = min(s_churn / (len(step_sigmas_cpu) - 1), 2 ** 0.5 - 1) \
+                        if s_tmin <= step_sigmas_cpu[step_idx] <= s_tmax else 0.0
                 else:
                     gamma = 0.0
-                sigma_hat = step_sigmas[step_idx] * (gamma + 1)
+                sigma_hat_cpu = step_sigmas_cpu[step_idx] * (gamma + 1)
+                sigma_hat_dev = sigma_hat_cpu.to(device=device, dtype=x_orig_dtype)
                 if gamma > 0:
-                    eps = torch.randn_like(x) * s_noise
-                    x = x + eps * (sigma_hat ** 2 - step_sigmas[step_idx] ** 2) ** 0.5
+                    churn_scale = float((sigma_hat_cpu ** 2 - step_sigmas_cpu[step_idx] ** 2) ** 0.5) * float(s_noise)
+                    x_v.add_(torch.randn_like(x_v), alpha=churn_scale)
+                    x_a.add_(torch.randn_like(x_a), alpha=churn_scale)
 
-                streams = comfy.utils.unpack_latents(x, full_shapes)
-                x_v = streams[0]
-                x_a = streams[1] if len(streams) > 1 else None
-                v_den = torch.zeros_like(x_v, dtype=torch.float32)
-                a_den = torch.zeros_like(x_a, dtype=torch.float32) if x_a is not None else None
-                # 时间权重和：融合完统一除，重叠区才是加权平均而不是叠加
-                v_wsum = torch.zeros(x_v.shape[2], device=x_v.device, dtype=torch.float32)
-                a_wsum = (torch.zeros(x_a.shape[-1], device=x_a.device, dtype=torch.float32)
-                          if x_a is not None else None)
-                vw_shape = (1, 1, -1) + (1,) * (x_v.dim() - 3)
+                v_den.zero_()
+                a_den.zero_()
+                v_wsum.zero_()
+                a_wsum.zero_()
 
                 for si in range(len(segs)):
-                    # 同步路径每步都要遍历全部窗口，是最容易点完取消还在干等的地方
                     comfy.model_management.throw_exception_if_processing_interrupted()
-                    tile_x, tile_shapes, s, e, lock, a0, a1, a_lock = bind_seg(si, x_v, x_a)
-                    pred = model_k(tile_x, sigma_hat * s_in, **extra_args)
+                    tile_x, tile_shapes, s, e, lock, a0, a1, a_lock = bind_seg(si)
+                    pred = model_k(tile_x, sigma_hat_dev * s_in, **extra_args)
                     ps = comfy.utils.unpack_latents(pred, tile_shapes)
-                    # 整个窗口都参与（含 lock 段）：这一段在这个窗口里是边缘、在邻居
-                    # 窗口里是中部，两边的预测按羽化权重合成，边缘帧因此也有完整上下文
                     wv = seg_wv[si].view(vw_shape)
-                    v_den[:, :, s:e] += ps[0].float() * wv
-                    v_wsum[s:e] += seg_wv[si]
-                    if a_den is not None and len(ps) > 1:
+                    v_den[:, :, s:e].addcmul_(ps[0].detach().to(cpu, dtype=torch.float32), wv)
+                    v_wsum[s:e].add_(seg_wv[si])
+                    if len(ps) > 1:
                         wa = seg_wa[si]
-                        a_den[..., a0:a1] += ps[1].float() * wa
-                        a_wsum[a0:a1] += wa
+                        a_den[..., a0:a1].addcmul_(ps[1].detach().to(cpu, dtype=torch.float32), wa)
+                        a_wsum[a0:a1].add_(wa)
+                    del tile_x, pred, ps
 
                 prepared_model.latent_shapes = saved_shapes
-                v_den = v_den / v_wsum.clamp_min(1e-6).view(vw_shape)
-                if a_den is not None:
-                    a_den = a_den / a_wsum.clamp_min(1e-6)
-                streams_den = [v_den] if a_den is None else [v_den, a_den]
-                denoised, _ = comfy.utils.pack_latents(streams_den)
+                v_den.div_(v_wsum.clamp_(min=1e-6).view(vw_shape))
+                if lock_mask_cpu is not None and lock_ref_cpu is not None:
+                    v_den.mul_(lock_mask_cpu).addcmul_(lock_ref_cpu, 1.0 - lock_mask_cpu)
+                a_den.div_(a_wsum.clamp_(min=1e-6))
+
                 if callback is not None:
-                    callback({"x": x, "i": step_idx, "sigma": step_sigmas[step_idx],
-                              "sigma_hat": sigma_hat, "denoised": denoised})
-                d = to_d(x, sigma_hat, denoised)
-                x = x + d * (step_sigmas[step_idx + 1] - sigma_hat)
+                    try:
+                        # 仅用单窗口尺寸传预览回调，既匹配 dummy_shapes 又避免整条 pack_latents
+                        pv_x = x_v[:, :, :max_vt]
+                        pa_x = x_a[..., :max_at]
+                        pv_d = v_den[:, :, :max_vt].to(x_orig_dtype)
+                        pa_d = a_den[..., :max_at].to(x_orig_dtype)
+                        px_pack, _ = comfy.utils.pack_latents([pv_x, pa_x])
+                        pd_pack, _ = comfy.utils.pack_latents([pv_d, pa_d])
+                        callback({"x": px_pack, "i": step_idx, "sigma": step_sigmas_cpu[step_idx],
+                                  "sigma_hat": sigma_hat_cpu, "denoised": pd_pack})
+                        del px_pack, pd_pack
+                    except Exception:
+                        pass
+
+                # 分片原地 Euler 更新：不再构造整条 pack_latents 的 denoised_cpu 和全长 d，
+                # CPU 内存峰值再降一半以上。
+                dt = float((step_sigmas_cpu[step_idx + 1] - sigma_hat_cpu).item())
+                inv_s = 1.0 / max(1e-8, float(sigma_hat_cpu.item()))
+                step_k = dt * inv_s
+                for t0 in range(0, T, 32):
+                    t1 = min(T, t0 + 32)
+                    xv_s = x_v[:, :, t0:t1].float()
+                    xv_s.add_(xv_s - v_den[:, :, t0:t1], alpha=step_k)
+                    x_v[:, :, t0:t1].copy_(xv_s.to(x_orig_dtype))
+                    del xv_s
+                xa_f = x_a.float()
+                xa_f.add_(xa_f - a_den, alpha=step_k)
+                x_a.copy_(xa_f.to(x_orig_dtype))
+                del xa_f
+
+            # 在 CPU 上完成 process_latent_out，结果写入闭包，哑占位留在返回路径
+            prepared_model.latent_shapes = saved_shapes
+            lat_out = prepared_model.process_latent_out(
+                comfy.nested_tensor.NestedTensor((x_v.float(), x_a.float())))
+            ov, oa = lat_out.unbind()
+            result_holder[0] = ov.to(cpu, video.dtype)
+            result_holder[1] = oa.to(cpu, audio.dtype)
+            del lat_out, ov, oa
             return x
         finally:
+            del v_den, a_den, v_wsum, a_wsum, x_v, x_a, lock_ref_cpu
             prepared_model.latent_shapes = saved_shapes
             for obj, old_value in saved_conds.values():
                 obj.cond = old_value
+            for mc in added_mask_keys:
+                mc.pop("denoise_mask", None)
 
     sync_sampler = comfy.samplers.KSAMPLER(temporal_sync_euler, extra_options=original_extra,
                                            inpaint_options=original_inpaint)
-    print(f"[H3时间] ⚡ 整条共享轨迹：{len(segs)} 段同步去噪 + 重叠区羽化融合"
-          "（每帧都有完整上下文：无硬切、无边缘台阶）")
+    print(f"[H3时间] ⚡ 整条共享轨迹（真 CPU 驻留）：{len(segs)} 段同步去噪 + 重叠区羽化融合"
+          "（每帧都有完整上下文：无硬切、无边缘台阶、单窗显存）")
     # 共享轨迹每步遍览全部窗口；自适应 tau 按每个窗口自己的分数分布选块，
     # 重叠区两份预测会分叉。固定 top-k 让各窗口预算一致，不改工作流也不换内核。
     try:
@@ -2313,22 +2482,21 @@ def _sample_temporal_sync(video, audio, cond, model, seed, sampler, sigmas,
         _set_sla_shared(True)
         print("[H3时间] SLA：共享轨迹窗口改用固定 top-k（预算一致）")
     try:
-        samples = guider.sample(full_noise, full_nested, sync_sampler, sigmas,
-                                denoise_mask=None, callback=callback,
-                                disable_pbar=disable_pbar, seed=seed)
+        _dummy_out = guider.sample(dummy_noise, dummy_nested, sync_sampler, sigmas,
+                                   denoise_mask=None, callback=callback,
+                                   disable_pbar=disable_pbar, seed=seed)
+        del _dummy_out
     finally:
         if _set_sla_shared is not None:
             _set_sla_shared(False)
-    out_a = None
-    if getattr(samples, "is_nested", False) and len(samples.tensors) > 1:
-        out_a = samples.tensors[1].to("cpu", audio.dtype)
-    out_v = (samples.tensors[0] if getattr(samples, "is_nested", False) else samples)
-    out_v = out_v.to("cpu", video.dtype)
-    del full_nested, full_noise
+    out_v, out_a = result_holder[0], result_holder[1]
+    del dummy_nested, dummy_noise, dummy_v, dummy_a, video_cpu, audio_cpu, noise_v_cpu, noise_a_cpu
     if device.type == "cuda":
-        torch.cuda.empty_cache()
+        comfy.model_management.soft_empty_cache()
+    if out_v is None:
+        out_v = video.detach().to(cpu, video.dtype)
     if out_a is None:
-        out_a = audio.to("cpu", audio.dtype)
+        out_a = audio.detach().to(cpu, audio.dtype)
     return out_v, out_a
 
 
@@ -2353,7 +2521,7 @@ def _sample_temporal_windows(video, audio, cond, model, seed, sampler, sigmas,
     _is_euler = getattr(getattr(sampler, "sampler_function", None), "__name__", "") == "sample_euler"
     if len(windows) > 1 and _is_euler and n_tiles <= 1:
         return _sample_temporal_sync(video, audio, cond, model, seed, sampler, sigmas,
-                                     noise_v, noise_a, windows)
+                                     noise_v, noise_a, windows, prev_mask=prev_mask)
     if len(windows) > 1:
         print("[H3时间] ⚠ 采样器不是 euler、或同时开了空间分块 → 退回逐段接力，"
               "段边界可能有画面突变。要消除突变：采样器用 euler，并断开「空间分块参数」。")
@@ -2424,6 +2592,181 @@ def _sample_temporal_windows(video, audio, cond, model, seed, sampler, sigmas,
 
 
 # ============================================================
+# 跨段二采接力（方案1 + 方案2 · 2026-11-26）
+# ------------------------------------------------------------
+# 让「段1(1→2→3) → 段2(1→2→3)」逐段执行时，二采也能无缝衔接上一段二采尾部，
+# 不必把全片所有段拼成一条巨型潜空间再统一二采（彻底消除整片二采爆显存/内存）：
+#   1) 方案1A（3D 放大垫头消边）：3D 潜空间放大前从上一段 s1 取末尾 pad_t 步垫头，
+#      放大完裁掉，消除 TemporalConv(k=5) 在段首 replicate 补边造成的边界偏移；
+#   2) 方案1B（跨段 s2 锁头 + 软羽化）：从上一段 s2 存档取末尾 lock 步替换本段头部，
+#      前 hard_end 步硬锁（mask=0），交界末 feather 步软过渡（0→1），让模型沿上一段
+#      已经精修好的高清纹理/肤质/曝光自然延展到本段；
+#   3) 方案2（高去噪单向微窗桥接）：当起始 sigma >= 0.45 或用户选「锁头+桥接」时，
+#      对本段头部 39~56 帧极短窗口补跑 2 步低强度桥接去噪（钉死左右两端、只平滑
+#      交界 2~4 步），不回改上一段，兼顾立即出三采与高去噪 0 台阶。
+# ============================================================
+CROSS_SEG_RELAY_MODES = [
+    "自动（推荐）",
+    "仅锁头（快）",
+    "锁头+桥接（高去噪）",
+    "关闭",
+]
+_CROSS_SEG_AUTO_BRIDGE_SIGMA = 0.45
+
+
+def _load_latent_video_cpu(path):
+    """安全读取 .cont.safetensors 里的视频潜空间流到 CPU，失败返回 None。"""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        from safetensors.torch import load_file
+        data = load_file(path, device="cpu")
+        v = data.get("video")
+        if v is None and data:
+            v = next(iter(data.values()))
+        if v is not None and getattr(v, "dim", lambda: 0)() == 5:
+            return v.detach().to("cpu")
+    except Exception as exc:
+        print(f"[H3跨段接力] 读取潜空间档失败（{os.path.basename(path)}）：{exc}")
+    return None
+
+
+def _resolve_cross_seg_relay(prompt, unique_id, mode_label):
+    """通过 Ticket 识别本次是否为「导演台续接单段的二采」，返回上一段 s1/s2 档案路径。
+
+    普通工作流、整片推送（push_film_latent=True）、首段、断链（unlink）、
+    承接帧数=0 一律返回 None，绝不误触发。
+    """
+    if not mode_label or mode_label == "关闭" or not isinstance(prompt, dict):
+        return None
+    import json
+    try:
+        from ..core.csglide_ticket import CAST_TYPES
+    except Exception:
+        return None
+    has_cast = False
+    for spec in prompt.values():
+        if not isinstance(spec, dict) or spec.get("class_type") not in CAST_TYPES:
+            continue
+        has_cast = True
+        raw = (spec.get("inputs") or {}).get("h3_data")
+        if isinstance(raw, str) and raw.strip():
+            try:
+                if json.loads(raw).get("push_film_latent") is True:
+                    return None
+            except Exception:
+                pass
+    if not has_cast:
+        return None
+    try:
+        from .. import banzhang_h3mc_archive as _arc
+        from .. import csglide_chain as _chain
+        name, cid, _ticket = _arc._ticket_identity(prompt, unique_id)
+    except Exception:
+        return None
+    if not name or not cid:
+        return None
+    try:
+        prev_cid = _chain.head_parent(name, cid, fallback_prev=True)
+        if not prev_cid or prev_cid == cid:
+            return None
+        _frm, _to, trim_frames = _chain._span_of(name, cid)
+        trim_frames = int(trim_frames or 0)
+        if trim_frames <= 0:
+            return None
+        prev_s1 = _chain.clip_cont_resolve(name, prev_cid, "s1") or ""
+        prev_s2 = _chain.clip_cont_resolve(name, prev_cid, "s2") or ""
+        if not prev_s1 and not prev_s2:
+            return None
+        return {
+            "name": name,
+            "cid": cid,
+            "prev_cid": prev_cid,
+            "trim_frames": trim_frames,
+            "prev_s1_path": prev_s1,
+            "prev_s2_path": prev_s2,
+        }
+    except Exception as exc:
+        print(f"[H3跨段接力] 档案查询跳过：{exc}")
+        return None
+
+
+def _build_relay_soft_mask(total_t, lock_steps, feather_steps, device):
+    """构造跨段二采时间软掩码 [1, 1, T, 1, 1]（0=硬锁上段 s2，0→1 软过渡，1=自由生成）。"""
+    m = torch.ones((1, 1, int(total_t), 1, 1), dtype=torch.float32, device=device)
+    lock = max(0, min(int(lock_steps), int(total_t) - 1))
+    if lock <= 0:
+        return m
+    fw = max(0, min(int(feather_steps), max(0, lock - 2)))
+    hard_end = lock - fw
+    if hard_end > 0:
+        m[:, :, :hard_end] = 0.0
+    for j in range(fw):
+        m[:, :, hard_end + j] = float(j + 1) / float(fw + 1)
+    return m
+
+
+def _run_seam_bridge_window(out_v, audio, prev_s2_tail, lock_steps, cond, model,
+                            seed, sampler, scheduler_name, n_tiles, tile_overlap):
+    """方案2（单向微窗桥接）：只针对本段头部交界极短窗口（39~56 帧）补跑 2 步低强度桥接。
+
+    左端硬钉上一段 s2 尾部，右端硬钉本段已生成主体，仅对正交界 2~5 步做钟形软掩码重绘，
+    不回改上一段文件，兼顾高去噪 0 台阶与立即出三采。
+    """
+    T = int(out_v.shape[2])
+    if T < lock_steps + 5 or lock_steps < 2:
+        return out_v
+    # 选覆盖 [0, lock_steps + 5) 的最小合法 H3 步数（5k + 2，最小 12 步 = 39 帧）
+    want_t = max(12, lock_steps + 5)
+    k = max(2, (want_t - 2 + 4) // 5)
+    bridge_t = min(T, 5 * k + 2)
+    while bridge_t > T and k > 1:
+        k -= 1
+        bridge_t = 5 * k + 2
+    if bridge_t <= lock_steps + 2 or bridge_t > T:
+        return out_v
+
+    offsets = _frame_offsets(T)
+    total_frames = max(1, offsets[-1])
+    audio_total = int(audio.shape[-1])
+    a_end = max(1, min(audio_total, int(round(offsets[bridge_t] * audio_total / total_frames))))
+
+    v_win = out_v[:, :, :bridge_t].clone()
+    a_win = audio[..., :a_end].contiguous()
+    # 钟形桥接掩码：左锚 [0, left_pin) = 0，右锚 [right_pin, bridge_t) = 0，中间平滑过渡
+    left_pin = max(1, lock_steps - 2)
+    right_pin = min(bridge_t - 2, lock_steps + 3)
+    if right_pin <= left_pin:
+        return out_v
+    bmask = torch.zeros((1, 1, bridge_t, 1, 1), dtype=torch.float32, device=v_win.device)
+    span = right_pin - left_pin
+    for idx in range(span):
+        # 钟形曲线 sin(pi * (idx+0.5) / span)，峰值 0.75，边界自然回落到 0
+        w = 0.75 * math.sin(math.pi * (idx + 0.5) / float(span))
+        bmask[:, :, left_pin + idx] = float(w)
+
+    bridge_sigmas = _build_sigmas(model, scheduler_name, 2, 0.25)
+    bridge_noise = Noise_RandomNoise(int(seed) + 17)
+    nv = bridge_noise.generate_noise({"samples": torch.empty(v_win.shape, dtype=v_win.dtype, device="cpu")})
+    na = bridge_noise.generate_noise({"samples": torch.empty(a_win.shape, dtype=a_win.dtype, device="cpu")})
+    local_cond = _slice_cond_time(cond, 0, offsets[bridge_t], total_frames)
+
+    print(f"[H3跨段接力] 方案2 微窗桥接：头部 {bridge_t} 步（{offsets[bridge_t]} 帧）"
+          f"｜左锚 0..{left_pin} / 桥接 {left_pin}..{right_pin} / 右锚 {right_pin}..{bridge_t}")
+    bridged_v, _ = _sample_spatial_tiled(
+        v_win, a_win, local_cond, model, bridge_noise.seed, sampler, bridge_sigmas,
+        nv, na, n_tiles=n_tiles, overlap=tile_overlap, prev_mask=bmask,
+    )
+    bridged_v = bridged_v.to(device=out_v.device, dtype=out_v.dtype)
+    # 左锚硬保位对位，与上一段 s2 尾部逐位一致
+    if prev_s2_tail is not None and prev_s2_tail.shape[2] >= left_pin:
+        bridged_v[:, :, :left_pin] = prev_s2_tail[:, :, :left_pin].to(out_v.device, out_v.dtype)
+    out_v[:, :, :bridge_t] = bridged_v
+    del v_win, a_win, nv, na, bmask, bridged_v
+    return out_v
+
+
+# ============================================================
 # 主节点（内置放大 + 分块重采样）
 # ============================================================
 class BanZhang_MMH3_Upscale:
@@ -2470,7 +2813,16 @@ class BanZhang_MMH3_Upscale:
                                                               "（先切时间、每段内再切空间）。\n"
                                                               "段与段之间靠「上一段的真实输出锁进下一段开头」接力，"
                                                               "那段只读不重画，所以内容不会漂移、接缝不会重影。"}),
+                "跨段接力": (CROSS_SEG_RELAY_MODES, {
+                    "default": "自动（推荐）",
+                    "tooltip": "逐段一采→二采→三采时的跨段无缝接续机制（仅在导演台续接段生效，首段/断链/整片推送自动跳过）：\n"
+                               "· 自动（推荐）：3D放大垫头消边 + 锁上段二采尾部软过渡；高去噪(≥0.45)自动追加头部微窗桥接\n"
+                               "· 仅锁头（快）：3D放大垫头 + 上段二采锁头软过渡，不跑桥接小窗\n"
+                               "· 锁头+桥接（高去噪）：强制追加头部 39 帧交界桥接小窗，高去噪也 0 台阶\n"
+                               "· 关闭：按旧行为独立重采样",
+                }),
             },
+            "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"},
         }
 
     RETURN_TYPES = ("LATENT",)
@@ -2479,10 +2831,8 @@ class BanZhang_MMH3_Upscale:
     CATEGORY = "👨‍🏫班长/MiniMax H3"
 
     @classmethod
-    def VALIDATE_INPUTS(cls, lora_file=None, **kwargs):
-        # 内置 LoRA 文件存在性校验（combo 值可能来自别的机器、或文件已被移动）：
-        # 不存在 → 节点红框、队列拦截，与原生 LoRA 加载器体验一致。
-        # 其余输入由框架按类型 / 范围做默认校验，**kwargs 统一吞掉。
+    def VALIDATE_INPUTS(cls, lora_file=None):
+        # 仅接管内置 LoRA 文件存在性校验，其余控件保持 ComfyUI 框架原生范围/下拉校验。
         if lora_file:
             name = str(lora_file).strip().replace("\\", "/")
             if name != BUILTIN_LORA_OFF and folder_paths.get_full_path("loras", name) is None:
@@ -2491,14 +2841,32 @@ class BanZhang_MMH3_Upscale:
                         "或在顶部下拉选「🚫 关闭」。")
         return True
 
-    def enhance(self, 潜空间, 条件, 模型, sigmas=None, 随机种子=0, 采样器="sa_solver",
+    def enhance(self, 潜空间, 条件, 模型, sigmas=None, 随机种子=0, 采样器="euler",
                 调度器="simple", 步数=1, 去噪强度=0.2,
                 lora_file=BUILTIN_LORA_OFF, lora_strength=1.0,
-                放大参数=None, 空间分块参数=None, 时间分块参数=None):
+                放大参数=None, 空间分块参数=None, 时间分块参数=None,
+                跨段接力="自动（推荐）", prompt=None, unique_id=None):
+        samples = 潜空间["samples"]
+        if not is_h3_av_latent(samples):
+            raise ValueError("期望 MiniMax H3 AV 潜变量（嵌套 视频+音频）")
+        video, audio = samples.tensors[0], samples.tensors[1]
+        if video.shape[0] != 1:
+            raise ValueError("仅支持 Batch 1")
+
+        # 提前直通判断：条件未升级且确定不放大时，在读 LoRA / 读跨段档案前直接返回，零额外开销。
+        _will_not_upscale = (
+            放大参数 is None
+            or (放大参数.get("mode_code", "scale") == "scale"
+                and float(放大参数.get("scale", 1.0)) <= 1.0)
+        )
+        if not _hd_upgraded(潜空间) and _will_not_upscale:
+            print("[H3终极放大] 条件未升级（与一采逐字相同）且画布尺寸未变 —— "
+                  "提前跳过 LoRA 与重采样，潜空间原样输出")
+            return (潜空间,)
+
         # ── 内置 LoRA 注入（必须在一切采样 / load_models_gpu 之前）──────────
-        # 这里打一次补丁后，后续预显影、强制全量加载、分块 clone（见下方
-        # n_tiles>1 分支）都会自动携带补丁，结尾 unload_model_and_clones 统一
-        # 清理；LoRA 只读盘一次，全部空间/时间分块共享同一个 patched model。
+        # 这里打一次补丁后，后续分块 clone（见下方 n_tiles>1 分支）都会自动携带补丁；
+        # LoRA 只读盘一次，全部空间/时间分块共享同一个 patched model。
         lora_name = str(lora_file or "").strip().replace("\\", "/")
         try:
             lora_strength_f = float(lora_strength)
@@ -2513,6 +2881,8 @@ class BanZhang_MMH3_Upscale:
                     "与选择时一致；或在顶部下拉选「🚫 关闭」。")
             lora_sd = comfy.utils.load_torch_file(lora_path, safe_load=True)
             模型, matched = _apply_lora_to_model(模型, lora_sd, lora_strength_f)
+            # 补丁已注入 ModelPatcher，立即释放原始 LoRA state_dict（几百 MB~数 GB 内存）
+            del lora_sd
             if matched == 0:
                 raise RuntimeError(
                     f"[H3终极放大] 内置 LoRA 无效：{lora_name}\n"
@@ -2527,26 +2897,92 @@ class BanZhang_MMH3_Upscale:
         sampler = comfy.samplers.sampler_object(采样器)
         if sigmas is None:
             sigmas = _build_sigmas(模型, 调度器, 步数, 去噪强度)
-
-        samples = 潜空间["samples"]
-        if not is_h3_av_latent(samples):
-            raise ValueError("期望 MiniMax H3 AV 潜变量（嵌套 视频+音频）")
-        video, audio = samples.tensors[0], samples.tensors[1]
-        if video.shape[0] != 1:
-            raise ValueError("仅支持 Batch 1")
         # 上游局部掩码（人脸修复台的 noise_mask）：只取视频那一路，放大后再对齐尺寸。
         # 没有就一路保持 None —— 老工作流行为逐字不变（不写掩码 = 全重绘）。
         prev_video_mask = (潜空间.get("noise_mask") if isinstance(潜空间, dict) else None)
         if getattr(prev_video_mask, "is_nested", False):
             prev_video_mask = prev_video_mask.unbind()[0]
 
-        # 1. 内置放大（_run_upscale 内部仍兼容老工作流残留的 ⚡ 插值标签）
+        # 0. 跨段二采接力解析（方案1 + 方案2）
+        relay_info = _resolve_cross_seg_relay(prompt, unique_id, 跨段接力)
+        relay_lock_steps = 0
+        relay_feather_steps = 0
+        relay_s2_tail = None
+
+        # 1. 内置放大（方案1A：续接段从上一段 s1 取末尾垫头进 3D 放大，消除时间卷积边界效应）
+        # 若后续开启时间分块，直接把放大结果留在 CPU，避免整条 4 倍面积视频潜空间重返 GPU。
+        keep_video_cpu = 时间分块参数 is not None
         h0, w0 = video.shape[3], video.shape[4]
         if 放大参数 is not None:
-            video = _run_upscale(video, 放大参数)
+            pad_t = 0
+            video_for_up = video
+            if relay_info and relay_info.get("prev_s1_path"):
+                prev_s1_v = _load_latent_video_cpu(relay_info["prev_s1_path"])
+                if prev_s1_v is not None and tuple(prev_s1_v.shape[:2]) == tuple(video.shape[:2]) \
+                        and tuple(prev_s1_v.shape[3:]) == tuple(video.shape[3:]):
+                    from .banzhang_h3_pin import _steps_covering
+                    # 从 prev_s1_v 尾部倒扣与本段重叠的步数，必须按 from_tail=True 换算
+                    ov_steps, _ = _steps_covering(
+                        relay_info["trim_frames"], int(prev_s1_v.shape[2]), from_tail=True)
+                    avail_before = int(prev_s1_v.shape[2]) - int(ov_steps)
+                    if avail_before > 0:
+                        pad_t = min(6, avail_before)
+                        cat_dev = torch.device("cpu") if keep_video_cpu else video.device
+                        pad_head = prev_s1_v[:, :, avail_before - pad_t:avail_before].to(
+                            device=cat_dev, dtype=video.dtype)
+                        video_for_up = torch.cat([pad_head, video.to(device=cat_dev)], dim=2)
+                        del pad_head
+                        print(f"[H3跨段接力] 方案1A 3D放大垫头：取上段 {relay_info['prev_cid']} s1 "
+                              f"前序 {pad_t} 步防卷积边界偏移")
+                del prev_s1_v
+            video = _run_upscale(
+                video_for_up, 放大参数,
+                out_device=(torch.device("cpu") if keep_video_cpu else None))
+            if pad_t > 0:
+                video = video[:, :, pad_t:].contiguous()
+            del video_for_up
+        elif keep_video_cpu and video.device.type != "cpu":
+            video = video.detach().to("cpu")
 
         B, C, T, H, W = video.shape
         upscaled = (H, W) != (h0, w0)
+
+        # 去噪强度=0（或空 sigmas）：跳过重采样，直接输出放大后的潜空间（不除零崩溃）
+        if sigmas is None or sigmas.numel() <= 1:
+            print("[H3终极放大] 去噪强度为 0（或 sigmas 为空）—— 跳过重采样，直接输出当前潜空间")
+            out_dev = comfy.model_management.intermediate_device()
+            latent_skip = {"samples": comfy.nested_tensor.NestedTensor(
+                (video.to(device=out_dev), audio.to(device=out_dev)))}
+            if prev_video_mask is not None:
+                pm_fit = _fit_prev_mask(prev_video_mask, video)
+                latent_skip["noise_mask"] = comfy.nested_tensor.NestedTensor(
+                    (pm_fit.to(device=out_dev, dtype=video.dtype),
+                     torch.zeros_like(audio[:, :1].to(device=out_dev))))
+            return (latent_skip,)
+
+        # 1.1 方案1B：读上一段 s2 潜空间末尾替换本段头部，并叠加硬锁+软过渡掩码
+        if relay_info and relay_info.get("prev_s2_path"):
+            prev_s2_v = _load_latent_video_cpu(relay_info["prev_s2_path"])
+            if prev_s2_v is not None:
+                if (int(prev_s2_v.shape[1]), int(prev_s2_v.shape[3]), int(prev_s2_v.shape[4])) == (C, H, W):
+                    from .banzhang_h3_pin import _steps_covering
+                    lock_s, _ = _steps_covering(relay_info["trim_frames"], T, from_tail=False)
+                    lock_s = min(int(lock_s), int(prev_s2_v.shape[2]), max(0, T - 2))
+                    if lock_s >= 2:
+                        relay_lock_steps = lock_s
+                        relay_feather_steps = min(2, max(0, lock_s - 2))
+                        relay_s2_tail = prev_s2_v[:, :, -lock_s:].clone()
+                        video = video.clone()
+                        video[:, :, :lock_s] = relay_s2_tail.to(device=video.device, dtype=video.dtype)
+                        relay_mask = _build_relay_soft_mask(T, lock_s, relay_feather_steps, video.device)
+                        prev_video_mask = _merge_masks(prev_video_mask, relay_mask)
+                        print(f"[H3跨段接力] 方案1B 锁头接力：承接上段 {relay_info['prev_cid']} 二采末 "
+                              f"{lock_s} 步（对应 {relay_info['trim_frames']} 帧｜硬锁 {lock_s - relay_feather_steps} 步"
+                              f" + 软羽化 {relay_feather_steps} 步）")
+                else:
+                    print(f"[H3跨段接力] ⚠ 上段 {relay_info['prev_cid']} 二采网格 "
+                          f"{tuple(prev_s2_v.shape[3:])} 与本段放大后 {(H, W)} 不一致，已安全跳过锁头")
+            del prev_s2_v
 
         # 1.2 「条件未升级」只说明导演台那份重采样条件与一采逐字相同（面板倍数 ≤ 1、
         # 无参考素材、首尾帧模式），它描述的是**条件**，不是**这次要不要干活**。
@@ -2627,49 +3063,44 @@ class BanZhang_MMH3_Upscale:
                   "           每块只看到自己那段画面（要求与画布同网格）；\n"
                   "        ③ 显存允许时把「显存预设」往上调一档：瓦片更大 → 块更少。")
 
-        noise_v = noise.generate_noise({"samples": torch.zeros_like(video, dtype=torch.float32)})
-        noise_a = noise.generate_noise({"samples": torch.zeros_like(audio, dtype=torch.float32)})
+        # 在 CPU 上按形状生成噪声，不再在 GPU 上先分配整条 FP32 全零张量再生成整条 GPU 噪声
+        noise_v = noise.generate_noise({"samples": torch.empty(video.shape, dtype=video.dtype, device="cpu")})
+        noise_a = noise.generate_noise({"samples": torch.empty(audio.shape, dtype=audio.dtype, device="cpu")})
 
-        # ── 采样前把主模型完整加载进显存，并把加载状态打出来 ─────────────────
-        # 背景：ComfyUI 加载模型时会按它自己对激活需求的估算决定「全量加载」还是
-        # 「部分加载（lowvram，权重留在内存、forward 逐层搬上卡）」。估算偏保守时
-        # 走部分加载 —— 表现恰好是：显存读数偏低、同一工作流耗时在 1 分钟与 1 小时
-        # 之间随机跳变（取决于加载瞬间的空闲显存，见三采耗时异常报告：10.8 GB
-        # 的读数 + 同形状块耗时差 3.7 倍 + 49 秒与 51 分钟反转）。
-        # 显式 force_full_load 消除这个抖动；真放不下时 ComfyUI 仍会自动降级，不会崩。
-        #
-        # 20261104：判据改用 ComfyUI 自己的状态位，不再自己比 loaded_size 字节。
-        # 旧写法 `loaded_size() >= model_size()` 只在旧式 ModelPatcher 的 full_load
-        # 路径成立（那里 mem_counter 被强制设成 model_size）；新版 DynamicModelPatcher
-        # 的 loaded_size() = vbar.loaded_size() + 已驻留，语义是「当前驻留多少」，
-        # 恒远小于模型总量 → 必然打出 0% 误报，把正常的动态加载说成「显存不足」，
-        # 让用户白降画布、白换卡。而真放不下时 full_load 分支的 model.to(device)
-        # 会直接抛 OOM，被下面 except 抓走，也走不到那条告警。
-        # 权威判据：① is_dynamic() → 按需动态加载，是设计行为；② model_lowvram
-        # → 才是在逐层搬权重。
-        try:
-            comfy.model_management.load_models_gpu([模型], force_full_load=True)
-            _ms, _ls = int(模型.model_size()), int(模型.loaded_size())
-            _dyn = bool(getattr(模型, "is_dynamic", lambda: False)())
-            _low = bool(getattr(getattr(模型, "model", None), "model_lowvram", False))
-            if _dyn:
-                print(f"[H3终极放大] 动态权重加载：当前驻留 {_fmt_mem(_ls)} / 全模型 {_fmt_mem(_ms)}"
-                      f"（按需搬入显存，属正常机制，不是显存不足）")
-            elif _low:
-                print(f"[H3终极放大] ⚠ 显存不足：当前只驻留 {_fmt_mem(_ls)} / {_fmt_mem(_ms)}"
-                      f"（{_ls * 100 // max(1, _ms)}%），forward 会逐层搬权重，"
-                      f"耗时会成倍上涨。请降低画布/倍数，或换更大显存。")
-            else:
-                print(f"[H3终极放大] 模型已全量进显存：{_fmt_mem(_ms)} ✓")
-        except Exception as exc:
-            print(f"[H3终极放大] ⚠ 预加载主模型失败（{exc}），交由采样器自行加载")
-
-        # 分块开启（n_tiles>1）时，给模型挂全局坐标注入 wrapper：让每个 tile 的 video
-        # 段拿到整幅坐标系下的真实位置（防分身/防接缝）。clone 避免污染原模型，
-        # 后续本节点卸载模型时按 clone 处理。
+        # 分块开启（n_tiles>1）时先 clone 并挂全局坐标注入 wrapper，避免预加载原模型后
+        # 又因 clone 触发 detach 再重装一次。
         if n_tiles > 1:
             模型 = 模型.clone()
             _install_tile_pos(模型)
+
+        # ── 主模型加载策略：尊重 ComfyUI 动态显存与真实显存预算 ─────────────
+        # 不再无条件 force_full_load=True（否则小显存/非 DynamicVRAM 下会绕过预算把
+        # 十几 GB 主模型硬塞进显存，顶爆 Windows 共享显存 / 系统 RAM）。
+        # DynamicVRAM 由 guider.sample 按需动态加载；普通模式仅在空闲显存充裕时预加载。
+        try:
+            _ms = int(模型.model_size())
+            _dyn = bool(getattr(模型, "is_dynamic", lambda: False)())
+            if _dyn:
+                _ls = int(模型.loaded_size())
+                print(f"[H3终极放大] 动态权重加载：当前驻留 {_fmt_mem(_ls)} / 全模型 {_fmt_mem(_ms)}"
+                      f"（按需搬入显存，交由采样器按单窗预算调度）")
+            else:
+                _dev = comfy.model_management.get_torch_device()
+                _free = comfy.model_management.get_free_memory(_dev) if _dev.type == "cuda" else 0
+                if _free > _ms + 2 * (1024 ** 3):
+                    comfy.model_management.load_models_gpu([模型])
+                    _ls = int(模型.loaded_size())
+                    _low = bool(getattr(getattr(模型, "model", None), "model_lowvram", False))
+                    if _low:
+                        print(f"[H3终极放大] ⚠ 显存吃紧：当前驻留 {_fmt_mem(_ls)} / {_fmt_mem(_ms)}"
+                              f"（{_ls * 100 // max(1, _ms)}%），已启用部分换出以防爆显存。")
+                    else:
+                        print(f"[H3终极放大] 模型已进显存：{_fmt_mem(_ms)} ✓")
+                else:
+                    print(f"[H3终极放大] 空闲显存 {_fmt_mem(_free)} / 模型 {_fmt_mem(_ms)}，"
+                          "跳过强制全量预加载，交由采样器按预算按需调度。")
+        except Exception as exc:
+            print(f"[H3终极放大] ⚠ 预加载检查跳过（{exc}），交由采样器自行加载")
 
         # 掩码对齐到放大后的网格：内置放大改了 H/W，原掩码尺寸不再匹配
         prev_video_mask = _fit_prev_mask(prev_video_mask, video)
@@ -2688,6 +3119,38 @@ class BanZhang_MMH3_Upscale:
                 n_tiles=n_tiles, overlap=tile_overlap,
                 prev_mask=prev_video_mask,
             )
+        del noise_v, noise_a
+
+        # 方案1B 收尾兜底：确保硬锁区与上段 s2 逐位一致，软羽化区平滑衔接
+        if relay_lock_steps >= 2 and relay_s2_tail is not None:
+            out_v = out_v.clone()
+            hard_end = relay_lock_steps - relay_feather_steps
+            tail_dev = relay_s2_tail.to(device=out_v.device, dtype=out_v.dtype)
+            if hard_end > 0:
+                out_v[:, :, :hard_end] = tail_dev[:, :, :hard_end]
+            for j in range(relay_feather_steps):
+                alpha = float(j + 1) / float(relay_feather_steps + 1)
+                idx = hard_end + j
+                out_v[:, :, idx] = (
+                    tail_dev[:, :, idx].float() * (1.0 - alpha)
+                    + out_v[:, :, idx].float() * alpha
+                ).to(out_v.dtype)
+            # 方案2 自适应单向微窗桥接：高起始 sigma 或用户选「锁头+桥接」时执行
+            start_sigma = float(sigmas[0].item()) if sigmas is not None and len(sigmas) > 0 else float(去噪强度)
+            need_bridge = (
+                跨段接力 == "锁头+桥接（高去噪）"
+                or (跨段接力 == "自动（推荐）" and start_sigma >= _CROSS_SEG_AUTO_BRIDGE_SIGMA)
+            )
+            if need_bridge:
+                try:
+                    out_v = _run_seam_bridge_window(
+                        out_v, audio, relay_s2_tail, relay_lock_steps,
+                        条件, 模型, noise.seed, sampler, 调度器,
+                        n_tiles=n_tiles, tile_overlap=tile_overlap,
+                    )
+                except Exception as exc:
+                    print(f"[H3跨段接力] ⚠ 微窗桥接跳过（保留锁头结果）：{exc}")
+
         # 音频恒透传（2026-11-08 定案）：本节点重采样会联合算出一条重绘音频，
         # 但时间轴音频在导演台已被写进 AV latent 声音流、用 noise_mask=0 锁死作驱动，
         # 任何 lerp / 替换都会稀释它，造成音色漂移、口型失配、节奏改变。
@@ -2695,21 +3158,20 @@ class BanZhang_MMH3_Upscale:
         # 输出永远回一采的原始 audio，等价于旧「音频重绘强度=0」。
         out_a = audio
         print("[H3混] 音频恒透传（重绘结果已丢弃，驱动音频原样保留）")
-        # 输出设备统一：out_v / out_a 必须落在同一设备，否则下游节点（VAE 解码、保存、
-        # 再打包 NestedTensor）内部一旦 torch.cat 两个张量就又跨设备报错。以放大后
-        # video 所在设备为准（与 sample_piece 收尾的 intermediate_device 惯例一致）。
-        out_dev = video.device
+        # 输出设备统一：遵循 ComfyUI intermediate_device（默认 CPU）惯例，
+        # 避免把放大 4 倍后的整条长视频潜空间硬搬回 GPU 常驻；同时保证 out_v / out_a 同设备。
+        out_dev = comfy.model_management.intermediate_device()
         out_v = out_v.to(device=out_dev)
         out_a = out_a.to(device=out_dev)
         _tail_health_check(out_v)
 
-        if hasattr(模型, "clone_base_uuid"):
-            comfy.model_management.unload_model_and_clones(模型, unload_additional_models=False)
-            comfy.model_management.soft_empty_cache()
+        # 不再粗暴调用 unload_model_and_clones(模型) 把十几 GB 的基础主模型整模踢出显存
+        # （避免三采/下段反复重载导致内存抖动）；仅清缓存碎片，clone 随作用域结束由 ComfyUI 自然回收。
+        comfy.model_management.soft_empty_cache()
         latent_out = {"samples": comfy.nested_tensor.NestedTensor((out_v, out_a))}
-        if prev_video_mask is not None:
+        if prev_video_mask is not None and relay_lock_steps == 0:
             # 掩码保留契约：上游标好的局部保留区原样带下去，音频整段保留。
-            # 两支必须同设备，否则下游 pack_latents 的 torch.cat 会跨设备报错。
+            # 跨段接力自己的临时锁头掩码不往外透传，避免干扰下游。
             latent_out["noise_mask"] = comfy.nested_tensor.NestedTensor(
                 (prev_video_mask.to(device=out_dev, dtype=out_v.dtype),
                  torch.zeros_like(out_a[:, :1])))

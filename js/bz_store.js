@@ -35,6 +35,7 @@ class BzChainStore extends EventTarget {
     this._inflight = new Map();  // name -> 进行中的拉取 Promise
     this._dirty = new Set();     // 拉取进行中又收到信号的片名
     this._wanted = new Set();    // 当前有订阅者的片名
+    this._subCount = new Map();  // name -> 活跃订阅者计数（防单节点退订误杀同片其他节点）
     this._opt = new Map();       // name -> {clip, seq, at} 未被后端回声确认的乐观切段
     this._reconcile = new Map(); // name -> {timer, tries} 乐观对账重试状态
     this._installed = false;
@@ -100,13 +101,23 @@ class BzChainStore extends EventTarget {
       if (ev.detail.name === name) safe(ev.detail);
     };
     this.addEventListener(STORE_FILM_EVENT, handler);
+    this._subCount.set(name, (this._subCount.get(name) || 0) + 1);
     this._wanted.add(name);
     const cached = this._film.get(name);
     if (cached) safe({ name, film: cached, prev: null, reason: "cached", immediate: true });
     else this.touch(name, "subscribe");
+    let unsubbed = false;
     return () => {
+      if (unsubbed) return;
+      unsubbed = true;
       this.removeEventListener(STORE_FILM_EVENT, handler);
-      this._wanted.delete(name);
+      const left = (this._subCount.get(name) || 1) - 1;
+      if (left <= 0) {
+        this._subCount.delete(name);
+        this._wanted.delete(name);
+      } else {
+        this._subCount.set(name, left);
+      }
     };
   }
 

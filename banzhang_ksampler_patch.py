@@ -7,6 +7,7 @@
 """
 
 import logging
+import os
 
 import torch
 
@@ -97,10 +98,23 @@ def _restore_pinned_tail(out, tag="H3 尾帧回填"):
         tail = max(0, int(spec.get("tail") or 0))
         if head <= 0 and tail <= 0:
             return
-        from .nodes.csglide_clip import CSGlideClipLoadCS
-        ref, _info = CSGlideClipLoadCS().load(
-            片名=spec.get("name") or "", 段落=spec.get("cid") or "", 版本=0,
-            没有档案时="直通（不回填）")
+        from .nodes.csglide_clip import CSGlideClipLoadCS, _read_st
+        ref = None
+        pin_path = str(spec.get("path") or "")
+        if pin_path and os.path.isfile(pin_path):
+            try:
+                tensors = _read_st(pin_path)
+                streams_ref = [tensors[k] for k in ("video", "audio") if k in tensors]
+                if streams_ref:
+                    samples_ref = (streams_ref[0] if len(streams_ref) == 1
+                                   else comfy.nested_tensor.NestedTensor(streams_ref))
+                    ref = {"samples": samples_ref}
+            except Exception:
+                ref = None
+        if ref is None:
+            ref, _info = CSGlideClipLoadCS().load(
+                片名=spec.get("name") or "", 段落=spec.get("cid") or "", 版本=0,
+                没有档案时="直通（不回填）")
         if not ref or ref.get("bz_empty") or ref.get("samples") is None:
             print("[%s] 本段还没有旧版潜空间 —— 本次跳过，下次重抽再用它。" % tag)
             return

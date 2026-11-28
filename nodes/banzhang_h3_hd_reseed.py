@@ -22,8 +22,13 @@ import torch.nn.functional as F
 # comfy-core MiniMax H3 的画布约束（与 comfy_extras/nodes_minimax_h3.py 保持一致）
 CANVAS_MULTIPLE = 32
 MAX_PIXELS = 768 * 1344
-BASE_FPS = 24
-AUDIO_LATENT_FPS = 40
+from ..core import csglide_ledger as _ledger
+from ..core import csglide_audio_io as _audio_io
+
+BASE_FPS = _ledger.FPS
+
+# 格率与帧→格换算的真值只在帧账层存一份（20261123）。
+AUDIO_LATENT_FPS = _ledger.AUDIO_LATENT_FPS
 
 
 def _align_frame_count(n):
@@ -132,17 +137,32 @@ class BanZhang_H3_HDReseed:
             except Exception as e:
                 raise ValueError(f"🎬 H3 高清重采预置：音频编码失败 —— {e}")
 
-            # 音频流时间轴独立于视频流（40 latent帧/秒），按公式校验，不与视频流混对
-            at_expect = round(m / BASE_FPS * AUDIO_LATENT_FPS)
+            # 音频流时间轴独立于视频流（40 latent帧/秒），换算走帧账唯一口
+            at_expect = _ledger.audio_latent_t(m)
             ta = int(az.shape[-1])
             if ta > at_expect:
                 az = az[..., :at_expect]
             elif ta < at_expect:
-                az = torch.cat(
-                    [az, torch.zeros_like(az[..., :1]).expand(*az.shape[:-1], at_expect - ta)],
-                    dim=-1,
-                )
-                print(f"⚠️ [H3 高清重采预置] 音频比视频短 {at_expect - ta} 个音频latent帧，尾部补静音。")
+                lack = at_expect - ta
+                # 「补静音」必须是**编码过的静音**：zeros 解码是固定低频底噪，
+                # 不是静音。旧版这里 zeros_like 却打印「尾部补静音」，文案在骗人
+                # （20261123，与 _empty_av_latent 同一病灶）。
+                z_sil = _audio_io.silence_audio_latent(音频VAE)
+                if z_sil is not None and int(z_sil.shape[-1]) > 0:
+                    g = int(z_sil.shape[-1])
+                    pad = (z_sil.repeat(1, 1, 1, (lack + g - 1) // g)[..., :lack]
+                           .to(device=az.device, dtype=az.dtype))
+                    if int(pad.shape[0]) != int(az.shape[0]):
+                        pad = pad.expand(int(az.shape[0]), -1, -1, -1)
+                    az = torch.cat([az, pad], dim=-1)
+                    print(f"⚠️ [H3 高清重采预置] 音频比视频短 {lack} 个音频latent帧，尾部补真静音。")
+                else:
+                    az = torch.cat(
+                        [az, torch.zeros_like(az[..., :1]).expand(*az.shape[:-1], lack)],
+                        dim=-1,
+                    )
+                    print(f"⚠️ [H3 高清重采预置] 音频比视频短 {lack} 个音频latent帧，"
+                          "但静音编码不可用 —— 只能补零 latent，听感会是低频底噪而非静音。")
 
             # AV 拼接：重用 comfy-core ConcatAVLatent（音视频流各自时间轴直接打包）
             try:

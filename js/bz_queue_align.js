@@ -88,24 +88,46 @@ function deliveryKindOf(workflow) {
    不检查。普通工作流（无导演台）直接放行。 */
 
 /* 合并节点的「哪一采」由它的画面来自哪一路 VAE 解码决定。
-   与后端 banzhang_video_tools._declare_film_identity() 同一口径：最多向上看 4 跳，
-   碰到 VAE 解码就认下来；碰到另一个视频合并节点必须停 —— 超分/插帧链的画面来自
-   上一采的合并节点，那是衍生片，不能算这一采的分段片。 */
+   与后端 banzhang_video_tools._declare_film_identity() 同一口径：只沿画面输入
+   （图像/视频/帧流）向上看，绝不沿音频口爬向 VAEDecodeAudio；碰到视频 VAE 解码
+   就认下来；碰到另一个视频合并节点必须停。 */
 function combineDecodeRoot(out, nid) {
   const seen = new Set();
-  let frontier = Object.values(((out[nid] || {}).inputs) || {})
-    .filter(v => Array.isArray(v) && v.length === 2).map(v => String(v[0]));
-  for (let hop = 0; hop < 4 && frontier.length; hop++) {
+  const ins = ((out[nid] || {}).inputs) || {};
+  const visualKeys = ["🖼️ 图像", "🎬 视频文件", "🎞️ 帧流", "images", "video"];
+  let frontier = [];
+  for (const k of visualKeys) {
+    const v = ins[k];
+    if (Array.isArray(v) && v.length === 2) frontier.push(String(v[0]));
+  }
+  if (!frontier.length) {
+    frontier = Object.entries(ins)
+      .filter(([k, v]) => k !== "🎵 音频" && k !== "audio" && Array.isArray(v) && v.length === 2)
+      .map(([, v]) => String(v[0]));
+  }
+  for (let hop = 0; hop < 8 && frontier.length; hop++) {
     const nxt = [];
     for (const id of frontier) {
       if (seen.has(id)) continue;
       seen.add(id);
       const spec = out[id] || {};
       const cls = String(spec.class_type || "");
-      /* 覆盖 VAEDecode / VAEDecodeAudio / VAEDecodeTiled / BanZhang_H3VAEDecodeFast。 */
-      if (cls.indexOf("VAEDecode") >= 0) return id;
+      /* 仅视频 VAE 解码（排除 VAEDecodeAudio）。 */
+      if (cls.indexOf("VAEDecode") >= 0 && cls !== "VAEDecodeAudio") return id;
       if (cls === "banzhangVideoCombine") continue;
-      for (const v of Object.values(spec.inputs || {})) {
+      const sin = spec.inputs || {};
+      if (cls === "BanZhang_FaceFixStudio") {
+        const fv = sin.frames;
+        if (Array.isArray(fv) && fv.length === 2) nxt.push(String(fv[0]));
+        continue;
+      }
+      if (cls === "BanZhang_RouteSwitch") {
+        const sel = parseInt(sin.selected, 10) || 1;
+        const sv = sin["input_" + sel];
+        if (Array.isArray(sv) && sv.length === 2) nxt.push(String(sv[0]));
+        continue;
+      }
+      for (const v of Object.values(sin)) {
         if (Array.isArray(v) && v.length === 2) nxt.push(String(v[0]));
       }
     }
@@ -149,9 +171,17 @@ function preflightOf(workflow) {
     }
   }
   /* 20261111 阶段 1：💾 续拍存档已并入 🎬 H3 VAE 快速解码，画布不再有存档节点。
-     一采/二采各挂一个解码是正常拓扑，这里只要求「至少一个」，不再数唯一开关。 */
+     一采/二采各挂一个解码是正常拓扑，这里只要求「至少一个」；
+     例外：组模式下仅启用纯视频阶段（三采 RelayVSR / 超分 RTX / RIFE）时，一二采
+     已被 applyGroupScope 裁掉，合法无 VAE 解码，不得拦截。 */
   const decodes = entries.filter(([, n]) => n.class_type === "BanZhang_H3VAEDecodeFast");
-  if (!decodes.length) errors.push("画布上没有「🎬 H3 VAE 快速解码」节点 —— 续拍存档、阶段判定和分段片认片现在都由它承担，请至少接一个");
+  const hasVideoStage = entries.some(([, n]) =>
+    /RelayVSR|RTX_SuperResolution|RIFE_Interpolation/i.test(String(n.class_type || "")))
+    || Boolean(h3.stage_flow && Array.isArray(h3.stage_flow.stages)
+      && h3.stage_flow.stages.some((g) => g && g.kind === "video" && g.enabled));
+  if (!decodes.length && !hasVideoStage) {
+    errors.push("画布上没有「🎬 H3 VAE 快速解码」节点 —— 续拍存档、阶段判定和分段片认片现在都由它承担，请至少接一个");
+  }
   /* 声明式收片（20261111 起）：_declare_film_identity() 给每个合并节点自报
      bz_role / bz_cid / bz_stage，csglide_chain.py 按
      「segment + 本段 cid + 时间轴当前选中阶段」精确锁定一片。一采/二采/三采各接一个
@@ -288,8 +318,34 @@ function install() {
         const groupDetected = cnode && cnode.bzStageDetected;
         let unifiedPosts = false;
         if (groupDetected && groupDetected.mode === "group") {
-          const enabled = enabledStages(cnode).map((s) => s.id);
+          const stageOverride = Array.isArray(workflow.bz_stage_override) && workflow.bz_stage_override.length
+            ? workflow.bz_stage_override.map(String)
+            : null;
+          if (stageOverride) delete workflow.bz_stage_override;
+          const enabled = stageOverride || enabledStages(cnode).map((s) => s.id);
           const disabledPosts = disabledPostGroups(cnode).map((g) => g.id);
+          /* 低显存分阶子单：同步覆写提交副本中导演台 h3_data.stage_flow，
+             让后端 stage_bus 与提交前 preflight 只看到本次子单启用的阶段。 */
+          if (stageOverride && workflow.output && workflow.output[String(cnode.id)]) {
+            try {
+              const de = workflow.output[String(cnode.id)];
+              const h3d = JSON.parse((de.inputs && de.inputs.h3_data) || "{}");
+              const onSet = new Set(enabled);
+              const allSt = groupDetected.stages || [];
+              const onVideos = allSt.filter((s) => s.kind === "video" && onSet.has(String(s.id)));
+              const selId = cnode.properties?.bzStageFlow?.sel;
+              const arc = onVideos.find((s) => s.id === selId) || onVideos[onVideos.length - 1];
+              h3d.stage_flow = {
+                stages: allSt.map((s) => ({
+                  kind: s.kind,
+                  enabled: onSet.has(String(s.id)),
+                  members: s.members || [],
+                  archive: !!arc && s.id === arc.id,
+                })),
+              };
+              de.inputs.h3_data = JSON.stringify(h3d);
+            } catch (_) { /* 兜底沿用原 stage_flow */ }
+          }
           /* 快照必须在提交这一刻抓：识别之后选路器档位/端口名还可能变。
              画布图不被提交裁剪改动，静音节点仍在画布上，正好是静音前完整接线。 */
           const snapshot = captureExecutionGraph(app.graph, groupDetected);
@@ -301,7 +357,7 @@ function install() {
             rest[0] = { ...(rest[0] || {}),
               partialExecutionTargets: gscoped.partialExecutionTargets };
           }
-          console.log("[班长·组编排] 启用=" + enabled.join("/")
+          console.log("[班长·组编排]" + (stageOverride ? "（低显存分阶子单）" : "") + " 启用=" + enabled.join("/")
             + (disabledPosts.length ? " 关后处理=" + disabledPosts.join("/") : "")
             + (gscoped.partialExecutionTargets
               ? " 出片口=" + gscoped.partialExecutionTargets.join(",") : " (整图)")
@@ -372,9 +428,10 @@ function install() {
           const shots = (proj && Array.isArray(proj.shots)) ? proj.shots : [];
           const curShot = (proj && proj.idx >= 0 && proj.idx < shots.length) ? shots[proj.idx] : null;
           const clip = (curShot && curShot.clip) ? String(curShot.clip) : String(chain.clip || "");
+          const projName = String((proj && proj.name) || chain.name || "");
           /* 等三节点在途落库，保证提交那一刻前端缓存 = 后端 */
-          await projectStore.flushWrites(String(chain.name || ""));
-          await flushSegWrites(String(chain.name || ""), clip);
+          await projectStore.flushWrites(projName);
+          await flushSegWrites(projName, clip);
           /* 窗口 1 修复（20261111）：编译前把驱动音频重切收口。「取消接续」的重切
              是 600ms 防抖、不等它 —— 紧接着点运行会拿旧切片出片（声画错位）。flush
              立即触发待发防抖、等在途完成，循环到空闲；它还会把末段缩短后的真实帧数
@@ -390,6 +447,10 @@ function install() {
           }
           let msg = "";
           try {
+            /* 单段画布运行与批量运行同口径：编译前先 primeDesk 确保文案台落库/兜底就绪 */
+            if (typeof promptBuild.primeDesk === "function") {
+              await promptBuild.primeDesk(node, clip);
+            }
             /* 编译：三个 *_data 整块换成本段数据（与「全部渲染」同一份函数） */
             const built = promptBuild.apply(workflow, node, clip);
             console.log("[编译] " + lineOf(built.receipt));

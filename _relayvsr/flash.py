@@ -18,6 +18,8 @@ from .weights import rms_norm
 # 容差 4/255（[-1,1] 域）：两条真实样本实测，光晕像素占比归零且细节能量保留约九成；
 # 再小会把平滑区抹糊，再大光晕残留。标定过程见 PROJECT.md 2026-11-16 过度锐化条目。
 _HALO_TOL = 4.0 / 127.5
+# 上游 kopperx/RelayVSR issue #4 推荐 detail 强度 0.5~0.8：取 0.72 既保清晰度又去硬描边与塑料感。
+_DETAIL_STRENGTH = 0.72
 
 
 def _halo_bounds(lr, size):
@@ -178,8 +180,9 @@ class FlashTransformer:
         for index, t in enumerate(self.blocks):
             condition_key, condition_value = conditions[index]
             if previous:
-                past_key = torch.cat((condition_key, history.view(index)[0]), 0)
-                past_value = torch.cat((condition_value, history.view(index)[1]), 0)
+                hist_k, hist_v = history.view(index)
+                past_key = torch.cat((condition_key, hist_k), 0)
+                past_value = torch.cat((condition_value, hist_v), 0)
             else:
                 past_key, past_value = condition_key, condition_value
             x, key, value = self._block(
@@ -197,7 +200,7 @@ class FlashTransformer:
         )
         channels = pixels.shape[1]
         residual = F.pixel_shuffle(pixels.t().reshape(1, channels, height, width), 16)
-        out = F.interpolate(lr, scale_factor=self.geometry.scale, mode="bicubic", align_corners=False) + residual
+        out = F.interpolate(lr, scale_factor=self.geometry.scale, mode="bicubic", align_corners=False) + residual * _DETAIL_STRENGTH
         # 模型残差自带过冲光晕（上游 issue #4 的过度锐化），锐度全在这一项里；
         # 按源帧局部范围钳制：光晕被压回源的范围，范围内的细节原样保留。
         mn, mx = _halo_bounds(lr, out.shape[-2:])

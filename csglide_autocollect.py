@@ -72,8 +72,12 @@ def _collect_async(prompt_id):
         if (spec or {}).get("class_type") != "CSGlideCastCS":
             continue
         raw = (spec.get("inputs") or {}).get("h3_data")
-        if isinstance(raw, str) and json.loads(raw).get("push_film_latent") is True:
-            return          # 整片加工结果不能自动收成当前段。
+        if isinstance(raw, str) and raw.strip():
+            try:
+                if json.loads(raw).get("push_film_latent") is True:
+                    return          # 整片加工结果不能自动收成当前段。
+            except Exception:
+                pass
     has_cast = any((s or {}).get("class_type") == "CSGlideCastCS"
                    for s in graph.values())
     name, cid = _target_from_history(entry)
@@ -86,6 +90,16 @@ def _collect_async(prompt_id):
         chain.collect_run(name, cid, prompt_id)
     except Exception as e:
         print("[班长全家桶] ⚠ 裸跑自动收片没成功（%s / %s）：%s" % (name, cid, e))
+        try:
+            from server import PromptServer
+            srv = getattr(PromptServer, "instance", None)
+            if srv is not None:
+                srv.send_sync("bz.chain.event", {
+                    "name": str(name), "cid": str(cid),
+                    "type": "collect_error", "error": str(e),
+                })
+        except Exception:
+            pass
         return
     print("[班长全家桶] 裸跑自动收片：%s / %s 已归档（声明式）" % (name, cid))
 

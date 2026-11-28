@@ -248,6 +248,15 @@ except Exception as e:
     print(f"⚠️ [班长全家桶] 互斥选路器节点加载失败: {e}")
     RouteSwitch_Cls, RouteSwitch_Names = {}, {}
 
+# 16.55 互斥分路器 (1分N直通，互斥选路器反向节点，未选中路用 ExecutionBlocker 跳过)
+try:
+    from .nodes import banzhang_route_split
+    RouteSplit_Cls = getattr(banzhang_route_split, 'NODE_CLASS_MAPPINGS', {})
+    RouteSplit_Names = getattr(banzhang_route_split, 'NODE_DISPLAY_NAME_MAPPINGS', {})
+except Exception as e:
+    print(f"⚠️ [班长全家桶] 互斥分路器节点加载失败: {e}")
+    RouteSplit_Cls, RouteSplit_Names = {}, {}
+
 # 16.6 H3 高清重采预置 (二采前处理五合一：放大+编码+AV拼接+参考条件)
 try:
     from .nodes import banzhang_h3_hd_reseed
@@ -719,6 +728,7 @@ NODE_CLASS_MAPPINGS = {
     **CleanVram_Cls,
     **Conv_Cls,
     **RouteSwitch_Cls,
+    **RouteSplit_Cls,
     **HDReseed_Cls,
     **DevUtils_Cls,
     **LoraSafe_Cls,
@@ -782,6 +792,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     **CleanVram_Names,
     **Conv_Names,
     **RouteSwitch_Names,
+    **RouteSplit_Names,
     **HDReseed_Names,
     **DevUtils_Names,
     **LoraSafe_Names,
@@ -1054,6 +1065,15 @@ try:
 except Exception as e:
     print(f"⚠️ [班长全家桶] 遮罩叠画预览节点加载失败: {e}")
 
+# 55. 🎭 H3 角色替换一体机（v1.1 傻瓜版）：集成 MiniMaxH3ReferenceToVideo +
+#     MiniMaxH3AddGuide + SigmaShift + 内置 LoRA + K采样器，并分叉输出「纯净模型」供二采用。
+try:
+    from .nodes import banzhang_h3_char_swap
+    NODE_CLASS_MAPPINGS.update(banzhang_h3_char_swap.NODE_CLASS_MAPPINGS)
+    NODE_DISPLAY_NAME_MAPPINGS.update(banzhang_h3_char_swap.NODE_DISPLAY_NAME_MAPPINGS)
+except Exception as e:
+    print(f"⚠️ [班长全家桶] H3 角色替换一体机节点加载失败: {e}")
+
 # 启动期兼容守卫：核心与本机 comfy-aimdo 接口对不上就同步补装。
 # 放在节点列表之后、就绪之前 —— 万一要装包，用户先看到「成功加载 N 个节点」，
 # 才知道不是节点坏了在卡；pip 的进度输出也不会被节点列表淹没。
@@ -1080,6 +1100,32 @@ try:
     NODE_DISPLAY_NAME_MAPPINGS.update(banzhang_depth_pro2.NODE_DISPLAY_NAME_MAPPINGS)
 except Exception as e:
     print(f"⚠️ [班长全家桶] 深度估计 Pro2 节点加载失败: {e}")
+
+# 56. 🔊 H3 经典音频采样：把音频那一路的采样换算退回 ComfyUI v0.30（关闭 v0.31 的
+#     audio-carry 缩放 + 恢复 dσa/dσv 速度换算），专治四步链路音频退化。纯
+#     ModelPatcher 补丁，不改核心文件；公式取自官方 git 历史 bdcb886a 删除行。
+try:
+    from .nodes import banzhang_h3_legacy_audio
+    NODE_CLASS_MAPPINGS.update(banzhang_h3_legacy_audio.NODE_CLASS_MAPPINGS)
+    NODE_DISPLAY_NAME_MAPPINGS.update(banzhang_h3_legacy_audio.NODE_DISPLAY_NAME_MAPPINGS)
+except Exception as e:
+    print(f"⚠️ [班长全家桶] H3 经典音频采样节点加载失败: {e}")
+
+# 57. 📐 MoGe 分块法线：按 batch 分块跑 MoGe 并即时渲染法线图，支持 uint8 帧流，省 90%+ 内存。
+try:
+    from .nodes import banzhang_moge_chunked
+    NODE_CLASS_MAPPINGS.update(banzhang_moge_chunked.NODE_CLASS_MAPPINGS)
+    NODE_DISPLAY_NAME_MAPPINGS.update(banzhang_moge_chunked.NODE_DISPLAY_NAME_MAPPINGS)
+except Exception as e:
+    print(f"⚠️ [班长全家桶] MoGe 分块法线节点加载失败: {e}")
+
+# 58. 🔄 内置热重载引擎（改编自 GPL-3.0 的 ComfyUI-LG_HotReload，修复同路径多 method 路由覆盖 Bug；
+#     与原版共存时自动让位文件监听，避免双引擎冲突，仍提供设置面板配置与手动立即重载）
+try:
+    from .core import banzhang_hotreload as _bz_hotreload
+    _bz_hotreload.setup()
+except Exception as e:
+    print(f"⚠️ [班长全家桶] 内置热重载引擎加载失败: {e}")
 
 print("=" * 60)
 print("🚀 所有节点已准备就绪！开始创作吧！")

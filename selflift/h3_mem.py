@@ -87,17 +87,19 @@ def _attn_lowmem_forward(self, x, rope_freqs=None, transformer_options={}):
     k = k.transpose(0, 1).unsqueeze(0)
     v = v.transpose(0, 1).unsqueeze(0)
     n = min(transformer_options.get("minimax_head_chunks", 1), self.heads) if isinstance(transformer_options, dict) else 1
+    attn_kw = {"mask": None, "skip_reshape": True, "transformer_options": transformer_options}
+    pref_attn = getattr(self, "comfy_attention", None)
+    if pref_attn is not None:
+        attn_kw["preferred_attention"] = pref_attn
     if n <= 1:
-        out = optimized_attention(q, k, v, self.heads, mask=None, skip_reshape=True,
-                                  transformer_options=transformer_options).squeeze(0)
+        out = optimized_attention(q, k, v, self.heads, **attn_kw).squeeze(0)
     else:
         # 头之间互相独立，所以按组算与整体算结果一致；核函数内部临时量随每组头数下降
         out = torch.empty((s, self.heads * self.head_dim), dtype=dtype, device=device)
         hs = 0
         for size in ([self.heads // n + (1 if i < self.heads % n else 0) for i in range(n)]):
             he = hs + size
-            o = optimized_attention(q[:, hs:he], k[:, hs:he], v[:, hs:he], size, mask=None,
-                                    skip_reshape=True, transformer_options=transformer_options)
+            o = optimized_attention(q[:, hs:he], k[:, hs:he], v[:, hs:he], size, **attn_kw)
             out[:, hs * self.head_dim:he * self.head_dim] = o.squeeze(0)
             hs = he
     del q, k, v, qkv
@@ -110,11 +112,16 @@ _attn_lowmem_forward._uses_optimized_attention = True
 
 
 def _block_lowmem_forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):
-    """DiTBlock.forward，唯一区别：把 h 装在 list 里交给注意力，好让它用完立刻释放。"""
+    """DiTBlock.forward，唯一区别：仅当目标注意力认得 list 释放协议时，才把 h 装在 list 里交给它。"""
     shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(t_emb)
     h = _mod_scale_shift(self.norm1(x), shift_msa, scale_msa, mod_segments)
     if attention is None:
         attention = self.attn
+    # 只有确认调用的是 _attn_lowmem_forward 才装进 list 提前释放；
+    # self.attn 是 nn.Module（补丁挂在 self.attn.forward 上），需同时检查两者；
+    # 第三方注意力补丁不认 list，直接传张量避免 AttributeError 崩溃。
+    _target_fn = getattr(attention, "forward", attention)
+    if getattr(_target_fn, "__func__", _target_fn) is _attn_lowmem_forward:
         h = [h]
     x = _mod_gate(x, gate_msa, attention(h, rope_freqs=rope_freqs, transformer_options=transformer_options), mod_segments)
     h = _mod_scale_shift(self.norm2(x), shift_mlp, scale_mlp, mod_segments)
@@ -159,11 +166,12 @@ def apply(patcher, ff_chunks=1, ff_seq_threshold=4096, head_chunks=1):
             total_heads = 56
         group_count = max(1, min(int(head_chunks), total_heads))
 
-        opts = patcher.model_options.setdefault("transformer_options", {})
+        opts = patcher.model_options.get("transformer_options", {}).copy()
         # 注意力 forward 每次调用都会读这个键，所以串联顺序不影响分组生效
         opts["minimax_head_chunks"] = group_count
         # 让 Sol-Attn 之类的组合逻辑走这条低显存路径
         opts["sol_take_forward"] = _attn_lowmem_forward
+        patcher.model_options["transformer_options"] = opts
 
         composed = False
         for idx, block in enumerate(blocks):

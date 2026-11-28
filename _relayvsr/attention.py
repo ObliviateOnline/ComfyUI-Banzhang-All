@@ -17,9 +17,12 @@ from collections import OrderedDict
 import torch
 import torch.nn.functional as F
 
+from .triton_attn import triton_local_attention
+
 _TILE = 16
 _CACHE_BYTES = 1 << 30
 _GATHER_BYTES = 1 << 30
+_TRITON_FAILED = False
 
 _layouts = OrderedDict()
 _layout_bytes = 0
@@ -120,6 +123,16 @@ def local_attention(query, key, value, height, width, windows, shifted, attn_fn=
         raise ValueError("RelayVSR 局部注意力的 Q/K/V 形状不匹配")
     if query.dtype != key.dtype or key.dtype != value.dtype:
         raise ValueError("RelayVSR 局部注意力的 Q/K/V 必须使用相同 dtype")
+
+    global _TRITON_FAILED
+    if not _TRITON_FAILED:
+        try:
+            triton_out = triton_local_attention(query, key, value, height, width, windows, shifted)
+            if triton_out is not None:
+                return triton_out
+        except Exception as exc:
+            _TRITON_FAILED = True
+            print(f"⚠️ [班长 RelayVSR] Triton 局部注意力不可用，自动回退内置 SDPA：{exc}")
 
     lengths = [
         (min(height, wh + _TILE - 1) * min(width, ww + _TILE - 1) if shifted else (wh + _TILE - 1) * (ww + _TILE - 1))

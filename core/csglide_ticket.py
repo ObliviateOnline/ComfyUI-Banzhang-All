@@ -209,7 +209,27 @@ def ticket_from_prompt(prompt, node_id=None):
         overlap = int(cont.get("frames") or 0)
     except (TypeError, ValueError):
         overlap = 0
-    is_first = (cid == "clip_0001") or overlap <= 0
+    # 首段与断链判定不硬编码 cid == "clip_0001"：优先读工程真实 order[0] 与
+    # transitions（删首段/重排/取消接续后，原 clip_0001 可能排在第 2 位、原 clip_0002
+    # 可能是第 1 位或已断链）。读不到档案时再回退到旧判定。
+    is_first = overlap <= 0
+    if not is_first:
+        try:
+            from .. import csglide_chain as _ch
+            _doc = _ch.load_chain(name) or {}
+            _order = [str(c) for c in (_doc.get("order") or []) if c]
+            _eff_cid = cid
+            if not _eff_cid and shot:
+                _eff_cid = resolve_clip_id(name, "", shot, _ch.film_summary)
+            if _order and _eff_cid in _order:
+                if _order[0] == _eff_cid:
+                    is_first = True
+                elif ((_doc.get("transitions") or {}).get(_eff_cid) or {}).get("type") == "unlink":
+                    is_first = True
+            elif not _order and cid == "clip_0001":
+                is_first = True
+        except Exception:
+            is_first = (cid == "clip_0001")
     frame = ledger.frame_spec_for(length, is_first=is_first, overlap=overlap)
 
     return SegmentTicket(
@@ -233,12 +253,13 @@ UPSCALE_TYPES = ("BanZhang_MMH3_Upscale",)
 # 导演台各输出口「本身已是第几采」（用放大个数表示的基阶段）。
 # 单阶段提交时上游历史在导演台读档口被截断，纯数可见放大个数会少算 —— 读档口
 # 携带的基阶段补回被截断的那部分。口号按 RETURN_TYPES 序号（csglide_cast.py）：
-#   3 潜空间（活一采输出，放大前）→ 0；7 整片潜空间 → 0（沿用旧纯计数行为）；
-#   9 本段一采潜空间 → 0；10 本段二采潜空间 → 1（这份档本身已二采）；
-#   11 本段二采视频 → 1（P3 视频口超分读档口，VIDEO 喂 RelayVSR，登记只为判据自洽，
+# 口号按 RETURN_TYPES 序号（csglide_cast.py，2026-11-26 已移除原 7 号「整片潜空间」口）：
+#   3 潜空间（活一采输出，放大前）→ 0；
+#   8 本段一采潜空间 → 0；9 本段二采潜空间 → 1（这份档本身已二采）；
+#   10 本段二采视频 → 1（P3 视频口超分读档口，VIDEO 喂 RelayVSR，登记只为判据自洽，
 #   与前端 bz_stage_decode.js CAST_PORT_BASE 逐字同源）。
 # 未列出的口（含旧版导演台）默认 0，等价于旧的纯计数，无回归。
-CAST_PORT_BASE = {3: 0, 7: 0, 9: 0, 10: 1, 11: 1}
+CAST_PORT_BASE = {3: 0, 8: 0, 9: 1, 10: 1}
 
 
 def decode_stage(prompt, node_id, max_hops=16):

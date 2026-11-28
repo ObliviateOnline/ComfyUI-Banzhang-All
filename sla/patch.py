@@ -113,10 +113,10 @@ def set_shared_window(on):
     _SLA_SHARED_WINDOW = bool(on)
 
 
-def _sol_topk_arg(topk_ratio):
-    """共享轨迹期间返回固定 top-k 比例；其余时候 0 = 维持原来的自适应 tau。"""
+def _sol_topk_arg(topk_ratio, fixed_topk=False):
+    """共享轨迹期间或用户开启稳速模式时返回固定 top-k 比例；其余时候 0 = 自适应 tau。"""
     global _SOL_TOPK_OK
-    if not _SLA_SHARED_WINDOW:
+    if not (_SLA_SHARED_WINDOW or fixed_topk):
         return 0.0
     if _SOL_TOPK_OK is None:
         # 旧版 comfy_kitchen 没有这个参数，传进去会 TypeError 退回 dense。
@@ -180,6 +180,9 @@ def _new_state():
         "pooled": {},      # 分片内核跨步复用的量化统计
         "mode": "覆盖",     # 本次实际走的路：块级替换 / 覆盖
         "step": 0,
+        "sigmas_key": None,     # 当前采样的 sigmas 签名，用于识别切换采样阶段
+        "run_summarised": False, # 避免多瓦片末步重复汇总或提前重置
+        "last_emitted_step": 0, # 同一采样步多瓦片只打一次进度行
         "seq": 0,
         "kept": 0,
         "blocks": 0,
@@ -306,11 +309,13 @@ def _summarise(state, sparsity, blkq, blkk, min_seq_len,
         lines.append(f"逐步明细   : {_fmt_trace(state['trace'])}")
     if state.get("mem_note"):
         lines.append(f"显存情况   : {state['mem_note']}")
+    _req_f = _resolve_dense_count(dense_first_steps, state.get("n_steps", 1))
+    _req_l = _resolve_dense_count(dense_last_steps, state.get("n_steps", 1))
     lines += [
         f"完整计算的步 : 开头 {state['eff_first']} 步 + 末尾 {state['eff_last']} 步"
-        + ("" if (state["eff_first"] == dense_first_steps
-                  and state["eff_last"] == dense_last_steps)
-           else f"　（你设的是 {dense_first_steps}+{dense_last_steps}，"
+        + ("" if (state["eff_first"] == _req_f
+                  and state["eff_last"] == _req_l)
+           else f"　（按比例应为 {_req_f}+{_req_l}，"
                 f"这次总共才 {state['n_steps']} 步，已自动让路）"),
         f"替换引擎   : {state['backend'] or '?'}",
         f"内核异常   : {'无' if state['failed'] is None else state['failed']}",
@@ -340,7 +345,7 @@ def _summarise(state, sparsity, blkq, blkk, min_seq_len,
 
 
 def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
-                   protect_audio=True, protect_cap=0):
+                   protect_audio=True, protect_cap=0, fixed_topk=False):
     topk_ratio = 1.0 - sparsity_ratio
 
     def override(func, q, k, v, heads, mask=None, attn_precision=None,
@@ -454,7 +459,7 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
             if ck is not None and ck.sol_attn_is_available(qb.device):
                 # 官方内核：自适应阈值挑块，音频块走 sink（每个 query 都精确计算）
                 tau = _tau_for(sparsity_ratio)
-                fixed = _sol_topk_arg(topk_ratio)
+                fixed = _sol_topk_arg(topk_ratio, fixed_topk=fixed_topk)
                 out = ck.sol_attn(
                     qb, kb, vb,
                     tau=tau,
@@ -464,9 +469,12 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
                     sink_q=_block_span(targets),
                     token_aug=_SOL_TOKEN_AUG,
                 ).to(qb.dtype)
-                state["engine"] = (
-                    f"官方 sol-attn（固定 top-k {fixed * 100:.1f}%，共享轨迹预算一致）"
-                    if fixed > 0 else f"官方 sol-attn（tau {tau:.2f}，自适应阈值）")
+                if fixed > 0:
+                    _reason = "共享轨迹预算一致" if _SLA_SHARED_WINDOW else "稳速模式"
+                    state["engine"] = (
+                        f"官方 sol-attn（固定 top-k {fixed * 100:.1f}%，{_reason}）")
+                else:
+                    state["engine"] = f"官方 sol-attn（tau {tau:.2f}，自适应阈值）"
             else:
                 # 回退：自带 Triton 内核，固定比例 top-k。
                 # 连 triton 都没有时只能完整算 —— 这里必须显式判空，否则每一次
@@ -529,51 +537,144 @@ def _emit_step_progress(state, n_steps):
                  step, n_steps, step, tag, state["calls"], state["dense"])
 
 
+def _resolve_sigma_step(to):
+    """根据 ComfyUI 传入的 sample_sigmas 与当前 sigmas 精确匹配 1-based 步号。
+
+    相比按 diffusion_model 调用次数自增，按 sigma 匹配在空间分块（多瓦片）、
+    时间分块（多窗口）、CFG=2（正负向同一步）及中途取消重跑时都不会错位，
+    彻底避免同一步反复清空 pooled 缓存或同帧不同瓦片一半加速一半完整算。
+
+    返回 (step_1based_or_None, n_steps, sigmas_key)。
+    """
+    sample_sigmas = to.get("sample_sigmas")
+    if sample_sigmas is None:
+        return None, 1, None
+    try:
+        if isinstance(sample_sigmas, torch.Tensor):
+            s_list = sample_sigmas.detach().float().reshape(-1).tolist()
+        else:
+            s_list = [float(v) for v in sample_sigmas]
+    except Exception:  # noqa: BLE001
+        return None, 1, None
+
+    n_steps = max(1, len(s_list) - 1)
+    sigmas_key = (
+        n_steps,
+        round(s_list[0], 6) if s_list else 0.0,
+        round(s_list[-1], 6) if s_list else 0.0,
+    )
+
+    cur = to.get("sigmas")
+    if cur is None or len(s_list) < 2:
+        return None, n_steps, sigmas_key
+    try:
+        if isinstance(cur, torch.Tensor):
+            cur_s = float(cur.detach().float().reshape(-1)[0].item())
+        elif isinstance(cur, (list, tuple)):
+            cur_s = float(cur[0])
+        else:
+            cur_s = float(cur)
+    except Exception:  # noqa: BLE001
+        return None, n_steps, sigmas_key
+
+    best_idx = 0
+    best_diff = abs(s_list[0] - cur_s)
+    for i in range(1, n_steps):
+        d = abs(s_list[i] - cur_s)
+        if d < best_diff:
+            best_diff = d
+            best_idx = i
+    tol = max(1e-4, abs(cur_s) * 1e-3)
+    if best_diff <= tol:
+        return best_idx + 1, n_steps, sigmas_key
+    return None, n_steps, sigmas_key
+
+
+def _reset_run_state(state):
+    """重置单次采样的统计与量化缓存。"""
+    state["step"] = 0
+    state["calls"] = 0
+    state["dense"] = 0
+    state["dense_short"] = 0
+    state["dense_fail"] = 0
+    state["why"] = {}
+    state["why_len"] = {}
+    state["trace"] = []
+    state["mem_note"] = None
+    state["pooled"] = {}
+    state["failed"] = None
+    state["seq"] = 0
+    state["kept"] = 0
+    state["blocks"] = 0
+    state["pinned_target"] = 0
+    state["pinned_ref"] = 0
+    state["sparse_time"] = 0.0
+    state["dense_time"] = 0.0
+    state["sparse_steps"] = 0
+    state["dense_steps"] = 0
+    state["run_summarised"] = False
+    state["last_emitted_step"] = 0
+    state["run_start"] = time.time()
+
+
+def _resolve_dense_count(spec, n_steps):
+    """把开头/末尾保护设定转成实际步数：整数 = 固定步数；0 < 小数 < 1 = 按总步数比例自适应（至少 1 步）。"""
+    if isinstance(spec, float) and 0.0 < spec < 1.0:
+        return max(1, int(round(n_steps * spec)))
+    return max(0, int(spec))
+
+
+def _fmt_dense_spec(spec):
+    if isinstance(spec, float) and 0.0 < spec < 1.0:
+        return f"约 {spec * 100:.0f}%"
+    return f"{int(spec)} 步"
+
+
 def _make_wrapper(state, sparsity_ratio, blkq, blkk, min_seq_len,
-                  dense_first_steps, dense_last_steps):
+                  dense_first_steps, dense_last_steps, min_steps_to_accel=0):
     """DIFFUSION_MODEL wrapper: per-step state, and the end-of-run summary.
 
     Registered once and then reused -- ComfyUI caches node outputs, so this
-    closure outlives a single sampling run. The step counter therefore has to
-    reset itself, or every run after the first drifts permanently into the
-    trailing-dense window and silently stops sparsifying.
+    closure outlives a single sampling run. Step detection uses the actual
+    current sigma against ``sample_sigmas`` so spatial/temporal tiling and
+    CFG passes share the same step index instead of resetting mid-run.
     """
 
     def wrapper(executor, x, timestep, context, transformer_options={},
                 minimax_payload=None, **kwargs):
         to = transformer_options
-        n_steps = max(1, len(to.get("sample_sigmas", [])) - 1)
+        matched_step, n_steps, sigmas_key = _resolve_sigma_step(to)
 
-        # 新的一次生成：清掉上次的统计。除了"步数跑满"之外，步数变化也算新
-        # 一次——一采/二采/三采的步数常常不同，若沿用上次的计数，步号会一直
-        # 停在末尾精修区间里，导致整次都不加速（这正是"同个工作流有时全程
-        # 不加速"的根因之一）。
         prev_n = state.get("n_steps", 0)
-        if state["step"] >= n_steps or (prev_n and prev_n != n_steps):
-            state["step"] = 0
-            state["calls"] = 0
-            state["dense"] = 0
-            state["dense_short"] = 0
-            state["dense_fail"] = 0
-            state["why"] = {}
-            state["why_len"] = {}
-            state["trace"] = []
-            state["mem_note"] = None
-            state["pooled"] = {}
-            state["failed"] = None
-            state["seq"] = 0
-            state["kept"] = 0
-            state["blocks"] = 0
-            state["pinned_target"] = 0
-            state["pinned_ref"] = 0
-            state["sparse_time"] = 0.0
-            state["dense_time"] = 0.0
-            state["sparse_steps"] = 0
-            state["dense_steps"] = 0
-            state["run_start"] = time.time()
-        elif state["run_start"] == 0.0:   # 首次运行
-            state["run_start"] = time.time()
-        state["step"] += 1
+        prev_key = state.get("sigmas_key")
+        prev_step = state.get("step", 0)
+
+        if matched_step is not None:
+            # 精确 sigma 路径：只有新曲线、步号回退（如取消重跑或新一轮采样）、
+            # 或上一轮已汇总时才重置，同一步的多个空间/时间瓦片绝不互清缓存。
+            is_new_run = (
+                state.get("run_summarised", False)
+                or (prev_key is not None and sigmas_key is not None and prev_key != sigmas_key)
+                or (prev_n and prev_n != n_steps)
+                or (prev_step > 0 and matched_step < prev_step)
+            )
+            if is_new_run:
+                if not state.get("run_summarised", False) and (state["calls"] or state["dense"]):
+                    _summarise(state, sparsity_ratio, blkq, blkk, min_seq_len,
+                               dense_first_steps, dense_last_steps)
+                _reset_run_state(state)
+            elif state["run_start"] == 0.0:
+                state["run_start"] = time.time()
+            state["step"] = matched_step
+            state["sigmas_key"] = sigmas_key
+        else:
+            # 兜底路径（自定义采样器未提供 to["sigmas"]）
+            if state["step"] >= n_steps or (prev_n and prev_n != n_steps):
+                _reset_run_state(state)
+            elif state["run_start"] == 0.0:
+                state["run_start"] = time.time()
+            state["step"] += 1
+            state["sigmas_key"] = sigmas_key
 
         # 把携带声音的段分成两组：目标音频（被去噪的主体，始终全保）与
         # 参考音频（cond_audio / ref_audio，受「音频保护上限」约束）。
@@ -604,22 +705,29 @@ def _make_wrapper(state, sparsity_ratio, blkq, blkk, min_seq_len,
         to["_h3sla_ref_audio_blocks"] = sorted(set(ref_blocks))
         state["has_audio"] = bool(audio_segs)
 
-        # 开头几步决定整体构图，官方默认也让前 20% 的步保持完整计算。
-        # 但二采/三采常常只有 1~2 步：开头末尾各占一步就把加速吃光了，
-        # 所以自动让路，保证至少留 1 步真的在加速（2 步采样可留 1 步完整算）。
-        first, last = int(dense_first_steps), int(dense_last_steps)
-        while first + last > n_steps - 1 and (first or last):
-            if first >= last:
-                first -= 1
-            else:
-                last -= 1
-        state["eff_first"], state["eff_last"] = first, last
-        state["n_steps"] = n_steps
+        # 总步数过少（如 1~2 步二采精修）时自动走完整算，避免在总线上挂 SLA
+        # 误伤二采画质；除非调用方将 min_steps_to_accel 设为 0（如全程狂飙档）。
+        if min_steps_to_accel > 0 and n_steps < min_steps_to_accel:
+            state["eff_first"], state["eff_last"] = n_steps, 0
+            state["n_steps"] = n_steps
+            to["_h3sla_dense"] = True
+        else:
+            # 开头几步决定整体构图，支持固定步数或按总步数比例（如 0.20 = 前 20%）自适应。
+            # 步数较少时自动让路，保证至少留 1 步真的在加速。
+            first = _resolve_dense_count(dense_first_steps, n_steps)
+            last = _resolve_dense_count(dense_last_steps, n_steps)
+            while first + last > n_steps - 1 and (first or last):
+                if first >= last:
+                    first -= 1
+                else:
+                    last -= 1
+            state["eff_first"], state["eff_last"] = first, last
+            state["n_steps"] = n_steps
 
-        to["_h3sla_dense"] = bool(
-            (first > 0 and state["step"] <= first)
-            or (last > 0 and state["step"] > n_steps - last)
-        )
+            to["_h3sla_dense"] = bool(
+                (first > 0 and state["step"] <= first)
+                or (last > 0 and state["step"] > n_steps - last)
+            )
 
         # Forward minimax_payload only when H3 actually supplied one. Nothing
         # stops a user wiring this node to a non-H3 model, and every other
@@ -663,11 +771,17 @@ def _make_wrapper(state, sparsity_ratio, blkq, blkk, min_seq_len,
                     "why": delta,
                 })
 
-        if state["step"] >= n_steps:
-            _summarise(state, sparsity_ratio, blkq, blkk, min_seq_len,
-                       dense_first_steps, dense_last_steps)
-        else:
-            _emit_step_progress(state, n_steps)
+        # 多瓦片场景下末步会被调用多次：不在末步提前汇总并清状态，改由
+        # ON_CLEANUP 回调在采样真正结束时统一汇总；非分块常规场景在最后
+        # 一步仍可即时打进度，避免用户误以为卡死。
+        if state["step"] > state.get("last_emitted_step", 0):
+            state["last_emitted_step"] = state["step"]
+            if state["step"] >= n_steps and to.get("banzhang_tile_offset") is None and matched_step is None:
+                _summarise(state, sparsity_ratio, blkq, blkk, min_seq_len,
+                           dense_first_steps, dense_last_steps)
+                state["run_summarised"] = True
+            else:
+                _emit_step_progress(state, n_steps)
         return out
 
     return wrapper
@@ -694,11 +808,16 @@ def _h3_sinks(transformer_options, tokens, mode, blkk):
     当精确 KV，可选再让目标声音的 query 行也走精确。
 
     mode: 0=关 1=只保 KV 2=KV + 声音行（官方默认）
+
+    空间分块时 video 段被裁短（tokens < layout.seq_len），但 PackedLayout 中
+    video 永远排在最后，前面的 text/cond/ref/audio 前缀起止行号不变；只要
+    video[0] < tokens，依然可以安全保护前缀块，不再一刀切把提示词/参考图
+    的精确保护清零。
     """
-    if mode == 0:
+    if mode == 0 or tokens <= 0:
         return (0, 0), (0, 0)
     layout = transformer_options.get("minimax_h3_layout")
-    if layout is None or getattr(layout, "seq_len", tokens) != tokens:
+    if layout is None:
         return (0, 0), (0, 0)
     video = audio = None
     for seg in getattr(layout, "segments", ()) or ():
@@ -708,19 +827,21 @@ def _h3_sinks(transformer_options, tokens, mode, blkk):
             video = (int(seg[0]), int(seg[1]))
         elif seg[2] == "audio" and audio is None:
             audio = (int(seg[0]), int(seg[1]))
-    if video is None or video[0] <= 0:
+    if video is None or video[0] <= 0 or video[0] >= tokens:
         return (0, 0), (0, 0)
-    blocks = (0, (video[0] + blkk - 1) // blkk)
+    total_blocks = (tokens + blkk - 1) // blkk
+    end_blk = min((video[0] + blkk - 1) // blkk, total_blocks)
+    blocks = (0, end_blk)
     if mode != 2:
         return blocks, (0, 0)
-    if audio is None:
+    if audio is None or audio[0] >= video[0]:
         return blocks, blocks
     return blocks, (audio[0] // blkk, blocks[1])
 
 
 def _h3_producer_attention(attn, x, rope_freqs, transformer_options, state,
                            block_index, tau, topk_ratio, token_aug, sink_mode,
-                           blkk):
+                           blkk, fixed_topk=False):
     """H3 注意力 → 分片 QKV + sol_attn_chunked。完整 QKV 始终不落地。"""
     n_tokens = x.shape[0]
     heads, head_dim = attn.heads, attn.head_dim
@@ -729,22 +850,19 @@ def _h3_producer_attention(attn, x, rope_freqs, transformer_options, state,
 
     sink, sink_q = _h3_sinks(transformer_options, n_tokens, sink_mode, blkk)
 
-    # 空间分块（H3 终极放大）会把整幅切成瓦片，此时 x.shape[0] 比 layout.seq_len
-    # 小，_h3_sinks 会静默放弃 sink（音频保护失效）。这里把它显式记下来，
-    # 免得"带声音的片子声音没保护住"变成一桩无头案。
     if sink_mode and sink == (0, 0):
         layout = transformer_options.get("minimax_h3_layout")
         want = getattr(layout, "seq_len", n_tokens) if layout is not None else n_tokens
         if want != n_tokens:
-            state["why"]["空间分块致音频保护失效"] = \
-                state["why"].get("空间分块致音频保护失效", 0) + 1
+            state["why"]["空间分块致前缀保护跳过"] = \
+                state["why"].get("空间分块致前缀保护跳过", 0) + 1
 
     # 每一步的量化统计（kmean/vscale）可以下一步接着用，省掉重新统计的时间。
-    # 注意 key 里带上了 uuids：一次生成可能有多个条件分支（多段 prompt / 多参考），
-    # 每个分支必须各自维护一份统计，否则会互相污染、画质出现难以察觉的退化。
-    # 这也和官方「statistics per conditioning branch」的注释一致。
+    # key 同时包含 uuids（隔离不同条件分支）与 banzhang_tile_offset（隔离不同
+    # 空间瓦片），防止同尺寸但内容不同的瓦片互串量化统计导致画质/速度漂移。
     with comfy.model_prefetch.pause_malloc_graph():
-        key = (block_index, n_tokens, tuple(transformer_options.get("uuids", ())))
+        tile_key = transformer_options.get("banzhang_tile_offset")
+        key = (block_index, n_tokens, tuple(transformer_options.get("uuids", ())), tile_key)
         pooled = state["pooled"].get(key)
         first = pooled is None
         if first:
@@ -764,7 +882,8 @@ def _h3_producer_attention(attn, x, rope_freqs, transformer_options, state,
             chunks, n_tokens, heads, rope_freqs, (qw, kw),
             kmean=None if first else pooled[0],
             vscale=None if first else pooled[1],
-            tau=tau, topk_ratio=_sol_topk_arg(topk_ratio), token_aug=token_aug,
+            tau=tau, topk_ratio=_sol_topk_arg(topk_ratio, fixed_topk=fixed_topk),
+            token_aug=token_aug,
             sink_blocks=list(sink), sink_q=list(sink_q),
             rope_eps=attn.q_norm.eps,
         )
@@ -777,13 +896,13 @@ def _h3_producer_attention(attn, x, rope_freqs, transformer_options, state,
 
 
 def _make_h3_block_patch(block, block_index, state, tau, topk_ratio, token_aug,
-                         sink_mode, min_seq_len, blkk):
+                         sink_mode, min_seq_len, blkk, fixed_topk=False):
     """把 H3 某个 transformer 块的注意力换成上面的生成器。"""
 
     def attention(h, rope_freqs=None, transformer_options={}):
         return _h3_producer_attention(
             block.attn, h, rope_freqs, transformer_options, state, block_index,
-            tau, topk_ratio, token_aug, sink_mode, blkk)
+            tau, topk_ratio, token_aug, sink_mode, blkk, fixed_topk=fixed_topk)
 
     def block_patch(args, extra):
         to = args.get("transformer_options") or {}
@@ -824,16 +943,22 @@ def _make_h3_block_patch(block, block_index, state, tau, topk_ratio, token_aug,
             out = extra["original_block"](args)
             state["calls"] += 1
             state["seq"] = int(x.shape[0])
-            _fixed = _sol_topk_arg(topk_ratio)
-            state["engine"] = (
-                f"官方分片内核（固定 top-k {_fixed * 100:.1f}%，共享轨迹预算一致）"
-                if _fixed > 0 else
-                f"官方分片内核（tau {tau:.2f}，不构建完整 QKV）")
+            _fixed = _sol_topk_arg(topk_ratio, fixed_topk=fixed_topk)
+            if _fixed > 0:
+                _reason = "共享轨迹预算一致" if _SLA_SHARED_WINDOW else "稳速模式"
+                state["engine"] = (
+                    f"官方分片内核（固定 top-k {_fixed * 100:.1f}%，{_reason}）")
+            else:
+                state["engine"] = f"官方分片内核（tau {tau:.2f}，不构建完整 QKV）"
             return out
         except Exception as exc:  # noqa: BLE001 - 内核出错不能中断出图
             if state["failed"] is None:
                 state["failed"] = "%s: %s" % (exc.__class__.__name__, exc)
                 log.debug("[H3Utils] SLA producer failed", exc_info=True)
+            try:
+                torch.cuda.empty_cache()
+            except Exception:  # noqa: BLE001
+                pass
             return dense("内核报错")
 
     return block_patch
@@ -841,7 +966,7 @@ def _make_h3_block_patch(block, block_index, state, tau, topk_ratio, token_aug,
 
 def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=0,
                  dense_first_steps=1, dense_last_steps=1, protect_audio=True,
-                 protect_cap=0):
+                 protect_cap=0, fixed_topk=False, min_steps_to_accel=0):
     """Return a clone of ``model`` whose H3 self-attention runs block-sparse.
 
     Weights are untouched; this only installs an attention override and a
@@ -881,7 +1006,8 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=0,
                     patched.set_model_patch_replace(
                         _make_h3_block_patch(block, i, state, tau, 1.0 - sparsity_ratio,
                                              _SOL_TOKEN_AUG, sink_mode,
-                                             int(min_seq_len), blkk),
+                                             int(min_seq_len), blkk,
+                                             fixed_topk=bool(fixed_topk)),
                         "dit", "double_block", i)
                     n_blocks += 1
         except Exception as exc:  # noqa: BLE001 - 装不上就退回覆盖路
@@ -889,13 +1015,21 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=0,
             log.info("[班长SLA] 块级替换没装上（%s），退回注意力覆盖路", exc)
     if n_blocks:
         state["mode"] = "块级替换"
-        # 跑完一次采样清掉跨步复用的量化统计，避免下次生成沿用脏数据。
-        # （块级替换用的是 set_model_patch_replace，不会被后挂节点的
-        #  optimized_attention_override 顶掉，所以不需要官方那种每步重挂。）
+
+    # 采样真正结束时（ON_CLEANUP）统一输出汇总并清空跨步量化缓存，既兼容
+    # 多瓦片末步（不提前重置），也避免下次生成沿用脏统计。
+    def _on_cleanup(model_patcher):
+        if not state.get("run_summarised", False) and (state["calls"] or state["dense"]):
+            _summarise(state, float(sparsity_ratio), blkq, blkk, int(min_seq_len),
+                       dense_first_steps, dense_last_steps)
+            state["run_summarised"] = True
+        state["pooled"] = {}
+
+    if _H3_BLOCK_OK:
         try:
             patched.add_callback_with_key(
                 comfy.patcher_extension.CallbacksMP.ON_CLEANUP,
-                "h3_sla_state", lambda model_patcher: state.update(pooled={}))
+                "h3_sla_state", _on_cleanup)
         except Exception:  # noqa: BLE001
             pass
 
@@ -903,14 +1037,15 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=0,
     to = patched.model_options.get("transformer_options", {}).copy()
     to["optimized_attention_override"] = _make_override(
         state, float(sparsity_ratio), blkq, blkk, int(min_seq_len),
-        bool(protect_audio), int(protect_cap))
+        bool(protect_audio), int(protect_cap), fixed_topk=bool(fixed_topk))
     patched.model_options["transformer_options"] = to
 
     patched.add_wrapper_with_key(
         "diffusion_model", "h3_sla_state",
         _make_wrapper(state, float(sparsity_ratio), blkq, blkk,
-                      int(min_seq_len), int(dense_first_steps),
-                      int(dense_last_steps)),
+                      int(min_seq_len), dense_first_steps,
+                      dense_last_steps,
+                      min_steps_to_accel=int(min_steps_to_accel)),
     )
 
     # 日志必须写清"实际挂了哪个引擎"：两条覆盖路的日志长得一模一样，
@@ -926,12 +1061,14 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=0,
     else:
         engine_name = "无可用内核 —— 本次全程不加速（只影响速度，不影响出图）"
 
+    mode_tag = f"稳速固定 top-k {(1.0 - sparsity_ratio) * 100:.0f}%" if fixed_topk else f"自适应 tau {tau:.2f}"
     log.info(
-        "[班长SLA] 已挂上加速：%s | 省 %.0f%%（tau %.2f） | 短于 %d 不加速 | "
-        "开头 %d 步 + 末尾 %d 步完整算 | 保护声音 %s | 本机档位：%s",
+        "[班长SLA] 已挂上加速：%s | 省 %.0f%%（%s） | 短于 %d 不加速 | "
+        "开头 %s + 末尾 %s 完整算 | 保护声音 %s | 本机档位：%s",
         engine_name,
-        sparsity_ratio * 100, tau, min_seq_len,
-        dense_first_steps, dense_last_steps, "开" if protect_audio else "关",
+        sparsity_ratio * 100, mode_tag, min_seq_len,
+        _fmt_dense_spec(dense_first_steps), _fmt_dense_spec(dense_last_steps),
+        "开" if protect_audio else "关",
         engine_status(),
     )
     return patched

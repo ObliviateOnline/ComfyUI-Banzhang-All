@@ -59,14 +59,16 @@ function dragStart(e, el, ent, atEl, ctx) {
     atEl.textContent = ctx.fmt(ent.at);
   };
   const up = (ev) => {
-    el.releasePointerCapture(ev.pointerId);
+    try { el.releasePointerCapture(ev.pointerId); } catch (_) {}
     el.removeEventListener("pointermove", move);
     el.removeEventListener("pointerup", up);
+    el.removeEventListener("pointercancel", up);
     setTimeout(() => { el.__bzMoved = false; }, 0);
     if (ent.at !== a0) void ctx.save();
   };
   el.addEventListener("pointermove", move);
   el.addEventListener("pointerup", up);
+  el.addEventListener("pointercancel", up);
 }
 
 export function preview(ent, ctx) {

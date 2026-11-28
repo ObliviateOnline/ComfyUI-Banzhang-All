@@ -68,7 +68,13 @@ async function probeMode(name, cid) {
     try {
       const res = await api.fetchApi(
         "/cglide/store/segment?name=" + enc(name) + "&id=" + enc(cid));
-      _mode = (res && res.ok) ? "segment" : "legacy";
+      /* 路由存在时：200=正常、409=老 JSON 工程、400/404+JSON=参数缺或段未登记，
+         都不能把整次浏览器会话锁死在 legacy；只有路由本身不存在（非 JSON 404/405）
+         或网络异常才判 legacy。 */
+      const ct = (res && res.headers && res.headers.get("content-type")) || "";
+      const routeExists = !!(res && (res.ok || res.status === 409 || res.status === 400
+        || (res.status === 404 && ct.indexOf("application/json") >= 0)));
+      _mode = routeExists ? "segment" : "legacy";
     } catch (_) {
       _mode = "legacy";
     }

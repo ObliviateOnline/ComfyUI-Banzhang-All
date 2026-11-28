@@ -330,10 +330,13 @@ def _seg_ffmpeg_args(full, sr, segs, fps, shift, total_sec):
             # 轨级必须输出 == 显示时长（多轨 amix duration=first 的硬要求），
             # 源音频比片段短就在这里补静音；这条静音尾巴会在 mix_drivers 的
             # -t 裁到「有效秒」时被丢掉，不会进声音流（20261111）。
-            filters.append("%satrim=start=%.6f:end=%.6f,asetpts=PTS-STARTPTS,"
+            # 当 s < 0（音频块右移导致开头落在源文件 0 秒之前）时，必须先补
+            # -s 秒前导静音（adelay），否则音频会提前贴到片段起点。
+            delay_f = ("adelay=%d:all=1," % int(round((-s) * 1000.0))) if s < -1e-4 else ""
+            filters.append("%satrim=start=%.6f:end=%.6f,asetpts=PTS-STARTPTS,%s"
                            "apad=whole_dur=%.6f,atrim=duration=%.6f,"
                            "aformat=sample_rates=%d:channel_layouts=stereo[p%d]"
-                           % (src, max(0.0, s), min(total_sec, e), dur, dur, sr, i))
+                           % (src, max(0.0, s), min(total_sec, e), delay_f, dur, dur, sr, i))
         else:
             idx = 1 + lavfi
             lavfi += 1
@@ -383,6 +386,39 @@ def segment_track(src, lay, cf, ct, fps, out_dir, prefix, total_sec):
     return out, _peaks_of(raw)
 
 
+def _track_active_end_secs(lay, cf, ct, fps, total_sec):
+    """计算单条音轨在本段 [cf, ct) 内真正有音频的最晚局部时刻（秒，0..want_secs）。
+
+    与 segment_track 使用完全相同的 _segments_of / shift 口径：
+    · 默认无 layout 时退化为 min((ct - cf)/fps, max(0, total_sec - cf/fps))；
+    · 用户挪动/裁剪/滑移（f/t/sf/cuts/del）后，按真实音频落点算有效终点，
+      不会再用 max_src - cf/fps 把后段右移/短音频一刀切进静音。
+    """
+    segs = _segments_of(lay, cf, ct)
+    if not segs or fps <= 0:
+        return 0.0
+    shift = 0.0
+    if isinstance(lay, dict) and lay.get("sf") is not None:
+        f0 = float(lay.get("f") if lay.get("f") is not None else cf)
+        shift = (float(lay["sf"]) - f0) / fps
+    want_secs = max(0.0, (ct - cf) / fps)
+    best = 0.0
+    for a, b, dead in segs:
+        if dead:
+            continue
+        s = a / fps + shift
+        e = b / fps + shift
+        ov_s = max(0.0, s)
+        ov_e = min(float(total_sec), e)
+        if ov_e - ov_s < 1.0 / fps:
+            continue
+        # 源内结束点 ov_e 映射回本段局部秒：a/fps + (ov_e - s) - cf/fps
+        local_end = (a - cf) / fps + (ov_e - s)
+        if local_end > best:
+            best = local_end
+    return min(want_secs, max(0.0, best))
+
+
 @reslicelocked
 def reslice_drivers(name, files, only=None):
     """按**当前段档案**重切全部驱动音频，写回 bzsa.driver / bzsa.tracks。
@@ -417,6 +453,8 @@ def reslice_drivers(name, files, only=None):
     if _st.ensure_db(d) != "db":
         raise RuntimeError("老工程（JSON 档案）不支持自动分发：先升到状态库工程")
     safe = _re.sub(r'[\\/:*?"<>|]', "_", name)[:60] or "工程"
+    if safe.strip(".") == "":
+        safe = "工程"
     sub = "cglide/" + safe
     out_dir = os.path.join(get_input_directory(), "cglide", safe)
     conn0 = _st._connect(d, create=False)
@@ -459,18 +497,16 @@ def reslice_drivers(name, files, only=None):
         # 不循环重放本段、不侵占邻段，也不会把零 latent 交给 VAE。
         # clip_from / clip_to 一律不动 —— 那是已生成成片的拼接坐标。
         want_secs = max(0.0, (ct - cf) / fps)
-        # 20261111 用户定：末段音源不够就按**剩余音频的实际时长**，绝不补
-        # 静音凑满设定秒数。轨级仍要等长（多轨 amix duration=first 需要），
-        # 但最终驱动 wav 只裁到 eff_secs —— 后面那段假静音根本不进声音流，
-        # 也就不会被尾部循环补齐成「又唱了一遍」。
-        max_src = max((s[1] for s in srcs), default=0.0)
-        eff_secs = min(want_secs, max(0.0, max_src - cf / fps))
-        short = bool(eff_secs < want_secs - 1e-3)
         # 波形 / 试听数据照常按「所有轨」切 —— 静音不该让波形消失。
-        # 但送进声音流的驱动只从**未静音轨**里取，这才是成片里真正听到的。
+        # 但送进声音流的驱动只从**未静音轨**里取，有效时长 eff_secs 也按
+        # 未静音轨在 layout/sf/cuts 下的真实有声终点计算，避免：
+        #   1) 后段右移/滑移音频被 max_src - cf/fps 切成纯静音；
+        #   2) 静音长轨把未静音短轨的有效时长虚撑满整段。
         all_parts = []
+        active_by_no = {}
         for i, (src, total, _sr) in enumerate(srcs):
             lay = (layout.get(str(i + 1)) or {}).get(cid)
+            active_by_no[i + 1] = _track_active_end_secs(lay, cf, ct, fps, total)
             j_abs, pk = segment_track(src, lay, cf, ct, fps, out_dir,
                                       "%s_a%d" % (cid, i + 1), total)
             if not j_abs:
@@ -486,6 +522,17 @@ def reslice_drivers(name, files, only=None):
         live = [x for x in all_parts if x[0] not in muted_here]
         parts = [x[1] for x in live]
         parts_abs = [x[2] for x in live]
+        if live:
+            eff_secs = max((active_by_no.get(x[0], 0.0) for x in live), default=0.0)
+        elif all_parts:
+            # 全轨静音：优先按原轨覆盖长度生成真静音，保底整段长度（防止模型自行出声）。
+            eff_secs = max((active_by_no.get(x[0], 0.0) for x in all_parts), default=0.0)
+            if eff_secs < 0.05:
+                eff_secs = want_secs
+        else:
+            eff_secs = 0.0
+        eff_secs = min(want_secs, max(0.0, eff_secs))
+        short = bool(eff_secs < want_secs - 1e-3)
         if muted_here:
             mute_seg_cnt += 1
         if short:

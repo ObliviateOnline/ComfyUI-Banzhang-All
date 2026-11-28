@@ -16,9 +16,9 @@ export const UPSCALE_TYPES = ["BanZhang_MMH3_Upscale"];
 export const CAST_TYPES = ["CSGlideCastCS", "CSGlideCastLegacyCS"];
 /* 导演台各输出口「本身已是第几采」（放大个数表示的基阶段）。
  * 口号按 RETURN_TYPES 序号（nodes/csglide_cast.py）：3 潜空间(活一采)=0、
- * 7 整片潜空间=0、9 本段一采潜空间=0、10 本段二采潜空间=1、11 本段二采视频=1。
- * 未列出口默认 0。口 11 是 VIDEO（喂 RelayVSR），登记基阶段只为判据自洽。 */
-export const CAST_PORT_BASE = { 3: 0, 7: 0, 9: 0, 10: 1, 11: 1 };
+ * 8 本段一采潜空间=0、9 本段二采潜空间=1、10 本段二采视频=1。
+ * 未列出口默认 0。口 10 是 VIDEO（喂 RelayVSR），登记基阶段只为判据自洽。 */
+export const CAST_PORT_BASE = { 3: 0, 8: 0, 9: 1, 10: 1 };
 export const STAGES = ["s1", "s2", "s3"];
 /* RelayVSR 像素域超分：class 含 "RelayVSR" 即认（BanZhangRelayVSR / Streaming）。
  * 视频口超分三采走 Streaming 的「视频」(VIDEO) 输入，吃二采成片（带音轨）。 */

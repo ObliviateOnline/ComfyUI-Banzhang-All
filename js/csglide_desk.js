@@ -613,7 +613,11 @@ app.registerExtension({
       }
 
       const commit = () => {
-        syncFromCast();
+        /* 禁止在这里裸调 async syncFromCast()：不 await 会在切段/打字并发窗口里
+           拿陈旧的 bzStore.current 异步回写 st.chain.clip，造成后段写回前段错乱。
+           这里只同步补片名，段身份统一由串行化的 switchSeg 维护。 */
+        const pSync = castProjectSafe();
+        if (pSync && pSync.name && !st.chain.name) st.chain.name = pSync.name;
         if (!dataWidget) dataWidget = node.widgets?.find((w) => w.name === "desk_data");
         if (dataWidget) dataWidget.value = JSON.stringify(st);
         node.setDirtyCanvas(true, true);
@@ -631,23 +635,28 @@ app.registerExtension({
          认段优先用**三个节点共享的 current**（后端那份当前段），而不是导演台
          面板上的选中段 —— 差别就在锁定：锁定后导演台把 current 钉在那一段，
          于是这里继续写锁定的段，不跟着点来点去跳。这正是「锁编辑目标」的意思。 */
-      async function syncFromCast() {
+      async function syncFromCast(preferClip) {
         const p = castProject(node);
         if (!p) return;
         if (p.name) st.chain.name = p.name;
         /* 20261012 方案B：current 与段行优先读 bzStore 快照（零 HTTP），
            缓存还没到才退回接口。 */
         const sf = bzStore.film(p.name);
-        let id = sf ? (sf.current || sf.head || "") : "";
-        if (!id) { try { id = (await currentOf(p.name)) || ""; } catch { id = ""; } }
-        if (!id) id = p.clip || p.shot || "";   // 导演台还没认段时退回面板快照
+        let id = (preferClip && isRealCid(preferClip)) ? String(preferClip) : "";
+        if (!id && !(preferClip && isTempKey(preferClip))) {
+          id = sf ? (sf.current || sf.head || "") : "";
+          if (!id) { try { id = (await currentOf(p.name)) || ""; } catch { id = ""; } }
+          if (!id) id = p.clip || p.shot || "";   // 导演台还没认段时退回面板快照
+        }
         /* clip 只写真 cid：面板快照里的 p.shot 是工程内部 uid，塞进 clip 会让
            段身份又变回双轨（uid 一旦落中央就是孤儿键）。 */
         /* 迁移不再只盯着"刚切换到的这一段"：任何一段的 clip 到货都可能让它
            的临时键变得可搬，各搬各的（见 migrateTempSeg）。随手调一次没有
            副作用 —— 段表里没有临时键时它一步都不动。 */
         migrateTempSeg(p);
-        if (id && isRealCid(id)) {
+        if (preferClip && isTempKey(preferClip)) {
+          st.chain.clip = "";
+        } else if (id && isRealCid(id)) {
           st.chain.clip = id;
         }
         if (p.shot) st.chain.shot = p.shot;
@@ -657,21 +666,30 @@ app.registerExtension({
            2 段，文案台说第 3 段」。 */
         if (sf && id) {
           curRow = (sf.clips || []).find((c) => c.id === id) || null;
-        } else {
+        } else if (!preferClip || isRealCid(preferClip)) {
           try { curRow = await currentClipOf(p.name); } catch { curRow = null; }
+        } else {
+          curRow = null;
         }
       }
 
       function refreshSegChip() {
         const p = castProject(node);
-        const id = keyOf();
+        const id = curKey || keyOf();
         if (!id || !p) {
           el.segChip.style.display = "none";
           el.segChip.title = "";
           return;
         }
         el.segChip.style.display = "";
-        const n = (curRow && curRow.index) || ((p.index ?? 0) + 1);
+        const gp = p && p.cast && p.cast.properties && p.cast.properties.gcast_project;
+        const shots = (gp && Array.isArray(gp.shots)) ? gp.shots : [];
+        const si = shots.findIndex((s) => s && (
+          String(s.clip || "") === String(id)
+          || String(s.id || "") === String(id)
+          || tempKeyOf(s.id || "") === String(id)
+        ));
+        const n = (si >= 0 ? si + 1 : 0) || (curRow && curRow.index) || ((p.index ?? 0) + 1);
         el.segChip.textContent = `第 ${n} 段`;
         el.segChip.title = `片「${p.name || "未命名"}」· 段落 ${st.chain.clip || st.chain.shot || "未登记"}`;
       }
@@ -1245,11 +1263,13 @@ app.registerExtension({
             if (isRealCid(ok0)) {
               st.chain.clip = ok0;
               if (!st.chain.shot) st.chain.shot = ok0;
+            } else if (isTempKey(ok0)) {
+              st.chain.clip = "";
             }
             setSegText(st.segs[ok0] || "", null, ok0);
           }
         }
-        await syncFromCast();
+        await syncFromCast(optimisticClip);
         if (editVersion !== segEditVersion) return;
         let k = optimisticClip ? String(optimisticClip) : keyOf();
         /* 乐观首跳：store 还停在旧段、syncFromCast 把 st.chain.clip 写成了旧值，
@@ -1395,13 +1415,21 @@ app.registerExtension({
         if (!clipId) return false;
         segEditVersion += 1;
         tempId = tempId ? String(tempId) : "";
+        const newKey = tempId ? (tempId.startsWith("__new__") ? tempId : ("__new__" + tempId)) : "";
         clipId = String(clipId);
-        if (curKey && curKey === tempId && edReady && edSegDirty) st.segs[tempId] = edSeg.getText();
+        if (curKey && (curKey === tempId || curKey === newKey) && edReady && edSegDirty) {
+          st.segs[curKey] = edSeg.getText();
+        }
         let words = "";
-        if (tempId && st.segs[tempId] != null) words = String(st.segs[tempId] || "");
+        if (newKey && st.segs[newKey] != null && String(st.segs[newKey] || "")) {
+          words = String(st.segs[newKey] || "");
+        } else if (tempId && st.segs[tempId] != null) {
+          words = String(st.segs[tempId] || "");
+        }
         if (tempId && tempId !== clipId) delete st.segs[tempId];
+        if (newKey && newKey !== clipId) delete st.segs[newKey];
         st.segs[clipId] = words;
-        if (curKey === tempId || curKey === clipId) {
+        if (curKey === tempId || curKey === newKey || curKey === clipId) {
           curKey = clipId;
           setSegText(words);
         }
@@ -1479,7 +1507,9 @@ app.registerExtension({
         /* 段没变 → pollOnce 里的 renderChips 会整条重建素材条（几十个 chip），
            而 switchSeg 进去也是空转早退。这一条广播没有新信息就跳过
            （20261022）；段词为空的自救另有 kickSegUntilReady 轮询兜底。 */
-        const target = d.clip || d.shot || "";
+        const target = (d.clip && isRealCid(d.clip))
+          ? String(d.clip)
+          : (d.shot ? tempKeyOf(d.shot) : "");
         if (target && String(target) === String(curKey)) {
           console.log("[联动] 文案台跳过: 段没变", target);
           return;

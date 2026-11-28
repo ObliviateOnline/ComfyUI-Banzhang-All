@@ -6,6 +6,7 @@ import { projectStore } from "./bz_project_store.js";
 import { promptBuild, lineOf } from "./bz_prompt_build.js";
 import { noteCompile } from "./bz_audit.js";
 import { backendRun } from "./bz_backend_run.js";
+import { enabledStages } from "./bz_stage_flow.js";
 
 /* ============================================================
  * 渲染全部
@@ -178,7 +179,17 @@ export function installRun(ui) {
      为什么不读 ui.st.chain.clip —— 面板可能在你点「全部渲染」之后又被别处切走
      （时间轴点选、后端 current 回声），那时"面板指着谁"就渲染谁，正好是串段。
      段身份从工程取，才是编译式渲染的最后一环。 */
-  async function queueOnce(clipWanted) {
+  async function freeComfyMemory(unloadModels) {
+    try {
+      await api.fetchApi("/free", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ unload_models: !!unloadModels, free_memory: true }),
+      });
+    } catch (_) { /* 旧版后端无 /free 时安静跳过 */ }
+  }
+
+  async function queueOnce(clipWanted, stageOverride = null) {
     const name = ui.castName ? ui.castName() : "";
     /* ① 把面板的当前段收口成段数据（stash 是纯数据写入，不动界面）。
           编译只读段数据 —— 这一步是"最后一次写"，不是"赶在提交前抢占"。 */
@@ -201,6 +212,9 @@ export function installRun(ui) {
     console.log("[编译] " + lineOf(rec));
     /* 重复段 / 引用缺口在这里就能判定 —— 不用等成片出来才发现两段一样。 */
     noteCompile(rec, ui);
+    if (Array.isArray(stageOverride) && stageOverride.length) {
+      built.prompt.bz_stage_override = stageOverride.slice();
+    }
     projectStore.markBatchPrompt(built.prompt);
     const res = await api.queuePrompt(0, built.prompt);
     const id = res && (res.prompt_id || res.promptId);
@@ -218,14 +232,42 @@ export function installRun(ui) {
     const prev = p.shots[i - 1];
     const cid = prev && (prev.clip || "");
     if (!name || !cid) return null;
+    let contPath = "";
     try {
       const res = await api.fetchApi("/cglide/chain/cont?name="
         + encodeURIComponent(name) + "&id=" + encodeURIComponent(cid));
       const d = await res.json().catch(() => ({}));
-      if (d && !d.error && d.cont_path) {
-        return { cont_path: d.cont_path, segment_film: {} };
+      if (d && !d.error && d.cont_path) contPath = String(d.cont_path);
+    } catch (e) { /* 文件模式不强依赖 cont_path，继续尝试回查前段成片 */ }
+    let segmentFilm = {};
+    try {
+      const sf = (typeof bzStore !== "undefined" && bzStore && bzStore.film) ? bzStore.film(name) : null;
+      let row = sf && Array.isArray(sf.clips)
+        ? sf.clips.find((c) => c && String(c.id || "") === String(cid))
+        : null;
+      if (!row || !row.film) {
+        const fres = await api.fetchApi("/cglide/chain/film_summary?name=" + encodeURIComponent(name));
+        const fd = await fres.json().catch(() => ({}));
+        if (fd && Array.isArray(fd.clips)) {
+          row = fd.clips.find((c) => c && String(c.id || "") === String(cid)) || row;
+        }
       }
-    } catch (e) { /* 查不到 → null，交给调用方提示 */ }
+      const rawFilm = String((row && row.film) || "").replace(/\\/g, "/");
+      if (rawFilm) {
+        /* 档案里 film 可能是绝对路径或相对 output/ 的路径，提取 h3_chain/... 作为 subfolder/filename */
+        const idxOut = rawFilm.toLowerCase().lastIndexOf("/h3_chain/");
+        const rel = idxOut >= 0 ? rawFilm.slice(idxOut + 1) : rawFilm.replace(/^\/+/, "");
+        const slash = rel.lastIndexOf("/");
+        segmentFilm = {
+          filename: slash >= 0 ? rel.slice(slash + 1) : rel,
+          subfolder: slash >= 0 ? rel.slice(0, slash) : "",
+          type: "output",
+        };
+      }
+    } catch (_) {}
+    if (contPath || segmentFilm.filename) {
+      return { cont_path: contPath, segment_film: segmentFilm };
+    }
     return null;
   }
 
@@ -430,13 +472,34 @@ export function installRun(ui) {
   }
 
   async function renderAll(mode, scope) {
-    if (ui.run || ui._bzRunPreparing || ui.node.bzStageBusy?.()) return;
+    /* 清理陈旧的残留 ui.run（如刷新恢复/异常退出后无浮层且无在途任务）：
+       避免按钮看起来可点，点下去却被 raw ui.run 静默挡死。 */
+    if (ui.run && typeof ui.isReallyRendering === "function" && !ui.isReallyRendering()) {
+      console.warn("[H3 Studio] 检测到陈旧渲染状态残留，已自动复位");
+      ui.run = null;
+      beatTimer(false);
+      projectStore.endRender(ui.node);
+      paintRun();
+    }
+    if (ui.run || ui._bzRunPreparing) {
+      ui.lanesFlash?.("正在准备或运行全部分段，请等待当前轮次结束");
+      return;
+    }
+    if (ui.node.bzStageBusy?.()) {
+      ui.lanesFlash?.("当前有单段任务正在排队/执行或阶段切换中，请等它结束后再点「运行全部分段」");
+      return;
+    }
     if (app.processingQueue) { ui.lanesFlash("画布正在准备上一项提交，请稍后再运行"); return; }
     ui._bzRunPreparing = true;
     try {
       ui.paintRenderRow?.();
       ui.stageFlowUpdateControls?.();
       return await startRenderAll(mode, scope);
+    } catch (err) {
+      const msg = "运行全部分段启动失败：" + ((err && err.message) || err);
+      console.error("[H3 Studio]", msg, err);
+      ui.lanesFlash?.(msg);
+      ui.setRunResult?.(false, msg);
     }
     finally { ui._bzRunPreparing = false; ui.paintRenderRow?.(); ui.stageFlowUpdateControls?.(); }
   }
@@ -450,9 +513,11 @@ export function installRun(ui) {
        直接停、不排队；对账会在刷新时把缺段从档案派生回工程，再点即可。 */
     const nArc = ui.monitor && ui.monitor.clipCount ? ui.monitor.clipCount() : -1;
     if (nArc > 0 && nArc > p.shots.length) {
-      ui.setRunResult(false, `档案里有 ${nArc} 段，工程里只有 ${p.shots.length} 段 —— `
+      const msg = `档案里有 ${nArc} 段，工程里只有 ${p.shots.length} 段 —— `
         + "有段没登记进工程，已经停下、没有排队。先刷新一次页面（对账会把缺的段补回工程），"
-        + "再点全部渲染。");
+        + "再点全部渲染。";
+      ui.setRunResult(false, msg);
+      ui.lanesFlash?.(msg);
       return;
     }
     if (!p.shots.length) {
@@ -480,9 +545,9 @@ export function installRun(ui) {
       const _q = scope === "clip" ? _r.slice() : _r.filter((i) => !p.shots[i].off);
       const why = await preflightRender(_q);
       if (why) {
-        /* 20261107：同一条消息以前既写 .gcast-flash 又写 runResult，
-           底部就出现两行一模一样的橙字。只留结果行（带 ok=false 状态）。 */
-        ui.setRunResult(false, "渲染前检查没过：" + why);
+        const msg = "渲染前检查没过：" + why;
+        ui.setRunResult(false, msg);
+        ui.lanesFlash?.(msg);
         return;
       }
     }
@@ -705,6 +770,44 @@ export function installRun(ui) {
     if (ui.run.stageSignature && ui.stageFlowSignature?.() !== ui.run.stageSignature) {
       throw new Error("阶段拓扑或阶段开关已变化，请重新开始本轮运行");
     }
+    /* 方案3：低显存分阶模式（段1: 1→2→3 → 段2: 1→2→3）。
+       组模式下同时启用 ≥2 个阶段且开启「⚡ 低显存分阶」时，自动按拓扑顺序把本段
+       拆成连续子单，复用导演台 9/10/11 读档口；阶段间释放解码帧缓存，潜空间↔视频
+       阶段切换时卸载冗余模型，防止 H3(20G) 与 RelayVSR(10G) / 解码帧缓冲撞车 OOM。 */
+    const detected = ui.node?.bzStageDetected;
+    const onStages = (detected && detected.mode === "group") ? enabledStages(ui.node) : [];
+    if (ui.stagedVram && onStages.length > 1) {
+      let s1Receipt = null;
+      let lastReceipt = null;
+      for (let si = 0; si < onStages.length; si++) {
+        const stg = onStages[si];
+        ui.run.note = `低显存分阶 · ${si + 1}/${onStages.length}（${stg.title}）已入队…`;
+        paintRun();
+        const subId = await queueOnce(p.shots[i] && p.shots[i].clip, [stg.id]);
+        ui.run.pid = subId; paintRun();
+        if (ui.run.cancel) { await cancelPrompt(subId); throw new Error("cancelled"); }
+        await waitForPrompt(subId);
+        ui.run.note = `低显存分阶 · 收片（${stg.title}）…`; paintRun();
+        const subCol = await ui.collectRun(p.shots[i], subId);
+        const subRec = subCol && subCol.receipt;
+        if (!subRec) throw new Error(`低显存分阶「${stg.title}」收片未返回回执`);
+        if (stg.kind === "latent" && !s1Receipt && subRec.cont_path) s1Receipt = subRec;
+        lastReceipt = subRec;
+        ui.run.pid = null; paintRun();
+        /* 阶段间清缓存：同为潜空间阶段（一采→二采）只清执行缓存保 H3 权重热态；
+           跨潜空间↔视频阶段（如二采→三采 RelayVSR，或末阶→下段一采）彻底卸旧模型。 */
+        const nextStg = onStages[si + 1] || onStages[0];
+        const crossModel = !nextStg || stg.kind !== nextStg.kind;
+        await freeComfyMemory(crossModel);
+      }
+      const mergedReceipt = {
+        ...lastReceipt,
+        cont_path: (s1Receipt && s1Receipt.cont_path) || (lastReceipt && lastReceipt.cont_path) || "",
+      };
+      pushMade(mergedReceipt);
+      return mergedReceipt;
+    }
+
     const id = await queueOnce(p.shots[i] && p.shots[i].clip);
     /* 入队即落盘：此刻刷新，能原样把这一段接回来（等它跑完再收片），而不是
        丢掉它、让前面跑过的段白等 —— 「刷新后弹窗没了」的根因就在这里。 */

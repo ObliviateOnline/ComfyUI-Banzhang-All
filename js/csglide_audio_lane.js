@@ -262,13 +262,15 @@ export function mountAudioLane(opts = {}) {
 
   const cutOf = (rel, start, end) => askJson("/banzhang/audio/cut", { file: rel, start, end });
 
-  /* 拖进来的音频落在 input 侧，用 ComfyUI 的 /view 直接给 <audio> 当源。 */
+  /* 拖进来的音频落在 input 侧，用 ComfyUI 的 /view 直接给 <audio> 当源。
+     走 api.apiURL 兼容子路径反代，并附时间戳防浏览器缓存原地覆写的 _seg.wav。 */
   function audioUrl(rel) {
     const s = String(rel || ""), i = s.lastIndexOf("/");
     const filename = i >= 0 ? s.slice(i + 1) : s;
     const subfolder = i >= 0 ? s.slice(0, i) : "";
-    return `/view?filename=${encodeURIComponent(filename)}`
-      + `&subfolder=${encodeURIComponent(subfolder)}&type=input`;
+    const u = `/view?filename=${encodeURIComponent(filename)}`
+      + `&subfolder=${encodeURIComponent(subfolder)}&type=input&_t=${Date.now()}`;
+    return (api && typeof api.apiURL === "function") ? api.apiURL(u) : u;
   }
   /* 每条轨的声源只由 t.rel 决定。以前见 t.audio 已存在就直接 return —— 复用
      占位轨 / 切工程时 rel 换了、src 却还挂着上一条轨的文件，表现就是
@@ -895,8 +897,10 @@ export function mountAudioLane(opts = {}) {
        直接取段边界，2.6 秒音频被画成 10.13 秒。段长仍是帧账；20261111 起
        驱动 wav 也只切到剩余音频实际时长，后端不再补静音凑满设定秒数，
        声音流缺的那截由真静音 latent 填，不会重复本段旋律。 */
+    /* t.dur 是源音频从第 0 帧起的总时长（不是从 cf 起的剩余时长），因此自然终点
+       是 Math.round(t.dur * fps)，不是 cf + Math.round(t.dur * fps)。 */
     const natTo = Math.max(cf + 1, Math.min(ct,
-      cf + Math.max(1, Math.round((Number(t.dur) || 0) * fpsOf()))));
+      Math.max(1, Math.round((Number(t.dur) || 0) * fpsOf()))));
     const b = { el, cv, siEl: si, cutEl, k: k0, peaks, ph: !!t.placeholder,
       from: lay ? lay.f : cf, to: lay ? lay.t : natTo,
       srcFrom: lay ? lay.sf : cf, srcTo: lay ? lay.st : natTo,
@@ -956,8 +960,11 @@ export function mountAudioLane(opts = {}) {
       const lenSrc = Math.max(1, Math.min(Math.round(t1 - f0), lenSeg));
       const maxStart = Math.max(0, srcMax - lenSrc);
       try { el.setPointerCapture && el.setPointerCapture(e.pointerId); } catch (_) {}
+      /* 画布缩放补偿：屏幕像素 / DOM 局部像素，与 bz_board_track 同口径。 */
+      const rect0 = el.getBoundingClientRect();
+      const zoomScale = (el.clientWidth && rect0.width) ? (rect0.width / el.clientWidth) : 1;
       const move = (ev) => {
-        const df = Math.round((ev.clientX - x0) / ppf);
+        const df = Math.round(((ev.clientX - x0) / zoomScale) / ppf);
         if (slipMode) {
           b.from = lo; b.to = lo + lenSrc;
           b.srcFrom = Math.max(0, Math.min(s0 + df, maxStart));
@@ -1045,6 +1052,10 @@ export function mountAudioLane(opts = {}) {
     if (t.placeholder) { if (!t.blocks.has(k)) addBlock(t, r, []); return; }
     const p = `${t.id}::${k}`;
     if (pending.has(p) || t.blocks.has(k)) return;
+    /* 音频只覆盖到 t.dur 为止：更靠后的段在没有手动布局时不要画幽灵空块
+       （必须排在 t.slices 命中之前，因为 reslice_drivers 会为每段写静音切片条目）。 */
+    const hasManualLay = !!(t.layout && t.layout.has(k));
+    if (!hasManualLay && r.clip_from / fpsOf() >= t.dur - 1e-9) return;
     /* 后端 auto_slice 已经切好、峰值也算好了 —— 直接用，别再切第二遍。 */
     const cached = t.slices && t.slices.get(k);
     if (cached) {
@@ -1052,8 +1063,6 @@ export function mountAudioLane(opts = {}) {
       paintMute(t);
       return;
     }
-    /* 音频只覆盖到 t.dur 为止：更靠后的段没有音频可切，别造出空块。 */
-    if (r.clip_from / fpsOf() >= t.dur - 1e-9) return;
     const gen = generation;
     pending.add(p);
     try {
@@ -1108,7 +1117,7 @@ export function mountAudioLane(opts = {}) {
         if (b.manual) { clampBlockToSeg(b); placeBlock(b); continue; }
         const ncf = Number(r.clip_from) || 0, nct = Number(r.clip_to) || ncf;
         const natTo = Math.max(ncf + 1, Math.min(nct,
-          ncf + Math.max(1, Math.round((Number(t.dur) || 0) * fpsOf()))));
+          Math.max(1, Math.round((Number(t.dur) || 0) * fpsOf()))));
         const moved = b.from !== ncf || b.to !== natTo;
         b.from = ncf;
         b.to = natTo;
@@ -1123,11 +1132,14 @@ export function mountAudioLane(opts = {}) {
 
   async function recutBlock(t, b, r) {
     const cached = t.slices && t.slices.get(segKey(r));
-    if (cached) {
+    const ncf = Number(r.clip_from) || 0;
+    const nct = Number(r.clip_to) || ncf;
+    /* 只有缓存切片的起止帧与当前段完全一致才复用 —— 删段/重排后旧坐标峰值绝不能继续画。 */
+    if (cached && Number(cached["起帧"]) === ncf && Number(cached["止帧"]) === nct) {
       b.peaks = cached["峰值"] || b.peaks;
       /* peaks 换了 = 它覆盖的源区间也换了，pf/pt 必须跟着更新。 */
-      b.pf = Number(r.clip_from) || 0;
-      b.pt = Number(r.clip_to) || b.pf;
+      b.pf = ncf;
+      b.pt = nct;
       paintBlock(b);
       return;
     }
@@ -1678,15 +1690,28 @@ export function mountAudioLane(opts = {}) {
      块外静音 —— 否则「拖了位置，声音还按老位置播」，等于白拖。 */
   function seekTrackTo(tr, frame) {
     const fps = fpsOf() || 24;
-    if (tr.edited) {
-      let hit = null;
-      for (const b of tr.blocks.values()) {
-        if (frame >= b.from && frame < b.to) { hit = b; break; }
+    let hit = null;
+    for (const b of tr.blocks.values()) {
+      if (frame >= b.from && frame < b.to) { hit = b; break; }
+    }
+    /* 同步播放也遵守分块静音（刀片删段 b.dead）与单段静音（muted），不把静音段播出来。 */
+    let deadNow = false;
+    if (hit && hit.dead && hit.dead.length) {
+      const pts = [hit.from, ...(hit.cuts || []).filter((x) => x > hit.from && x < hit.to), hit.to];
+      for (let i = 0; i < pts.length - 1; i++) {
+        if (frame >= pts[i] && frame < pts[i + 1]) {
+          deadNow = hit.dead.includes(pts[i]);
+          break;
+        }
       }
-      try { tr.audio.muted = !hit || (tr.el.dataset.muted === "1"); } catch (_) {}
-      if (hit) seekOne(tr, (hit.srcFrom + (frame - hit.from)) / fps);
+    }
+    const segMuted = !!(hit && muted.has(muteOf(tr, hit.k)));
+    if (tr.edited || deadNow || segMuted) {
+      try { tr.audio.muted = !hit || deadNow || segMuted || (tr.el.dataset.muted === "1"); } catch (_) {}
+      if (hit && !deadNow && !segMuted) seekOne(tr, (hit.srcFrom + (frame - hit.from)) / fps);
       return;
     }
+    try { tr.audio.muted = (tr.el.dataset.muted === "1"); } catch (_) {}
     seekOne(tr, frame / fps);
   }
 

@@ -11,8 +11,6 @@
 import { app } from "../../scripts/app.js";
 
 const WIDGET_ZH = {
-  encoder: "编码器模型",
-  encoder_type: "编码器类型",
   projection: "投影矩阵",
 };
 

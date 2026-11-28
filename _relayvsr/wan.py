@@ -120,7 +120,10 @@ class WanPre:
 
 
 class WanTransformer:
-    def __init__(self, blocks, post, cross_kv, config, modulation, geometry, rope, dtype, device, attn_fn=None):
+    def __init__(
+        self, blocks, post, cross_kv, config, modulation, geometry, rope, dtype, device,
+        attn_fn=None, offload=False,
+    ):
         self.blocks = blocks
         self.post = post
         self.cross_kv = cross_kv
@@ -128,6 +131,7 @@ class WanTransformer:
         self.rope = rope
         self.dtype = dtype
         self.device = device
+        self.offload = bool(offload)
         self.eps = float(config.get("eps", 1e-6))
         self.num_heads = int(config.get("num_attention_heads", config.get("num_heads", 24)))
         self.head_dim = int(config.get("attention_head_dim", self.blocks[0]["sq_w"].shape[0] // self.num_heads))
@@ -160,8 +164,8 @@ class WanTransformer:
             visible,
         )
 
-    def _block(self, index, x, q_rope, k_rope, kv, frame, height, width, visible):
-        t = self.blocks[index]
+    def _block(self, index, x, q_rope, k_rope, kv, frame, height, width, visible, block_weights=None):
+        t = self.blocks[index] if block_weights is None else block_weights
         shift, scale, gate, c_shift, c_scale, c_gate = self.mod_vectors[index]
 
         norm1 = fp32_layer_norm(x, self.eps)
@@ -205,8 +209,22 @@ class WanTransformer:
         return x
 
     def forward(self, x, modulation, q_rope, k_rope, kv, frame, height, width, visible):
-        for index in range(len(self.blocks)):
-            x = self._block(index, x, q_rope, k_rope, kv, frame, height, width, visible)
+        if not self.offload:
+            for index in range(len(self.blocks)):
+                x = self._block(index, x, q_rope, k_rope, kv, frame, height, width, visible)
+            return self.finish(x, modulation)
+
+        # 显存吃紧时的逐块搬运路径：30 层 Wan 权重驻留 CPU，跑完一层立刻释放 GPU 临时副本。
+        # 一个时间块里 Wan 只跑首尾 2 帧，换回 6~8GB 显存可让 Flash 顺利跑低分块。
+        for index, cpu_block in enumerate(self.blocks):
+            gpu_block = {
+                k: (v.to(self.device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
+                for k, v in cpu_block.items()
+            }
+            try:
+                x = self._block(index, x, q_rope, k_rope, kv, frame, height, width, visible, block_weights=gpu_block)
+            finally:
+                del gpu_block
         return self.finish(x, modulation)
 
     def finish(self, x, temb):

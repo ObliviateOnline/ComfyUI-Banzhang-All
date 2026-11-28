@@ -283,6 +283,17 @@ class BanZhang_LoRA_VramSafe:
                 jobs = [(lora_name, float(模型强度), "")]
             except (TypeError, ValueError):
                 jobs = [(lora_name, 1.0, "")]
+        # 缓存寿命＝本次启用的 LoRA 清单，不是进程寿命。原来只写不删，每换一档
+        # LoRA（百 MB～GB 级）旧件就一直攥在内存里，多档 A/B 时内存单调上涨、被挤进
+        # 页面文件，只有重启才降下来。代价：换回清单外的档要重新读盘几秒——换内存。
+        # 强度 0 的条目不读盘，也不算 keep：它下次启用时同样要重读。
+        # 注意 ComfyUI 每种节点只实例化一次，本清理作用于全画布共享的这一个 dict；
+        # 若两个管理器节点分别用不同 LoRA，被清掉的一方只是多读一次盘，不影响结果。
+        keep = {folder_paths.get_full_path("loras", f) for f, s, _ in jobs if s != 0.0}
+        keep.discard(None)
+        for stale in [p for p in self._lora_cache if p not in keep]:
+            del self._lora_cache[stale]
+
         if not jobs:
             print(
                 "[多LoRA管理器] ⚠️ 未启用任何 LoRA，模型将直接透传（不做任何修改）。\n"

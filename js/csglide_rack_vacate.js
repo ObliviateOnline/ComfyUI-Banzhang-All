@@ -178,23 +178,16 @@ export function installVacate(ui) {
     const doneM = [], doneV = [];
     let skipped = 0;
 
-    /* ① 归位：素材在架上、放错了格 → 挪回它该在的格 */
+    /* ① 归位：素材在架上、放错了格 → 直接两格互换回位，不再把占位图追加到末尾留新空格 */
     for (const m of moved) {
       if (imgs.length >= MAX_SLOTS) { skipped++; continue; }
       const from = m.at;
-      let to = m.want;
+      const to = m.want;
       if (from === to) continue;
-      /* 目标格被别的图占了 → 那张先去末尾（本轮末尾，不覆盖、不删） */
-      const blocker = imgs[to];
-      if (blocker && blocker.file) {
-        if (imgs.length >= MAX_SLOTS) { skipped++; continue; }
-        const b = moveTo(imgs, to, imgs.length);
-        if (!b) { skipped++; continue; }
-        undo.push({ cid: key, name: slotName(b), from: to, to: imgs.length - 1 });
-      }
+      while (imgs.length <= to) imgs.push({});
       const g = swapSlots(imgs, from, to);
       if (!g) { skipped++; continue; }
-      undo.push({ cid: key, name: slotName(g), from, to });
+      undo.push({ cid: key, name: slotName(g), from, to, swap: true });
       doneM.push({ name: m.claim, from: from + 1, to: to + 1, tok: m.tok });
     }
 
@@ -207,6 +200,8 @@ export function installVacate(ui) {
       doneV.push({ want: v.want + 1, claim: v.claim, tok: v.tok,
                    moved: slotName(g), to: imgs.length });
     }
+
+    trimTail(imgs);
 
     /* 一格都没搬成也要把 skipped 带出去 —— 否则"槽位满了搬不动"这件事在
        这里就被吞掉了，上层看到的是一个空的正常结果（自测【7】抓到的）。 */
@@ -288,9 +283,13 @@ export function installVacate(ui) {
       const at = u.to >= imgs.length ? imgs.length - 1 : u.to;
       const curSlot = imgs[at];
       if (!curSlot || !curSlot.file) continue;
-      imgs[at] = {};
-      const back = { file: curSlot.file, alias: curSlot.alias };
-      if (u.from >= imgs.length) imgs.push(back); else imgs[u.from] = back;
+      if (u.swap && u.from < imgs.length) {
+        swapSlots(imgs, at, u.from);
+      } else {
+        imgs[at] = {};
+        const back = { file: curSlot.file, alias: curSlot.alias };
+        if (u.from >= imgs.length) imgs.push(back); else imgs[u.from] = back;
+      }
       touched.set(key, imgs);
     }
     /* 收掉末尾空壳：腾位是 append 出来的，还原后那一位就空了 —— 不收会多出

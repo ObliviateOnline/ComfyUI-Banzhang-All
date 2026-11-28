@@ -128,14 +128,14 @@ def _planner_params(sel, crop_scale, aspect_ratio):
         "min_padding_allowed": 0.7,          # firm：承诺的包边至少保 70%
         "min_padding_allowed_window": 16,
         "pad_deficit_tol": 16.0,
-        "pad_surplus_tol": 32.0 if sel == "tracked" else 16.0,
-        "resize_cost": 2.0,                  # stillness：宁大勿动、宁动勿缩
-        "movement_cost": 1.0,
+        "pad_surplus_tol": 32.0 if sel == "tracked" else 24.0,
+        "resize_cost": 6.0,                  # stillness：大幅提高缩放/移动代价，防 3D VAE 逐帧错位
+        "movement_cost": 3.0,
         "center_pull": 1e-4,
         "end_tightening": 0.0,
         "end_tightening_window": 80,
         "zoom_step": 1.0,
-        "max_zoom_rate": 0.0,
+        "max_zoom_rate": 1.02 if sel == "zoomed" else 0.0,
         "aspect_ratio": aspect_ratio,
         "seamless_loop": False,
     }
@@ -220,10 +220,11 @@ def plan_and_crop(original_images, masks, sel, crop_scale, aspect_ratio,
     binary = masks.detach().cpu().numpy() > 0.1
     if crop_padding is not None and crop_padding >= 0:
         # 只扩大规划视野，采样遮罩仍使用原脸区。
+        # 保留 1.25 软防抖缓冲，不能压成 1.0（否则规划器失去留白缓冲，框会跟着掩码逐帧抖动）。
         padding = int(crop_padding)
         if padding:
             binary = ndimage.maximum_filter(binary, size=(1, 2*padding+1, 2*padding+1))
-        crop_scale = 1.0
+        crop_scale = 1.25
         full_frame = False
     if full_frame:
         img_h, img_w = masks.shape[1], masks.shape[2]
@@ -238,25 +239,29 @@ def plan_and_crop(original_images, masks, sel, crop_scale, aspect_ratio,
 
     bw = max(b["width"] for b in boxes)
     bh = max(b["height"] for b in boxes)
+    # 先基于真实裁剪框宽高计算放大尺寸，最后一步再对齐 divisible_by：
+    # 避免远景小框（如 69x93、75x32）先 ceil 到 32 网格（变 128x128）再放大，
+    # 造成高达 35%~37% 的宽高比拉伸畸变。
+    base_w = (bh * info["aspect"]) if (sel == "zoomed" and not full_frame) else float(bw)
+    base_h = float(bh)
     size = None
-    if sel == "zoomed" and not full_frame:
-        # 目标尺寸取最大规划框：那段近似 1:1，其余帧只放大不丢细节
-        th = math.ceil(bh / divisible_by) * divisible_by
-        size = (math.ceil(th * info["aspect"] / divisible_by) * divisible_by, th)
-    else:
-        gw = math.ceil(bw / divisible_by) * divisible_by
-        gh = math.ceil(bh / divisible_by) * divisible_by
-        if (gw, gh) != (bw, bh):
-            size = (gw, gh)
     if long_edge is not None and long_edge > 0:
-        sw, sh = size or (bw, bh)
-        scale = max(1.0, long_edge / max(sw, sh))
-        size = (max(divisible_by, round(sw * scale / divisible_by) * divisible_by),
-                max(divisible_by, round(sh * scale / divisible_by) * divisible_by))
+        scale = max(1.0, float(long_edge) / max(base_w, base_h, 1.0))
+        size = (max(divisible_by, round(base_w * scale / divisible_by) * divisible_by),
+                max(divisible_by, round(base_h * scale / divisible_by) * divisible_by))
     elif (long_edge is None or long_edge < 0) and upscale_megapixels != 0:
-        up = _upscale_size(*(size or (bw, bh)), upscale_megapixels, divisible_by)
+        up = _upscale_size(base_w, base_h, upscale_megapixels, divisible_by)
         if up is not None:
             size = up
+    if size is None:
+        if sel == "zoomed" and not full_frame:
+            th = math.ceil(bh / divisible_by) * divisible_by
+            size = (math.ceil(th * info["aspect"] / divisible_by) * divisible_by, th)
+        else:
+            gw = math.ceil(bw / divisible_by) * divisible_by
+            gh = math.ceil(bh / divisible_by) * divisible_by
+            if (gw, gh) != (bw, bh):
+                size = (gw, gh)
 
     report = _zh_report(binary, boxes, crop_scale, sel, info, size or (bw, bh))
 

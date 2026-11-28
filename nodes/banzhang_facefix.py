@@ -16,7 +16,10 @@ token，细节才补得出来。
 
 import json
 
+from .._facefix import confirm as _facefix_confirm
 from .._facefix.pipeline import execute
+
+_facefix_confirm.ensure_route()
 
 
 class BanZhang_FaceFixStudio:
@@ -45,12 +48,13 @@ class BanZhang_FaceFixStudio:
                 # 检测阈值：低=检出更多（含误检），高=更严；0.5 是 SAM3 官方默认
                 "sam3_threshold": ("FLOAT", {"default": 0.5, "min": 0.05,
                                              "max": 0.95, "step": 0.05}),
-                # 裁剪模式（面板收起，默认恒尺寸跟随）：
+                # 裁剪模式（默认智能自动：按每个镜头内人脸位移与缩放幅度自动择优）：
+                # 智能自动 = 静止/平移/推拉自动切换；
                 # 静止大框 = 一个框包住所有人脸全程运动，最稳；
                 # 恒尺寸跟随 = 框大小不变、人脸快出框才小幅移动；
                 # 变焦跟随 = 框还跟着人脸大小缩放，重采样到固定输出分辨率
-                "裁剪模式": (["combined", "tracked", "zoomed"],
-                             {"default": "tracked"}),
+                "裁剪模式": (["auto", "combined", "tracked", "zoomed"],
+                             {"default": "auto"}),
                 # 包边比例：裁剪框相对人脸并集大小的倍数，1.4 = 人脸占框约七成
                 "包边比例": ("FLOAT", {"default": 1.4, "min": 1.0, "max": 3.0,
                                        "step": 0.05}),
@@ -74,14 +78,19 @@ class BanZhang_FaceFixStudio:
             # 面板要收自己的事件（进度字幕 / 逐步动画 / 成片循环），得知道发给
             # 哪个节点。hidden 既不生成 widget 也不生成端口，对旧存档完全安全。
             "optional": {
+                # 可选：接一采/上游的 H3 AV 潜空间；接上后「修复后潜空间」输出口会把修好脸的画面
+                # 重新编码并与原音频潜空间打包成 AV 潜空间，直接连二采（BanZhang_MMH3_Upscale）。
+                # 不接时零额外编码开销，「修复后潜空间」输出 None。
+                "av_latent": ("LATENT",),
                 "crop_padding": ("INT", {"default": -1, "min": -1, "max": 512, "step": 1}),
                 "crop_long_edge": ("INT", {"default": -1, "min": -1, "max": 4096, "step": 16}),
+                "redraw_scope": (["merged", "per_face"], {"default": "per_face"}),
             },
             "hidden": {"unique_id": "UNIQUE_ID"},
         }
 
-    RETURN_TYPES = ("IMAGE", "STRING", "STRING")
-    RETURN_NAMES = ("修复后画面", "工程JSON", "修复报告")
+    RETURN_TYPES = ("IMAGE", "STRING", "STRING", "LATENT")
+    RETURN_NAMES = ("修复后画面", "工程JSON", "修复报告", "修复后潜空间")
     FUNCTION = "run"
     CATEGORY = "👨‍🏫班长/人脸修复"
     OUTPUT_NODE = True
@@ -89,7 +98,8 @@ class BanZhang_FaceFixStudio:
     def run(self, project_data, frames, model, positive, vae,
             sam3_model, sam3_clip, sam3_prompt, sam3_threshold,
             裁剪模式, 包边比例, 放大百万像素, steps, denoise, feather,
-            unique_id=None, crop_padding=None, crop_long_edge=None):
+            unique_id=None, av_latent=None,
+            crop_padding=None, crop_long_edge=None, redraw_scope="per_face"):
         try:
             project = json.loads(project_data) if str(project_data).strip() else {}
         except Exception:
@@ -97,6 +107,10 @@ class BanZhang_FaceFixStudio:
         if not isinstance(project, dict):
             project = {}
         project.pop("modules", None)   # 旧版存档的幽灵键
+        disabled_faces = project.get("disabled_faces") or []
+        if not isinstance(disabled_faces, list):
+            disabled_faces = []
+        confirm_before_sample = bool(project.get("confirm_before_sample", True))
 
         fixed, info = execute(
             frames, model=model, positive=positive, vae=vae,
@@ -107,13 +121,24 @@ class BanZhang_FaceFixStudio:
             node_id=unique_id,
             # 循环动画的回放速度按成片真实帧率算；一采 VideoCombine 就是 24 帧/秒
             # （362 帧 ≈ 15.1 秒）。改这里不影响画质，只影响预览循环快慢。
-            fps=24.0, crop_padding=crop_padding, crop_long_edge=crop_long_edge)
+            fps=24.0, crop_padding=crop_padding, crop_long_edge=crop_long_edge,
+            redraw_scope=redraw_scope, disabled_faces=disabled_faces,
+            confirm_before_sample=confirm_before_sample, av_latent=av_latent)
         report = info.get("report", "")
+        fixed_latent = info.get("av_latent")
+
+        # 若用户在暂停确认阶段修改了勾选状态，以确认后的结果为准
+        if "disabled_faces" in info:
+            disabled_faces = list(info["disabled_faces"])
+            project["disabled_faces"] = disabled_faces
+        project["confirm_before_sample"] = confirm_before_sample
 
         # 前端人脸缩略图：修复前（原帧裁）与修复后（精修结果裁）
+        disabled_set = {int(x) for x in disabled_faces if isinstance(x, (int, float))}
         project["faces"] = [
             {"index": int(f.get("index", i)),
              "status": str(f.get("status", "tracked")),
+             "disabled": int(f.get("index", i)) in disabled_set,
              "thumb": f.get("thumb"),
              # [后图兜底] 精修失败/裁剪失败时右侧半格也必须有图（退到前图），
              # 不能让前端显示成「—」被误读成「后图没出」。
@@ -129,7 +154,7 @@ class BanZhang_FaceFixStudio:
 
         return {
             "ui": {"project": [full_json], "report": [report]},
-            "result": (fixed, full_json, report),
+            "result": (fixed, full_json, report, fixed_latent),
         }
 
 

@@ -1585,7 +1585,9 @@ export function createFilmMonitor(opts = {}) {
      loadedId 前后完全相等。后台推送要靠它判断「成片到底换没换」——
      只认后台推送就一律静默，会把新 take 挡在屏幕外（20261023）。 */
   let loadedFilmKey = null;
-  const filmKeyOf = (row) => (row ? `${row.id}|${row.film || ""}` : null);
+  /* 含 take 与 updated：二采/三采原地覆写同路径 mp4 时路径不变，必须靠 updated
+     打破 filmUnchanged，否则播放器与段块停在旧画面直到手工 F5 刷新。 */
+  const filmKeyOf = (row) => (row ? `${row.id}|${row.film || ""}|${row.take || 1}|${row.updated || 0}` : null);
   let loadedKind = null;    /* 已装载那条是 "play"（播放版）还是 "raw"（原片） */
   /** 换源想去哪一段 / 是不是正在换。拖动中每秒上百次"想去"，不能每次都换源
       （一次换源 = /info + 可能生成播放版 + 抽帧 + 波形），也不能像原来那样
@@ -2782,7 +2784,7 @@ export function createFilmMonitor(opts = {}) {
       const sig = `${x.toFixed(1)}|${ww.toFixed(1)}|${int(c.frames)}|${c.name || ""}`
         + `|${c.playable ? 1 : 0}|${c.pending || ""}|${isSkipped(c) ? 1 : 0}`
         + `|${c.has_latent === false ? 1 : 0}|${int(c.trim_frames)}`
-        + `|${c.takes || 1}/${c.take || 1}|${c.film || ""}`
+        + `|${c.takes || 1}/${c.take || 1}|${c.film || ""}|${c.updated || 0}`
         // 20261108：接法写入口已删，pin_mode / disp_pin_mode 恒为 source；
         // 仍保留在签名里，只为老工程档案的字段变化能触发一次重画。
         + `|${seam ? seam.score : "-"}|${c.pin_mode || ""}|${c.disp_pin_mode || ""}`
@@ -5036,7 +5038,8 @@ export function createFilmMonitor(opts = {}) {
   let refreshAgain = false;
   let refreshHow = "";
   async function refresh(how = "") {
-    if (st.mode === "collapsed") return;
+    /* 时间轴已外挂到 timelineHost（监视器收起但下方时间轴仍可见）时不得冻结刷新。 */
+    if (st.mode === "collapsed" && !opts.timelineHost) return;
     if (refreshing) { refreshAgain = true; refreshHow = how || refreshHow; return; }
     refreshing = true;
     try {
@@ -5128,6 +5131,9 @@ export function createFilmMonitor(opts = {}) {
          整片播的是导演台整片口的输出，本来也不吃分段成片。 */
       if (silent && (wholeMode || filmUnchanged)) {
         renderSegs();
+        /* 后台其他段（非当前段）刚收完新成片时，renderSegs 已画好段块但缩略图
+           条依赖 scheduleStrip 触发 —— 漏掉这一句会让新成片一直只显「成片」二字。 */
+        scheduleStrip();
       } else {
         await select(target);
       }
@@ -5329,6 +5335,8 @@ export function createFilmMonitor(opts = {}) {
       try { el.video.pause(); el.video.removeAttribute("src"); el.video.load(); } catch { /* 已销毁 */ }
       try { const sb = standbyEl(); sb.pause(); sb.removeAttribute("src"); sb.load(); } catch { /* 已销毁 */ }
       try { tEngine.destroy(); } catch (_) { /* 已销毁 */ }
+      try { audioLaneApi && audioLaneApi.destroy && audioLaneApi.destroy(); } catch (_) {}
+      try { boardLaneApi && boardLaneApi.destroy && boardLaneApi.destroy(); } catch (_) {}
       if (root.classList.contains("bzf-float") && root.parentNode) {
         root.parentNode.removeChild(root);
       }

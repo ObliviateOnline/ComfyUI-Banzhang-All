@@ -133,19 +133,68 @@ export function installStageFlowUI(ui) {
   ui.stageFlowRepaint = flow.repaint;
 
   /* 状态灯数据：summary.stage_files 与后端读档口同口径。
-     拉取时机＝安装/载入/运行结束/切工程，不做轮询。 */
-  async function refreshFiles() {
+     拉取时机＝安装/载入/运行结束/切工程，不做轮询。
+     syncSelection=true 时（切历史工程），同时把拓扑选中态对齐到目标工程的 stage。 */
+  async function refreshFiles(opts) {
     const p = ui.proj ? ui.proj() : null;
     const name = (p && p.name) || (ui.st && ui.st.chain && ui.st.chain.name) || "";
-    if (!name) { ui.node.bzStageFiles = {}; return; }
+    if (!name) { ui.node.bzStageFiles = {}; flow.repaint(); return; }
     try {
       const res = await api.fetchApi("/cglide/chain/summary?name=" + encodeURIComponent(name));
       const d = await res.json().catch(() => ({}));
       ui.node.bzStageFiles = (res.ok && !d.error && d.stage_files) || {};
+      if (opts && opts.syncSelection && res.ok && !d.error && d.stage) {
+        const projStage = String(d.stage);
+        try { ui.paintStage?.(projStage); } catch (_) {}
+        const detected = ui.node.bzStageDetected;
+        if (detected && detected.mode === "group" && Array.isArray(detected.stages)) {
+          const st = (ui.node.properties ||= {}).bzStageFlow ||= { sel: null, toggles: {} };
+          const onIds = new Set(enabledStages(ui.node).map((s) => s.id));
+          const cands = detected.stages.filter((s) => stageArchiveSlot(s, detected.stages) === projStage);
+          const pick = cands.find((s) => onIds.has(s.id)) || cands[0];
+          if (pick) st.sel = pick.id;
+        }
+      }
     } catch (e) { ui.node.bzStageFiles = {}; }
     flow.repaint();
+    paintRunBtn();
   }
   ui.stageFlowRefresh = refreshFiles;
+
+  /* 切历史工程还原拓扑状态：按目标工程存档的 stage_flow 还原各阶段启停开关，
+     并拉取目标工程的 summary 同步状态灯与选中阶段（s1/s2/s3）。 */
+  function stageFlowRestore(savedStageFlow) {
+    try {
+      const detected = ui.node.bzStageDetected;
+      if (detected && detected.mode === "group" && Array.isArray(detected.stages)
+          && savedStageFlow && Array.isArray(savedStageFlow.stages) && savedStageFlow.stages.length) {
+        const st = (ui.node.properties ||= {}).bzStageFlow ||= { sel: null, toggles: {} };
+        st.toggles ||= {};
+        const byKind = { latent: [], video: [] };
+        for (const s of savedStageFlow.stages) {
+          if (s && (s.kind === "latent" || s.kind === "video")) byKind[s.kind].push(s);
+        }
+        const idx = { latent: 0, video: 0 };
+        const nextToggles = {};
+        let anyOn = false;
+        for (const s of detected.stages) {
+          const list = byKind[s.kind] || [];
+          const rec = list[idx[s.kind]++];
+          if (rec && typeof rec.enabled === "boolean") {
+            nextToggles[s.id] = rec.enabled;
+            if (rec.enabled) anyOn = true;
+          }
+        }
+        if (anyOn && Object.keys(nextToggles).length) {
+          Object.assign(st.toggles, nextToggles);
+        }
+      }
+    } catch (_) { /* 拓扑还原失败不阻断切工程 */ }
+    flow.repaint();
+    paintRunBtn();
+    void refreshFiles({ syncSelection: true });
+  }
+  ui.stageFlowRestore = stageFlowRestore;
 
   function collectStageFlow() {
     const result = ui.node.bzStageDetected;
@@ -277,11 +326,30 @@ export function installStageFlowUI(ui) {
     repaintControls();
     void refreshFiles();
   };
+  const onChainEvent = ({ detail }) => {
+    const d = detail || {};
+    const curName = ui.castName ? ui.castName() : "";
+    if (!d.name || (curName && String(d.name) !== String(curName))) return;
+    if (d.type === "collect_error" && d.error) {
+      try {
+        if (typeof ui.lanesFlash === "function") {
+          ui.lanesFlash("⚠ 自动收片失败（" + (d.cid || "") + "）：" + String(d.error));
+        }
+      } catch (_) {}
+      return;
+    }
+    /* 自动收片在后台线程完成（晚于 execution_success），收到落盘事件后再刷新
+       阶段状态灯，消除状态灯停在「待运行」的竞态。 */
+    if (d.type === "run_collected" || d.type === "film" || d.type === "stage" || d.type === "clip_updated") {
+      void refreshFiles();
+    }
+  };
   api.addEventListener("executing", onExecuting);
   api.addEventListener("execution_start", onRunStart);
   api.addEventListener("execution_success", onRunEnd);
   api.addEventListener("execution_error", onRunEnd);
   api.addEventListener("execution_interrupted", onRunEnd);
+  api.addEventListener("bz.chain.event", onChainEvent);
 
   const inst = { schedule };
   instances.add(inst);
@@ -320,6 +388,7 @@ export function installStageFlowUI(ui) {
     api.removeEventListener("execution_success", onRunEnd);
     api.removeEventListener("execution_error", onRunEnd);
     api.removeEventListener("execution_interrupted", onRunEnd);
+    api.removeEventListener("bz.chain.event", onChainEvent);
   };
 
   void refreshFiles();

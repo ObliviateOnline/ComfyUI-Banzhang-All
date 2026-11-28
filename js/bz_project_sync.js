@@ -214,7 +214,7 @@ function normRack(rk) {
   const s = rk.slots;
   const clean = (k) => {
     const arr = Array.isArray(s[k]) ? s[k] : [];
-    const out = arr.slice(0, 32).map((x) => (x && typeof x === "object") ? JSON.parse(JSON.stringify(x)) : {});
+    const out = arr.slice(0, 200).map((x) => (x && typeof x === "object") ? JSON.parse(JSON.stringify(x)) : {});
     while (out.length && !(out[out.length - 1] && out[out.length - 1].file)) out.pop();
     return out;
   };
@@ -517,7 +517,7 @@ async function applyProjectBundle(castNode, name, data, opts) {
   /* 文案台：DB 工程灌回；老 JSON 工程没有档案，灌空包清掉旧工程的词。 */
   const dn = await waitDesk(castNode, waitMs);
   if (dn) {
-    const emptyDesk = { chain: [], global: "", segs: {}, alias: {}, presets: [] };
+    const emptyDesk = { chain: {}, global: "", segs: {}, alias: false, presets: [] };
     hydrateDeskNode(dn, data.desk || (data.backend === "json" ? emptyDesk : null));
   }
 
@@ -529,15 +529,20 @@ async function applyProjectBundle(castNode, name, data, opts) {
       && ui.monitor.hydrateAudioTracks(data.audio || null);
   } catch (_) {}
 
-  /* 面板回到当前段，提交、广播、刷新监视器。 */
+  /* 面板回到当前段，提交、广播、刷新监视器。
+     ⚠ 用 "project_switch" 而非 "project"：后者是「新建空白工程」信号，
+     媒体架收到 "project" 会把刚灌好的架面与 segs 当场清成空架。 */
+  let restoredStageFlow = null;
   if (p.idx >= 0) {
     const shot = p.shots[p.idx];
+    restoredStageFlow = (shot && shot.state && shot.state.stage_flow) || null;
     try { ui.restoreShotRack && ui.restoreShotRack(shot); } catch (_) {}
     try { ui.load && ui.load(JSON.stringify(shot.state)); } catch (_) {}
   }
+  try { ui.stageFlowRestore && ui.stageFlowRestore(restoredStageFlow); } catch (_) {}
   try { ui.commit && ui.commit(); } catch (_) {}
   try { ui.paintSegTools && ui.paintSegTools(); } catch (_) {}
-  try { ui.broadcastSeg && ui.broadcastSeg("project"); } catch (_) {}
+  try { ui.broadcastSeg && ui.broadcastSeg("project_switch"); } catch (_) {}
   try { ui.monitor && ui.monitor.reset && ui.monitor.reset(); } catch (_) {}
   setTimeout(() => {
     try { ui.monitor && ui.monitor.refresh(); } catch (_) {}

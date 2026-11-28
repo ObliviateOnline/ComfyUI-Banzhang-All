@@ -695,6 +695,44 @@ _不可写错误特征 = (
 _不可写_errno = (1, 13, 28, 30)
 
 
+def _帧转u8(frame):
+    """单帧 [H,W,C] 张量 → uint8 RGB ndarray：clamp + round，通道统一成 3。
+
+    之前各路径各写一套 `(x*255).astype(uint8)`：超出 0..1 的值回绕成噪点，
+    RGBA / 灰度图通道数不是 3 会让 rgb24 管道字节数对不上。
+    """
+    x = frame.detach().float().clamp(0, 1).mul(255).round().to(torch.uint8).cpu().numpy()
+    return np.ascontiguousarray(_规整通道np(x))
+
+
+def _规整通道np(x):
+    c = x.shape[-1]
+    if c == 3:
+        return x
+    if c == 1:
+        return np.repeat(x, 3, axis=-1)
+    if c == 2:
+        return np.repeat(x[..., :1], 3, axis=-1)
+    return x[..., :3]  # RGBA 等：丢弃 alpha
+
+
+def _规整通道(images):
+    """[B,H,W,C] IMAGE 张量统一成 3 通道（RGBA 丢 alpha，灰度复制）。非张量原样返回。"""
+    try:
+        if images is None or not hasattr(images, "shape") or images.dim() != 4:
+            return images
+        c = int(images.shape[-1])
+        if c == 3:
+            return images
+        if c == 1:
+            return images.expand(-1, -1, -1, 3)
+        if c == 2:
+            return images[..., :1].expand(-1, -1, -1, 3)
+        return images[..., :3]
+    except Exception:
+        return images
+
+
 def _ffmpeg_encode_frames(images, n_frames, w_ext, h_ext, fps, out_path, candidates, audio_args, err_tmp, pbar=None, out_fmt=None, out_duration=None, 帧流=None):
     """管道喂原始 RGB 帧给 ffmpeg 子进程编码；候选参数逐个尝试，成功即返回。
 
@@ -767,10 +805,7 @@ def _ffmpeg_encode_frames(images, n_frames, w_ext, h_ext, fps, out_path, candida
                                 u8 = u8.numpy()
                         except Exception:
                             # 显存不足等：退回 CPU 逐帧转换，保证能出片
-                            u8 = np.stack([
-                                np.ascontiguousarray((images[i].detach().cpu().numpy()[:h_ext, :w_ext] * 255).astype(np.uint8))
-                                for i in range(s, e)
-                            ])
+                            u8 = np.stack([_帧转u8(images[i][:h_ext, :w_ext]) for i in range(s, e)])
                         proc.stdin.write(np.ascontiguousarray(u8).tobytes())
                         if pbar is not None:
                             pbar.update(e - s)
@@ -1182,8 +1217,9 @@ def _strip_view_ds(workflow_data):
 
 
 # 声明式收片：产出方自己说清「我是哪一片哪一段的什么片」，收片方不再扫全图猜拓扑。
-_BZ_DECODE_TYPES = ("VAEDecode", "VAEDecodeAudio", "VAEDecodeTiled",
-                    "BanZhang_H3VAEDecodeFast")
+# 仅视频 VAE 解码（绝不含 VAEDecodeAudio：音频口共用一采解码会把二采误判为 s1，
+# 也会让接了音频的修脸/衍生合并节点误声明为同阶段第二份分段片）。
+_BZ_DECODE_TYPES = ("VAEDecode", "VAEDecodeTiled", "BanZhang_H3VAEDecodeFast")
 _BZ_ARCH_TYPES = ("MiniMaxH3MotionContextSaveLatent", "BanZhang_H3_ClipArchive")
 
 
@@ -1257,8 +1293,17 @@ def _declare_film_identity(prompt, node_id):
     # 三采成品永远停在「另一个合并节点」上，Q7=C 的两份成片就收不全。
     role, why = "none", "没认出图像输入的来源"
     cur = graph.get(str(node_id)) or {}
-    frontier = [(str(v[0]), v[1]) for v in (cur.get("inputs") or {}).values()
-                if isinstance(v, list) and len(v) == 2]
+    cur_ins = cur.get("inputs") or {}
+    # 只从画面输入口起爬（🖼️ 图像 / 🎬 视频文件 / 🎞️ 帧流），不从 🎵 音频口起爬。
+    _vis_keys = ("🖼️ 图像", "🎬 视频文件", "🎞️ 帧流", "images", "video")
+    frontier = []
+    for _vk in _vis_keys:
+        _vv = cur_ins.get(_vk)
+        if isinstance(_vv, list) and len(_vv) == 2:
+            frontier.append((str(_vv[0]), _vv[1]))
+    if not frontier:
+        frontier = [(str(v[0]), v[1]) for k, v in cur_ins.items()
+                    if k not in ("🎵 音频", "audio") and isinstance(v, list) and len(v) == 2]
     seen, decodes, vsr_nodes = set(), [], []
     for _ in range(8):
         if not frontier or (decodes and not vsr_nodes):
@@ -1285,7 +1330,25 @@ def _declare_film_identity(prompt, node_id):
                 continue
             if "VideoCombine" in cls and not vsr_nodes:
                 continue          # 衍生片：画面来自另一采的合并节点
-            for v in (spec.get("inputs") or {}).values():
+            sin = spec.get("inputs") or {}
+            if cls == "BanZhang_FaceFixStudio":
+                # 修脸节点同时接了 model/positive/vae/sam3，只沿画面流 frames 向上溯源，
+                # 避免撞进导演台 positive 口被误判为非整片输出口。
+                fv = sin.get("frames")
+                if isinstance(fv, list) and len(fv) == 2:
+                    nxt.append((str(fv[0]), fv[1]))
+                continue
+            if cls == "BanZhang_RouteSwitch":
+                # 路由开关只沿当前选中的 input_N 分支溯源，避免未选中分支（如整片口）污染角色判定。
+                try:
+                    sel = int(sin.get("selected") or 1)
+                except (TypeError, ValueError):
+                    sel = 1
+                sv = sin.get("input_%d" % sel)
+                if isinstance(sv, list) and len(sv) == 2:
+                    nxt.append((str(sv[0]), sv[1]))
+                continue
+            for v in sin.values():
                 if isinstance(v, list) and len(v) == 2:
                     nxt.append((str(v[0]), v[1]))
         frontier = nxt
@@ -1385,17 +1448,26 @@ class banzhangVideoCombine:
         if not video_val:
             return ""
         if isinstance(video_val, dict):
-            try:
-                base = folder_paths.get_annotated_filepath(video_val)
-            except Exception:
-                base = ""
-            if not base:
-                base = video_val.get("filename", "") or ""
-            # 若拿到的是相对/基础名，尝试在输出目录拼接回退
-            for cand in (base, os.path.join(self.output_dir, os.path.basename(base))):
+            fn = str(video_val.get("filename", "") or "")
+            sub = str(video_val.get("subfolder", "") or "")
+            typ = str(video_val.get("type", "") or "output")
+            roots = {"output": self.output_dir,
+                     "temp": folder_paths.get_temp_directory(),
+                     "input": folder_paths.get_input_directory()}
+            cands = []
+            if fn:
+                # 按 type + subfolder 精确定位（原来 dict 喂给 get_annotated_filepath 必抛，
+                # subfolder/type 全被吞，只剩 output 根目录同名文件可命中）
+                root = roots.get(typ, self.output_dir)
+                cands.append(os.path.join(root, sub, fn))
+                for r in roots.values():
+                    cands.append(os.path.join(r, sub, fn))
+                    cands.append(os.path.join(r, os.path.basename(fn)))
+                cands.append(fn)
+            for cand in cands:
                 if cand and os.path.isfile(cand):
-                    return cand
-            return base
+                    return os.path.abspath(cand)
+            return ""
         # ComfyUI VIDEO 对象（RIFE 插帧 / DLSS5 插帧等节点的输出）：取背后的成品文件路径
         if not isinstance(video_val, str):
             getter = getattr(video_val, "get_stream_source", None)
@@ -1409,6 +1481,19 @@ class banzhangVideoCombine:
                     return path if os.path.exists(path) else ""
                 if isinstance(info, str) and os.path.exists(info):
                     return info
+            # 没有落盘文件（内存里的 VideoFromComponents，如 CreateVideo 产物）：
+            # 先存成临时 mp4 再采用，而不是返回空串让用户看到「未接入」的误导报错
+            saver = getattr(video_val, "save_to", None)
+            if callable(saver):
+                try:
+                    tmp = os.path.join(folder_paths.get_temp_directory(),
+                                       f"bz_video_in_{os.getpid()}_{id(video_val)}.mp4")
+                    os.makedirs(os.path.dirname(tmp), exist_ok=True)
+                    saver(tmp)
+                    if os.path.isfile(tmp):
+                        return tmp
+                except Exception as e:
+                    print(f"[视频合并] 内存 VIDEO 落盘失败: {e}")
             return ""
         s = str(video_val)
         if os.path.isfile(s):
@@ -1423,7 +1508,7 @@ class banzhangVideoCombine:
         return cand if os.path.isfile(cand) else ""
 
     # === 直接采用成品视频文件：保存到自定义路径（唯一位置）或输出目录，不做重新编码 ===
-    def _adopt_existing(self, src_path, prefix, node_id, custom_path, prompt_data=None, extra_pnginfo_data=None, save_metadata=True, want_ext=""):
+    def _adopt_existing(self, src_path, prefix, node_id, custom_path, prompt_data=None, extra_pnginfo_data=None, save_metadata=True, want_ext="", extra_note=""):
         源容器 = os.path.splitext(src_path)[1].lstrip(".").lower() or "mp4"
         src_ext = 源容器
         # 自定义路径生效时为唯一保存位置，output 不再留文件（预览走 /banzhang_api/video_file 接口）
@@ -1435,7 +1520,7 @@ class banzhangVideoCombine:
         # 选 MOV 网页兼容，出来的仍是源 mp4，界面还一声不响。同族容器（mp4/mov/mkv）
         # 用流复制换壳零画质损失；跨族（GIF/WEBP/ProRes）换不了，就当场说明并保持
         # 源格式，绝不静默错配。
-        fmt_note = ""
+        fmt_note = extra_note or ""
         want = str(want_ext or "").lower()
         需要换壳 = False
         if want and want != src_ext:
@@ -1443,8 +1528,8 @@ class banzhangVideoCombine:
                 src_ext = want
                 需要换壳 = True
             else:
-                fmt_note = (f"\n⚠️ 「采用成品」模式无法输出 {want.upper()}，已保持源格式 .{src_ext}"
-                            f"（要真转格式请断开「🎬 视频文件」只接「🖼️ 图像」）")
+                fmt_note += (f"\n⚠️ 「采用成品」模式无法输出 {want.upper()}，已保持源格式 .{src_ext}"
+                             f"（要真转格式请断开「🎬 视频文件」只接「🖼️ 图像」）")
 
         file_name, file_path, _ = self._next_path(save_dir, save_prefix, src_ext)
 
@@ -1474,7 +1559,7 @@ class banzhangVideoCombine:
                     pass
                 src_ext = 源容器
                 file_name, file_path, _ = self._next_path(save_dir, save_prefix, src_ext)
-                fmt_note = f"\n⚠️ 换容器到 .{want} 失败，已回退源格式 .{源容器}"
+                fmt_note += f"\n⚠️ 换容器到 .{want} 失败，已回退源格式 .{源容器}"
             shutil.copy2(src_path, file_path)
 
         # 尽力探测源视频信息（失败则显示未知）
@@ -1493,11 +1578,31 @@ class banzhangVideoCombine:
             except Exception:
                 pass
 
+        if not HAS_AV and _has_ffmpeg():
+            try:
+                import re as _re
+                r = subprocess.run([_ffmpeg_exe(), "-hide_banner", "-i", src_path],
+                                   capture_output=True, timeout=20)
+                txt = (r.stderr or b"").decode("utf-8", "replace")
+                m = _re.search(r"Duration:\s*(\d+):(\d+):(\d+\.?\d*)", txt)
+                if m:
+                    duration_sec = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
+                m = _re.search(r"Video:.*?,\s*(\d{2,5})x(\d{2,5})", txt)
+                if m:
+                    width, height = int(m[1]), int(m[2])
+                m = _re.search(r"([\d.]+)\s*fps", txt)
+                if m:
+                    fps = float(m[1])
+                if fps and duration_sec:
+                    n_frames = int(round(fps * duration_sec))
+            except Exception:
+                pass
+
         f_size = os.path.getsize(file_path) / (1024 * 1024)
         w_txt = f"{width}" if width else "未知"
         h_txt = f"{height}" if height else "未知"
         f_txt = f"{n_frames}" if n_frames else "未知"
-        dur_txt = f"{int(duration_sec)}" if duration_sec else "未知"
+        dur_txt = f"{duration_sec:.1f}" if duration_sec else "未知"
         fps_txt = f"{fps:g}" if fps else "未知"
 
         detail_report = (
@@ -1553,7 +1658,7 @@ class banzhangVideoCombine:
         saved = []
         for i in range(n_frames):
             file_name, file_path, _ = self._next_path(save_dir, save_prefix, "png")
-            img_np = np.ascontiguousarray((images[i].detach().cpu().numpy() * 255).astype(np.uint8))
+            img_np = _帧转u8(images[i])
             Image.fromarray(img_np).save(file_path, pnginfo=metadata, compress_level=4)
             saved.append((file_name, file_path))
 
@@ -1734,13 +1839,13 @@ class banzhangVideoCombine:
                 and not self._有下游消费(kwargs.get("prompt"), kwargs.get("unique_id")):
             print("⏭️ [视频合并] 未接线且无下游 → 跳过（不报错，不影响本轮其他节点）")
             return {"ui": {}, "result": (None, None, None)}
-        # 20261117 方案甲：接线了、但图像/视频/帧流三个媒体口值全是 None —— 上游
+        # 20261117 方案甲：接线了、但图像/视频两个媒体口值全是 None（帧包走图像口） —— 上游
         # 缺档或宽容跳过（如三采「本段二采视频」读档口尚无成片返回 None，RelayVSR
         # 跳过返回 None 视频）。这是读档口哲学下的合法状态，不是用户接错线：消费口
         # 须与产出端同口径宽容跳过，否则 _combine_impl 会按值硬报错把整轮打断。
         # 用「已接线」闸住：只接输出不接输入的误接仍走主流程报错，不静默吞。
         if self._本节点已接线(kwargs.get("prompt"), kwargs.get("unique_id")) \
-                and all(kwargs.get(k) is None for k in ("🖼️ 图像", "🎬 视频文件", "🎞️ 帧流")):
+                and all(kwargs.get(k) is None for k in ("🖼️ 图像", "🎬 视频文件")):
             print("⚠️ [视频合并] 已接线但图像/视频/帧流全为空 → 跳过本轮收片，不报错。"
                   "通常是上游缺档或跳过（如本段尚无二采成片，三采读档口返回空）；"
                   "若并非预期，请检查媒体输入接线。")
@@ -1875,6 +1980,11 @@ class banzhangVideoCombine:
             # 出口 1：接了成品视频 → 直接采用，不重新编码
             if ctx["src_path"]:
                 return self._出口成品直采(ctx)
+            if kwargs.get("🎬 视频文件") is not None and ctx["images"] is None and ctx["帧流"] is None:
+                raise RuntimeError(
+                    "「🎬 视频文件」已接入，但解析不到可用的视频文件（文件已被删除/移动，"
+                    "或上游是纯内存 VIDEO 且无法落盘）。请确认上游文件仍存在，"
+                    "或改接「🖼️ 图像」重新编码")
 
             # 出口 2：图片也没接
             if ctx["images"] is None:
@@ -1887,9 +1997,12 @@ class banzhangVideoCombine:
 
             # 出口 3：单张图且没接音频 → 存 PNG（接了音频说明就是要一段视频）
             if ctx["n_frames"] == 1 and ctx["audio"] is None:
-                return self._save_images(ctx["images"], ctx["prefix"], ctx["node_id"],
-                                         ctx["custom_path"], ctx["prompt"],
-                                         ctx["extra_pnginfo"], ctx["save_metadata"], ctx["audio"])
+                ret = self._save_images(ctx["images_out"] if ctx.get("images_out") is not None else ctx["images"],
+                                        ctx["prefix"], ctx["node_id"],
+                                        ctx["custom_path"], ctx["prompt"],
+                                        ctx["extra_pnginfo"], ctx["save_metadata"], ctx["audio"])
+                self._响提示音(ctx["提示音"])
+                return ret
 
             # 出口 4：编码
             return self._出口编码(ctx)
@@ -1911,6 +2024,8 @@ class banzhangVideoCombine:
         print(f"[Banzhang] 合并参数 → 帧率={out_fps:g}")
 
         images = kwargs.get("🖼️ 图像")
+        # 「🎞️ 帧流」从未在 INPUT_TYPES 声明过（帧包经「🖼️ 图像」口的鸭子类型进入），
+        # 这里只保留对旧调用方传入的兼容读取，不再当作独立输入口。
         帧流 = kwargs.get("🎞️ 帧流")
         # 鸭子类型兼容: 「H3 VAE 快速解码」开了「帧流模式」后, 它的第0路「图像」口
         # 会直接吐 H3帧流 对象(而不是 torch.Tensor)。这里识别一下: 「🖼️ 图像」口
@@ -1921,8 +2036,11 @@ class banzhangVideoCombine:
             帧流 = images
             images = None
 
+        images_out = images        # 透传用原张量，不被通道规整改动
+        images = _规整通道(images)
         return {
             "images": images,
+            "images_out": images_out,
             "帧流": 帧流,
             "out_fps": out_fps,
             "fmt_str": fmt_str,
@@ -2048,13 +2166,19 @@ class banzhangVideoCombine:
 
     def _出口成品直采(self, ctx):
         """接了「🎬 视频文件」：采用上游成品，只按用户所选格式换壳，不重新编码。"""
+        提示 = ""
+        if ctx["audio"] is not None:
+            提示 += "\n⚠️ 「采用成品」模式不重新编码，接入的「🎵 音频」已被忽略（要混入新音频请断开「🎬 视频文件」改接「🖼️ 图像」）"
+        if ctx.get("images_out") is not None:
+            提示 += "\n⚠️ 同时接了「🖼️ 图像」和「🎬 视频文件」：以视频文件为准，图像仅原样透传"
         ret = self._adopt_existing(ctx["src_path"], ctx["prefix"], ctx["node_id"], ctx["custom_path"],
                                    ctx["prompt"], ctx["extra_pnginfo"], ctx["save_metadata"],
-                                   want_ext=ctx["ext"])
+                                   want_ext=ctx["ext"], extra_note=提示)
         # 透传：图像原样 + 音频原样；视频给刚落盘的成品对象（已换壳、已嵌元数据）
         # —— 给成品而不是上游原件，是因为这一路本来就该代表「本节点产出的片子」
         成品路径 = (ret["ui"].get("painter_output") or [{}])[0].get("src_path", "")
-        ret["result"] = ret["result"] + (ctx["images"], self._包视频对象(成品路径), ctx["audio"])
+        ret["result"] = ret["result"] + (ctx.get("images_out") if ctx.get("images_out") is not None else ctx["images"],
+                                         self._包视频对象(成品路径), ctx["audio"])
         self._响提示音(ctx["提示音"])
         return ret
 
@@ -2099,7 +2223,8 @@ class banzhangVideoCombine:
             },
             # 本分支是「图像+音频」现场编码出的新视频，video_src 必然为空。
             # 「📹 视频对象」直接指向刚落盘的成品文件。
-            "result": (ctx["images"], self._包视频对象(ctx["file_path"]), ctx["audio"])
+            "result": (ctx.get("images_out") if ctx.get("images_out") is not None else ctx["images"],
+                       self._包视频对象(ctx["file_path"]), ctx["audio"])
         }
 
     # ---------- 编码前准备 ----------
@@ -2135,8 +2260,7 @@ class banzhangVideoCombine:
         if not (ctx["save_metadata"] and ctx["is_anim"] and ctx["n_frames"] > 0 and HAS_PIL):
             return
         try:
-            first_frame = ctx["images"][0:1].cpu().numpy()
-            pil_img = Image.fromarray((first_frame[0] * 255).astype(np.uint8))
+            pil_img = Image.fromarray(_帧转u8(ctx["images"][0]))
             metadata = PngInfo()
             if ctx["prompt"] is not None:
                 metadata.add_text("prompt", json.dumps(ctx["prompt"]))
@@ -2167,10 +2291,7 @@ class banzhangVideoCombine:
         # 局部变量不能叫 wave，会遮蔽标准库 wave 模块，导致后面写临时 WAV 失败、音频静默丢失
         wave_np = audio['waveform'][0].detach().cpu().numpy().astype(np.float32)
         sr = int(audio['sample_rate'])
-        try:
-            from ..core.csglide_audio_align import align_audio
-        except ImportError:
-            from ..core.csglide_audio_align import align_audio
+        from ..core.csglide_audio_align import align_audio
         pcm, out_sr, info = align_audio(
             wave_np, sr, int(ctx.get("n_frames") or 0), float(ctx.get("out_fps") or 0))
         ctx["pcm"], ctx["sr"], ctx["ch"] = pcm, out_sr, int(pcm.shape[0])
@@ -2216,7 +2337,9 @@ class banzhangVideoCombine:
                 print(f"[Banzhang] 待编码 {ctx['n_frames']} 帧 {ctx['w_ext']}x{ctx['h_ext']}，"
                       f"帧包模式（uint8，已解码）")
             usage = shutil.disk_usage(ctx["save_dir"])
-            need_bytes = int(ctx["w_ext"] * ctx["h_ext"] * 3 * ctx["n_frames"] * 0.3) + 256 * 1024 * 1024
+            # ProRes 码率约为 H264 的 10 倍以上，H265 CRF4 也远高于常规，按格式放大估算
+            系数 = 1.2 if "ProRes" in ctx["fmt_str"] else (0.5 if "H265" in ctx["fmt_str"] else 0.35)
+            need_bytes = int(ctx["w_ext"] * ctx["h_ext"] * 3 * ctx["n_frames"] * 系数) + 256 * 1024 * 1024
             if usage.free < need_bytes:
                 raise RuntimeError(
                     f"磁盘空间不足：预计需要 {need_bytes / (1024 ** 3):.1f} GB，"
@@ -2303,7 +2426,7 @@ class banzhangVideoCombine:
                 f"❌ 视频编码失败\n"
                 f"{enc_err}{指引}\n"
                 + (f"🛡️ 已保留部分成品（末尾片段可能不完整）：\n{part_saved}\n" if part_saved else "")
-                + f"━━━━━━━━━━━━━━━━━━━━━━"
+                + "━━━━━━━━━━━━━━━━━━━━━━"
             )
             print(f"[Banzhang] {detail_report}")
             # 必须抛错：原来返回的是带 detail_info 的正常结构，节点显示绿色、
@@ -2323,6 +2446,11 @@ class banzhangVideoCombine:
             if os.path.isfile(part_path) and os.path.getsize(part_path) > 0:
                 part_final = os.path.join(
                     ctx["save_dir"], f"{ctx['save_prefix']}_{ctx['file_no']:04}_PART.{ctx['ext']}")
+                k = 2
+                while os.path.exists(part_final):   # 不覆盖上一次抢救的碎片
+                    part_final = os.path.join(
+                        ctx["save_dir"], f"{ctx['save_prefix']}_{ctx['file_no']:04}_PART{k}.{ctx['ext']}")
+                    k += 1
                 if _ffmpeg_remux(part_path, part_final, ctx["ext"], out_fmt):
                     part_saved = part_final
                 else:
@@ -2408,9 +2536,8 @@ class banzhangVideoCombine:
 
             # 逐帧编码（裁剪到偶数尺寸 + 色彩转换到流格式，满足 yuv420p 校验）
             for i in range(n_frames):
-                frame_np = images[i].detach().cpu().numpy()
-                # 上游 tensor 可能非 C-contiguous，PyAV from_ndarray 强制要求连续，此处统一保证
-                frame_rgb = np.ascontiguousarray((frame_np[:h_ext, :w_ext] * 255).astype(np.uint8))
+                # 上游 tensor 可能非 C-contiguous，PyAV from_ndarray 强制要求连续，_帧转u8 统一保证
+                frame_rgb = _帧转u8(images[i][:h_ext, :w_ext])
                 vframe = av.VideoFrame.from_ndarray(frame_rgb, format="rgb24")
                 vframe = vframe.reformat(width=w_ext, height=h_ext, format=vstream.pix_fmt)
                 for packet in vstream.encode(vframe):
@@ -2454,16 +2581,10 @@ class banzhangVideoCombine:
                 except Exception:
                     pass
 
-        # 元数据：ffmpeg 主路径在 _收尾容器 里已嵌，这里单独补一次。
-        # 注意走回退编码时本函数的 _has_ffmpeg() 恒为 False（有 ffmpeg 就不会走回退），
-        # 所以这段实际不执行；保留它是因为守卫条件对应「ffmpeg 检测逻辑若变更」的场景。
-        if ctx["embed_meta"] and _has_ffmpeg() and ctx["ext"] in ("mp4", "mov", "mkv", "webm"):
-            tmp_path = file_path + ".embedtmp"
-            if _embed_workflow_metadata(file_path, tmp_path, ctx["embed_meta"], ctx["ext"]):
-                os.replace(tmp_path, file_path)
-                print(f"[Banzhang] 已嵌入工作流元数据: {file_path}")
-            elif os.path.isfile(tmp_path):
-                os.remove(tmp_path)
+        # PyAV 回退路径（没有 ffmpeg 可执行文件）无法嵌入工作流元数据，如实告知
+        if ctx["embed_meta"]:
+            ctx["audio_warning"] = (ctx.get("audio_warning") or "") + \
+                "\n⚠️ 未检测到 ffmpeg，使用 PyAV 回退编码：未嵌入工作流元数据（拖入文件无法还原工作流）"
 
     # ---------- 动图编码 ----------
     def _编码动图(self, ctx):
@@ -2488,9 +2609,7 @@ class banzhangVideoCombine:
         def _帧流(start):
             # 生成器惰性喂帧：先把所有帧转成 PIL 对象囤进 list，一千帧 4K 就是 25GB
             for i in range(start, n_frames):
-                frame_np = images[i].detach().cpu().numpy()
-                frame_rgb = np.ascontiguousarray((frame_np[:h_ext, :w_ext] * 255).astype(np.uint8))
-                yield Image.fromarray(frame_rgb)
+                yield Image.fromarray(_帧转u8(images[i][:h_ext, :w_ext]))
 
         首帧 = next(_帧流(0))
         首帧.save(ctx["file_path"], save_all=True, append_images=_帧流(1),
@@ -2510,7 +2629,7 @@ class banzhangVideoCombine:
             f"📂 文件名称 : {ctx['file_name']}\n"
             f"📏 物理尺寸 : {ctx['w_ext']} x {ctx['h_ext']}\n"
             f"🎞️ 总帧数量 : {n_frames} 帧\n"
-            f"⏱️ 播放时长 : {int(duration_sec)} 秒\n"
+            f"⏱️ 播放时长 : {duration_sec:.1f} 秒\n"
             f"📉 视频帧率 : {out_fps:g} FPS\n"
             f"💾 文件体积 : {f_size:.2f} MB\n"
             f"📼 编码格式 : {ctx['fmt_str'].split(' ')[0]}\n"

@@ -111,7 +111,9 @@ def _whole_film_latent(cfg, log):
     if not name:
         return None
     from .. import csglide_chain as chain
-    from .banzhang_h3_pin import _steps_covering, pin_extent_T, FRAME_PER_TOKEN
+    from .banzhang_h3_pin import (_steps_covering, _pixel_frames_of,
+                                  FRAME_PER_TOKEN)
+    from ..core import csglide_ledger as ledger
     from .csglide_clip import CSGlideClipLoadCS
     # 20261111 阶段 2：整片只认「时间轴当前选中阶段」这一个真值。
     # 📤 段落调取按它取 .cont / .s2.cont；这里绝不自己判阶段，只在日志和
@@ -195,8 +197,23 @@ def _whole_film_latent(cfg, log):
         vs.append(v[:, :, h:T - t])
         if a is not None:
             at = int(a.shape[-1])
-            ah, atl = pin_extent_T(at, False, trim, tail, T)
-            as_.append(a[..., ah:at - atl])
+            # 声音保留区间必须与画面保留区间是**同一段时间**：先把视频步换算成
+            # 画面帧，再走帧账唯一换算口。原先 pin_extent_T 按「声音格 / 画面帧」
+            # 比例 round，每段各 round 一次，误差跨段累积（8 段 ×107 帧漂 66.7ms），
+            # 表现就是接缝一个脉冲 + 越往后音画越不同步（20261123）。
+            f_from = _pixel_frames_of(h)
+            f_to = _pixel_frames_of(T - t)
+            ah = ledger.audio_latent_t(f_from)
+            want = ledger.audio_span(f_from, f_to)
+            a_keep = want
+            if ah + want > at:
+                # 实际编码出来的格数不够：如实少取并点名，绝不补零凑长度 ——
+                # zeros 解码不是静音而是固定低频底噪（见 silence_audio_latent）。
+                a_keep = max(0, at - ah)
+                log("【输出】「整片潜空间」口：段 %s 声音流只有 %d 格，"
+                    "按画面需从第 %d 格起取 %d 格 —— 实取 %d 格，不补零。"
+                    % (cid, at, ah, want, a_keep))
+            as_.append(a[..., ah:ah + a_keep])
         used.append("%s(%d帧)" % (cid, net))
     # 少一段 = 后面所有段整体前移，二采出来就是「顺序乱 + 部分片段闪」。
     # 宁可整口不出，也不出一条看着能跑、其实时间轴错位的残片。
@@ -233,10 +250,13 @@ def _whole_film_latent(cfg, log):
         drop_frames = sum(FRAME_PER_TOKEN[i % 5] for i in range(keep, t_raw))
         video = video[:, :, :keep]
         if audio is not None:
+            # 按**保留下来的画面帧数**直接算声音该留几格，不再算「裁掉几格」：
+            # 后者要先拿总格数当基数，而总格数自己就是取整值，减一次再减一次
+            # 会二次失真（20261123 与上面的段内裁切同一个病）。
+            _want = ledger.audio_latent_t(_pixel_frames_of(keep))
             _at_T = int(audio.shape[-1])
-            _, _at = pin_extent_T(_at_T, False, 0, drop_frames, t_raw)
-            if _at:
-                audio = audio[..., :_at_T - _at]
+            if _want < _at_T:
+                audio = audio[..., :_want]
         note = ("；总长 %d 步不在 17k+5 网格上，末 %d 步（%d 帧）已裁 → %d 步"
                 % (t_raw, off, drop_frames, keep))
     out = (comfy.nested_tensor.NestedTensor([video, audio])
@@ -366,7 +386,11 @@ def _ref_size(value, cap, fallback):
         n = min(int(cap), n)
     return n
 FPS = 24
-AUDIO_LATENT_FPS = 40
+from ..core import csglide_ledger as _ledger
+
+# 格率真值只在帧账层存一份，这里不再自写 40 —— 原先本文件 / legacy /
+# hd_reseed / upscaler_3d 各写一份，改一处漏三处（20261123）。
+AUDIO_LATENT_FPS = _ledger.AUDIO_LATENT_FPS
 
 MIN_REF_FRAMES = 5          # H3 rejects a reference video shorter than this
 MAX_IMAGES = 9              # 面板本地槽位（兜底用）；媒体架槽位数量动态
@@ -441,8 +465,9 @@ def video_latent_t(frame_count):
 
 def temporal_shape(length):
     frame_count = align_frame_count(length)
-    duration = frame_count / FPS
-    return frame_count, video_latent_t(frame_count), round(duration * AUDIO_LATENT_FPS)
+    # 声音格数走帧账唯一换算口（单段口径与历史档案逐值一致：107→178、379→632）。
+    # 多段拼接不要用本函数逐段算再相加，那条路会漂移，走 _ledger.audio_span。
+    return frame_count, video_latent_t(frame_count), _ledger.audio_latent_t(frame_count)
 
 
 def driver_stream_placement(frame_count, total_grids, head_frames, slice_grids=0):
@@ -668,12 +693,31 @@ def flatten_exposure(frames, strength=1.0):
     return (frames * gain.view(-1, 1, 1, 1)).clamp(0.0, 1.0)
 
 
-def _empty_av_latent(width, height, length, batch_size=1):
+def _empty_av_latent(width, height, length, batch_size=1, audio_vae=None, log=None):
+    """空 AV 底片。声音流必须是**编码过的静音**，不是 zeros。
+
+    zeros 经 audio VAE 解码是固定低频底噪（听感就是脉冲 / 低频铺底），还会当
+    条件喂给模型把整条音轨一起带偏。本包 driver_stream_latents 与
+    _driver_silence_latent 两处注释早就判过它死刑，这里却一直是 zeros ——
+    「无声」从此只有 csglide_audio_io.silence_audio_latent 一个构造口（20261123）。
+    拿不到 audio_vae 时如实告警并保留 zeros，不假装那是静音。
+    """
     frame_count, latent_t, audio_t = temporal_shape(length)
+    dev = comfy.model_management.intermediate_device()
     video = torch.zeros([batch_size, 24, latent_t, height // 16, width // 16],
-                        device=comfy.model_management.intermediate_device())
-    audio = torch.zeros([batch_size, 32, 2, audio_t],
-                        device=comfy.model_management.intermediate_device())
+                        device=dev)
+    audio = torch.zeros([batch_size, 32, 2, audio_t], device=dev)
+    z_sil = _audio_io.silence_audio_latent(audio_vae, log=log)
+    if z_sil is not None and int(z_sil.shape[-1]) > 0:
+        g = int(z_sil.shape[-1])
+        reps = (audio_t + g - 1) // g
+        # 静音 latent 循环多少格都还是静音，不会像循环旋律那样「又唱一遍」。
+        audio = (z_sil.repeat(1, 1, 1, reps)[..., :audio_t]
+                 .expand(batch_size, -1, -1, -1)
+                 .to(device=dev, dtype=video.dtype))
+    elif log:
+        log("⚠【底片】拿不到音频 VAE 或静音编码失败 —— 声音流暂用零 latent，"
+            "解码出来是低频底噪而不是静音。接上音频 VAE 后重跑即可。")
     return {"samples": comfy.nested_tensor.NestedTensor((video, audio))}, frame_count
 
 
@@ -1562,13 +1606,16 @@ def _merge_db_authority(submit_cfg, db_state, cid):
                 out[key] = v
         # wired / submit：保持提交值不动
     # 身份单独合成（chain 归 submit，但 clip 必须是提交认到的那一段，
-    # shot 优先提交侧、退而取库里的 —— 与方案A 原有语义一致）。
+    # shot 优先提交侧、退而取库里的 —— 与方案A 原有语义一致；
+    # pin_head / pin_tail 属于用户本次面板重抽钉帧参数，必须从 submit 保留）。
     sub_chain = submit_cfg.get("chain") or {}
     db_chain = db_cfg.get("chain") or {}
     out["chain"] = {
         "name": str(sub_chain.get("name") or ""),
         "clip": str(cid or ""),
         "shot": str(sub_chain.get("shot") or db_chain.get("shot") or ""),
+        "pin_head": int(sub_chain.get("pin_head") or 0),
+        "pin_tail": int(sub_chain.get("pin_tail") or 0),
     }
     return out
 
@@ -1845,18 +1892,27 @@ def _audio_ref(n):
 
 
 def normalize_refs(text):
-    out = str(text or "")
-    # 音频标签先处理：放到中文规则之后会再被「视频音频」规则碾一遍。
-    # 越界时回吐原匹配串 m.group(0)（= 没改动），不能返回 None —— re 的 repl
-    # 函数必须给出字符串。
-    out = _AUDIO_TAG.sub(
-        lambda m: _audio_ref(int(m.group(1))) or m.group(0), out)
-    out = _AUDIO_WORD.sub(
-        lambda m: _audio_ref(int(m.group(1))) or m.group(0), out)
-    for pat, rep in _REF_ALIASES:
-        out = pat.sub(rep, out)
-    out = _GLUE_RE.sub(r"\1 ", out)
-    return out
+    """写法归一化：只在保护区（<d>…</d> 与引号台词）之外做，台词原样不碰。"""
+    raw = str(text or "")
+    if not raw:
+        return raw
+
+    def _norm(seg):
+        if not seg:
+            return seg
+        # 音频标签先处理：放到中文规则之后会再被「视频音频」规则碾一遍。
+        # 越界时回吐原匹配串 m.group(0)（= 没改动），不能返回 None —— re 的 repl
+        # 函数必须给出字符串。
+        out = _AUDIO_TAG.sub(
+            lambda m: _audio_ref(int(m.group(1))) or m.group(0), seg)
+        out = _AUDIO_WORD.sub(
+            lambda m: _audio_ref(int(m.group(1))) or m.group(0), out)
+        for pat, rep in _REF_ALIASES:
+            out = pat.sub(rep, out)
+        out = _GLUE_RE.sub(r"\1 ", out)
+        return out
+
+    return _map_outside(raw, _norm)
 
 
 # ---- 别名：剧本里直接写角色名 → @图片N ----------------------------------
@@ -2298,10 +2354,10 @@ class CSGlideCast:
     # 喂它。与潜空间读档口同理：缺档返回 None＋中文日志，不炸首次渲染。
     # 按铁律追加在末尾，旧 10 根线零影响。
     RETURN_TYPES = ("MODEL", "CONDITIONING", "CONDITIONING", "LATENT", "INT",
-                    "FLOAT", "INT", "LATENT", "VIDEO", "LATENT", "LATENT", "VIDEO",
+                    "FLOAT", "INT", "VIDEO", "LATENT", "LATENT", "VIDEO",
                     "LATENT", "VIDEO")
     RETURN_NAMES = ("模型", "正面条件", "正面条件·二采三采", "潜空间", "总帧数",
-                    "秒数", "重叠帧", "整片潜空间", "整片",
+                    "秒数", "重叠帧", "整片",
                     "本段一采潜空间", "本段二采潜空间", "本段二采视频",
                     "下游潜空间", "下游视频")
     FUNCTION = "build"
@@ -2554,13 +2610,11 @@ class CSGlideCast:
         旋律」，断链 / 末段音源不够时不再出现「又唱了一遍」。
         """
         try:
-            sr = int(getattr(audio_vae, "audio_sample_rate", 32000) or 32000)
-            hop = int(audio_vae.spacial_compression_encode()) or 800
-            wav = torch.zeros(1, 1, max(hop * 2, sr // 20), dtype=torch.float32)
-            z, _ = CSGlideCast._encode_ref_audio(
-                audio_vae, {"waveform": wav, "sample_rate": sr},
-                "驱动尾部静音", log=log,
-                cache_key="driver|silence|%d|%d" % (sr, hop))
+            # 「无声」只有一个构造口（20261123）：这里不再自己拼波形 + 调编码，
+            # 否则 _empty_av_latent 与驱动尾部又各持一份静音定义，迟早漂开。
+            z = _audio_io.silence_audio_latent(audio_vae, log=log)
+            if z is None:
+                raise RuntimeError("公共层没能编出静音 latent")
             return z.to(device=a.device, dtype=a.dtype)
         except Exception as e:
             log("⚠【驱动】真静音 latent 编码失败（%s）—— 尾部改用本段末格拖尾，"
@@ -2586,9 +2640,12 @@ class CSGlideCast:
                 "改用真静音 latent 补齐，不重放本段。" % (clip, prev))
             return None
         try:
+            _p_abs = _resolve_asset(pfile)
+            _p_fk = _ref_audio_cache_key(_p_abs, 0, None, None) if _p_abs else None
+            _p_ck = ("driver", prev, _p_fk) if _p_fk is not None else None
             zp, _ = self._encode_ref_audio(
                 audio_vae, _load_audio(pfile, 0, None), pfile, log=log,
-                cache_key="driver|%s|%s" % (prev, pfile))
+                cache_key=_p_ck)
             if tuple(zp.shape[:-1]) != tuple(a.shape[:-1]):
                 raise ValueError("形状 %s 与声音流不符" % (tuple(zp.shape),))
             return zp.to(device=a.device, dtype=a.dtype)
@@ -2685,10 +2742,14 @@ class CSGlideCast:
                 % clip)
             return latent
         try:
-            track = _load_audio(str(info["file"]), 0, None)
+            _d_file = str(info["file"])
+            _d_abs = _resolve_asset(_d_file)
+            _d_fk = _ref_audio_cache_key(_d_abs, 0, None, None) if _d_abs else None
+            _d_ck = ("driver", clip, _d_fk) if _d_fk is not None else None
+            track = _load_audio(_d_file, 0, None)
             z, _zt = self._encode_ref_audio(
-                audio_vae, track, str(info["file"]), log=log,
-                cache_key="driver|%s|%s" % (clip, info["file"]))
+                audio_vae, track, _d_file, log=log,
+                cache_key=_d_ck)
         except Exception as e:
             log("⚠【驱动】读不到 / 编码不了驱动切片，本次不驱动：%s" % e)
             return latent
@@ -2703,7 +2764,10 @@ class CSGlideCast:
                 raise ValueError("驱动潜空间形状 %s 与声音流 %s 不符"
                                  % (tuple(z.shape), tuple(a.shape)))
             total = int(a.shape[-1])
-            head_frames = int(row.get("film_head") or row.get("trim_frames") or 0)
+            # ⚠ 必须读 trim_frames 而非 film_head：累积片（Glide Join 产物）的
+            # film_head == clip_from（第 2 段 360、第 3 段 717），不是本段头部承接窗
+            # （22/39 帧）。误读 film_head 会把音频驱动整体往后推几百帧。
+            head_frames = int(row.get("trim_frames") or 0)
             # 20261111 断链音频错位修复：档案里的 film_head / trim_frames 是
             # **上一次生成**留下的旧账（head_unlinked 的注释写得很清楚），不能
             # 拿来判「本次要不要接」。断链后画面头部独立起头、成片也不剪头，
@@ -3114,11 +3178,15 @@ class CSGlideCast:
 
         cands = []
         if _chain is not None and _name and prev_clip_id:
-            resolved = _chain.clip_continuation_resolve(_name, prev_clip_id)
-            if resolved:
-                cands = [resolved]
-                _log("延续（潜空间）按上一段当前版本认到实际写盘档 %s"
-                     % os.path.basename(resolved))
+            if hasattr(_chain, "clip_continuation_candidates"):
+                cands = _chain.clip_continuation_candidates(_name, prev_clip_id, prefer_stage="s1")
+            else:
+                resolved = _chain.clip_continuation_resolve(_name, prev_clip_id)
+                if resolved:
+                    cands = [resolved]
+            if cands:
+                _log("延续（潜空间）按上一段当前版本认到候选承接档 %s"
+                     % " / ".join(os.path.basename(x) for x in cands))
         if not cands:
             raise RuntimeError(
                 "H3 导演台：本段要续接 %s，但找不到它的承接档 —— 档案里没有登记，"
@@ -3223,6 +3291,8 @@ class CSGlideCast:
                 from .banzhang_h3_pin import build_pin_mask
                 latent["noise_mask"] = build_pin_mask(
                     latent, head=n, tail=0, keep_audio=False)
+                latent["_bz_cont_seeded"] = True
+                latent["_bz_cont_seed_frames"] = int(n)
                 # 承接头全程硬钉（mask=0），不许在尾部放开：那几帧正是剪头之后
                 # 成片接缝的上下文，放开就等于让模型重猜上一段的末帧。20261102
                 # 实测羽化版第 17~21 帧 PSNR 从 43.7 dB 掉到 38.5 dB，交界相位
@@ -3387,14 +3457,12 @@ class CSGlideCast:
                     if cid in _order:
                         _k = _order.index(cid)
                         _nxt = _order[_k + 1] if _k + 1 < len(_order) else None
-                        # 同样只认「接本段的那一段」：补桥 / 往前接的下一段
-                        # 头钉钉的不是本段，本段尾部变不变与它无关，标它重抽
-                        # 是冤枉的（它根本没接本段）。
-                        # 只认**明示**的头钉：pins 为空就是「这一段明确独立」，
-                        # 不该靠「轴上前一段」替它猜一个爹出来 —— 猜错就冤枉
-                        # 一段根本没接本段的片子去重抽。
-                        if _nxt and _chain.head_parent(
-                                name, _nxt, fallback_prev=False) == str(cid):
+                        # 20261108 后新工程不再写显式 pins（改纯顺序自动接续 + unlink 断链）。
+                        # 仅当下一段确实有承接窗口（trim_frames > 0）且 head_parent（已尊重
+                        # unlink 与显式 pins）指向本段时，才把下一段标为「要重抽」。
+                        _nxt_trim = int((_chain.load_clip(name, _nxt) or {}).get("trim_frames") or 0) if _nxt else 0
+                        if _nxt and _nxt_trim > 0 and _chain.head_parent(
+                                name, _nxt, fallback_prev=True) == str(cid):
                             _chain.set_pending(name, _nxt, "redo")
                             log("【段落档案】本段尾部未钉住 —— 下一段（%s）已标为「要重抽」" % _nxt)
             info = _chain.summary(name)
@@ -3491,14 +3559,24 @@ class CSGlideCast:
             log("【钉帧】模块未就绪（%s），本次不挂遮罩也不回填" % e)
             return latent
 
-        # 旧版潜空间 = 本段的上一版。它同时是三个问题的答案：是不是重抽、
-        # 采样后尾帧以谁为准、下一段的引导头会不会变。
+        # 旧版潜空间 = 本段的上一版。处于 s2/s3 时重抽一采不能盲读 current_stage：
+        # 按 (s1, current_stage, s2) 优先找到与当前潜空间网格匹配的旧档。
+        old_path = ""
         try:
             meta = _chain.load_clip(name, cid) or {}
             take = int(meta.get("current_take") or 0)
-            old_path = (_chain.clip_cont(name, cid, take,
-                                         _chain.current_stage(name))
-                        if take > 0 else "")
+            if take > 0:
+                _cands = []
+                for _stg in dict.fromkeys(("s1", _chain.current_stage(name), "s2")):
+                    _p = _chain.clip_cont(name, cid, take, _stg)
+                    if _p and os.path.isfile(_p) and _p not in _cands:
+                        _cands.append(_p)
+                for _p in _cands:
+                    if CSGlideCast._pin_grid_compatible(_p, latent):
+                        old_path = _p
+                        break
+                if not old_path and _cands:
+                    old_path = _cands[0]
         except Exception as e:
             log("【钉帧】读不出本段档案（%s）—— 本次不挂遮罩也不回填。" % e)
             return latent
@@ -3547,14 +3625,10 @@ class CSGlideCast:
                     # 画面，而且不报错，只表现为「重抽了半天中间没怎么变」。
                     # 见 csglide_chain.head_parent。
                     _nt = int(_nxt.get("trim_frames") or 0)
-                    # trim 为 0 就不用问了：没有承接窗口 = 没接任何人的尾巴，
-                    # 本段尾部无须为它抬。（顺带绕开 pins 空列表的歧义 ——
-                    # 「从来没写过」与「明确设为独立」在 pins 上长得一样。）
-                    # 同上，只认明示的头钉。pins 为空时 head_parent 会回退到
-                    # 「轴上前一段」—— 那恰好就是本段，于是用户明明取消了续接、
-                    # 保留尾部也填了 0，钉尾照样被抬到 39（20261022）。
+                    # trim_frames > 0 且 head_parent（内部已排除 unlink 断链与显式异父 pins）
+                    # 指向本段 → 自动抬高钉尾至少覆盖下一段承接窗口，保住接缝不跳变。
                     if _nt > 0 and _chain.head_parent(
-                            name, _nxt.get("id"), fallback_prev=False) == str(cid):
+                            name, _nxt.get("id"), fallback_prev=True) == str(cid):
                         next_trim = _nt
                     break
         except Exception as e:
@@ -3653,7 +3727,7 @@ class CSGlideCast:
                 out["noise_mask"] = _cont_mask
             log("【钉帧】旧内容写不进潜空间（%s）—— 重抽钉帧**不挂遮罩**（挂了就会"
                 "把空 latent 冻在片尾，必花屏），只靠采样后回填。" % seed_why)
-        out["bz_pin"] = {"name": name, "cid": cid, "head": head, "tail": tail}
+        out["bz_pin"] = {"name": name, "cid": cid, "head": head, "tail": tail, "path": old_path}
 
         log("【钉帧】重抽本段（旧版第 %d 版）：钉住头 %d / 尾 %d 帧\n"
             "  · 方案 A 遮罩：已挂，让模型采样时看得见头尾（best effort ——"
@@ -3711,32 +3785,34 @@ class CSGlideCast:
                         % (len(imgs), len(vids), len(auds), "fl2va" if fl2va else "ref2va")}
 
     @staticmethod
-    def _builtin_drift_model(model, result, h3_data):
-        """把动态前缀 mask 装进 model，作为第 9 个输出口返回。
+    def _builtin_drift_model(model, result, h3_data, cfg=None):
+        """把动态前缀 mask 装进 model，作为第 0 个输出口返回。
 
-        prefix_steps 直接取导演台自己的 cont.frames，不依赖 hidden.prompt / Ticket；
-        没接 model、首段无承接头、或装载失败时一律原样返回 model，绝不阻断出片。
-        sigmas 传 None：_DriftState.mask_function 首次调用会从采样器透传的
-        extra_options["sigmas"] 补齐（banzhang_h3_drift.py:158-162）。
+        必须以 _do_build 合并后的 cfg 与实际潜空间是否已写入上一段尾种子
+        （_bz_cont_seeded）为准：
+          · 文件模式续写 / 降级文件模式 / cont.frames < 5 时 latent 头部是全零
+            torch.zeros，此时若叠加音频驱动或钉帧（noise_mask），装动态前缀
+            mask 会把全零开头锁死进画面导致花屏 —— 必须跳过；
+          · AI 制片中枢（h3_override）通过 cfg 传入真实段配置，不再读错面板旧 h3_data。
         """
         if model is None:
             return model
         try:
-            cfg = parse_h3_data(h3_data)
-            frames = int((cfg.get("cont") or {}).get("frames") or 0)
+            cfg = cfg if isinstance(cfg, dict) else parse_h3_data(h3_data)
+            out_latent = result[2] if (isinstance(result, (tuple, list)) and len(result) > 2) else None
+            seeded = bool(isinstance(out_latent, dict) and out_latent.get("_bz_cont_seeded"))
+            frames = int((out_latent.get("_bz_cont_seed_frames") if isinstance(out_latent, dict) else 0)
+                         or (cfg.get("cont") or {}).get("frames") or 0)
             if frames <= 0:
                 return model
-            # 20261111 断链花屏根因修复：时间轴上「取消接续」后本段是**独立
-            # 起头**，头部一帧都不承接（head_unlinked() / cont_head_frames()
-            # 都返回 0）。旧版这里只看面板的 cont.frames 就装动态前缀 mask，
-            # 等于告诉模型「前 22 帧是承接区」，可那 22 帧其实是从零生成的
-            # 新画面 —— 真机日志里「已断链」与「承接头 22 帧 → prefix_steps=7」
-            # 同时出现，后面几段就是这么花的。判据与 _continuation / 承接窗口
-            # / 音频驱动统一用 head_unlinked()，绝不在这里另猜一套。
             if head_unlinked(cfg):
                 print("[H3 导演台] 内置动态前缀 mask：本段已「取消接续」"
                       "（头部独立起头）—— 本次不挂 mask。面板仍写着承接 %d 帧，"
                       "那是上一次生成的旧账，挂上会让新画面开头花掉。" % frames)
+                return model
+            if not seeded:
+                print("[H3 导演台] 内置动态前缀 mask：本次未向输入潜空间写入上一段尾种子"
+                      "（首段 / 文件档续写 / 承接帧数 < 5）—— 跳过挂载，避免锁死零潜空间致开头花屏。")
                 return model
             try:
                 from ..core import csglide_ledger as ledger
@@ -3745,7 +3821,7 @@ class CSGlideCast:
                 from ..core import csglide_ledger as ledger
                 from .banzhang_h3_drift import install_drift_control
             steps = ledger.drift_prefix_steps(frames)
-            patched = install_drift_control(model, result[2], None, steps)
+            patched = install_drift_control(model, out_latent, None, steps)
             print("[H3 导演台] 内置动态前缀 mask：承接头 %d 帧 → prefix_steps=%d"
                   % (frames, steps))
             return patched
@@ -3754,7 +3830,7 @@ class CSGlideCast:
             return model
 
     @staticmethod
-    def _builtin_model_chain(model, result, h3_data, unique_id):
+    def _builtin_model_chain(model, result, h3_data, unique_id, cfg=None):
         """导演台第 0 口的 MODEL：动态前缀 mask + 轻量动画预览，一次装完。
 
         预览能力来自 banzhang_mmh3_preview.apply_h3_preview_override（原本由
@@ -3762,15 +3838,16 @@ class CSGlideCast:
         导演台监视器订阅同一事件即可，画布上不再需要那个节点。
         装失败一律返回上一步的 model，绝不阻断出片。
         """
-        patched = CSGlideCast._builtin_drift_model(model, result, h3_data)
+        eff_cfg = cfg if isinstance(cfg, dict) else parse_h3_data(h3_data)
+        patched = CSGlideCast._builtin_drift_model(model, result, h3_data, cfg=eff_cfg)
         if patched is None:
             return None
         try:
             from .banzhang_mmh3_preview import apply_h3_preview_override
-            cfg = parse_h3_data(h3_data)
-            pv = cfg.get("preview") or {}
+            pv = eff_cfg.get("preview") or {}
             n = int(pv.get("preview_frames") or 0)   # 0 = 全部时间格
-            frame_count = align_frame_count(int(cfg.get("length") or 124))
+            frame_count = (int(result[3]) if (isinstance(result, (tuple, list)) and len(result) > 3 and result[3])
+                           else align_frame_count(int(eff_cfg.get("length") or 124)))
             segment_seconds = frame_count / FPS
             # 20261108 17:24 定案：源节点 tiny VAE 真解码出 576x320 真 RGB；
             # 帧延时 = 本段真实秒数 / 实际解码帧数，回放与成片严格 1:1；
@@ -3808,13 +3885,15 @@ class CSGlideCast:
                 print("[H3 导演台/Ticket] 警告：本次未签发 Ticket（%s）；"
                       "存档节点将拒绝写档。请用画布正常 Queue，不要直接 POST /prompt。"
                       % _te)
+            self._last_eff_cfg = None
             result = self._do_build(clip, vae, h3_data, audio_vae, first_frame,
                                     last_frame, refs, prompt_text, h3_override,
                                     prompt=prompt)
             # 模型口已置顶：result[2] 仍是潜空间（口号未变），先算 patched model
-            # 再拼到元组首。P3 后 result 是 11 元组（末尾加了本段一采/二采潜空间与
-            # 本段二采视频读档口），拼成 12 元组；重排影响压在这一处，_do_build 一行不用动。
-            patched = self._builtin_model_chain(model, result, h3_data, unique_id)
+            # 再拼到元组首。传入 _do_build 合并后的真实 cfg（兼容 h3_override 与 DB 权威）。
+            _eff_cfg = getattr(self, "_last_eff_cfg", None)
+            _eff_raw = h3_override if (h3_override is not None and str(h3_override).strip() != "") else h3_data
+            patched = self._builtin_model_chain(model, result, _eff_raw, unique_id, cfg=_eff_cfg)
             return (patched,) + result
         except Exception as _e:
             print("[H3 导演台] 运行出错：%s: %s" % (type(_e).__name__, _e))
@@ -4022,10 +4101,12 @@ class CSGlideCast:
                         cond = node_helpers.conditioning_set_values(
                             cond, {"minimax_keyframes": keyframes})
             # 分镜轨（20261119）：时间轴图片锚追加进 keyframes 通道，与续写锚
-            # 同构，两模式两档位都生效。让位规则：落在续写头里的锚自动挪到
-            # 接缝处（头几帧被上一段续写占着，图锚不抢位）。
+            # 同构，两模式两档位都生效。时间轴净坐标 at 减 clip_from 后需再加
+            # 续写头长度 head，且避让已有 keyframes（fl2va 首尾帧/续写引导锚）。
+            _existing_kfs = (cond[0][1].get("minimax_keyframes") or []) if cond else []
             _bkf = self._board_keyframes(
-                cfg, vae, width, height, frame_count, overlap, clip_id, log)
+                cfg, vae, width, height, frame_count, overlap, clip_id, log,
+                existing_kfs=_existing_kfs)
             if _bkf:
                 cond = _add_keyframes(cond, _bkf)
                 if hd_cond is not cond:
@@ -4074,6 +4155,10 @@ class CSGlideCast:
             # 先写驱动会被整份盖掉，音频锁噪丢失又退回「只参考」。
             out_latent = self._apply_driver(
                 cfg, audio_vae, out_latent, frame_count, log, prompt=prompt)
+            if isinstance(out_latent, dict) and latent.get("_bz_cont_seeded"):
+                out_latent["_bz_cont_seeded"] = True
+                out_latent["_bz_cont_seed_frames"] = int(latent.get("_bz_cont_seed_frames") or overlap or 0)
+            self._last_eff_cfg = cfg
             # 本段读档口（P1b/P3）：按固定阶段取本段已写好的 s1/s2 续拍档与 s2 成片。
             # clip_id 已由 _register_clip 认段（含 shot uid 兜底）；裸跑无片名
             # 时为 ""，各口都返回 None，不影响单段工作流。
@@ -4091,12 +4176,13 @@ class CSGlideCast:
             bus_film = (_read_stage_film(_seg_name, clip_id, _bus_fs, log)
                         if _bus_fs else None)
             return (cond, hd_cond, out_latent, frame_count, seconds, overlap,
-                    film_latent, whole_film, seg_s1_latent, seg_s2_latent, seg_s2_film,
+                    whole_film, seg_s1_latent, seg_s2_latent, seg_s2_film,
                     bus_latent, bus_film)
 
         width = max(CANVAS_MULTIPLE, (cfg["width"] // CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
         height = max(CANVAS_MULTIPLE, (cfg["height"] // CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
-        latent, frame_count = _empty_av_latent(width, height, cfg["length"])
+        latent, frame_count = _empty_av_latent(width, height, cfg["length"],
+                                               audio_vae=audio_vae, log=log)
         seconds = frame_count / FPS
 
         log("—— H3 导演台 · 运行日志 ——")
@@ -4306,11 +4392,13 @@ class CSGlideCast:
         return finish(cond, hd_cond, hd_ok)
 
     @staticmethod
-    def _board_keyframes(cfg, vae, width, height, frame_count, head, cid, log):
+    def _board_keyframes(cfg, vae, width, height, frame_count, head, cid, log, existing_kfs=None):
         """分镜轨：把落在本段的图片锚编码成 keyframes（与续写锚同构）。
 
-        at 是整片绝对帧号，减本段 clip_from 得局部坐标。落在续写头
-        (0..head-1) 的挪到接缝 head；坐标撞车往后让一格；越界丢弃。
+        at 是整片净时间轴绝对帧号，落在 [clip_from, clip_to) 内；
+        续段生成空间 [0, head) 是重叠续写头（拼接裁掉），[head, frame_count) 才是
+        本段净帧，因此段内生成坐标 = head + (at - clip_from)。
+        若与已有 keyframes（如 fl2va 首尾帧）撞坐标，自动让到最近空闲帧；越界丢弃。
         读不到档案 / 没锚返回空表，行为与没有分镜轨时完全一致。
         """
         name = str((cfg.get("chain") or {}).get("name") or "").strip()
@@ -4330,18 +4418,34 @@ class CSGlideCast:
         except Exception as e:
             log("【分镜轨】读段档案失败（%s）—— 本次不挂锚" % e)
             return []
-        kfs, used = [], set()
+        head = max(0, int(head or 0))
+        kfs = []
+        used = set()
+        for ekf in (existing_kfs or []):
+            if isinstance(ekf, dict) and ekf.get("resolved_frame_index") is not None:
+                try:
+                    used.add(int(ekf["resolved_frame_index"]))
+                except (TypeError, ValueError):
+                    pass
         for ent in entries:
             at = int(ent.get("at") or 0)
             if not (cf <= at < ct):
                 continue
-            local = at - cf
+            local = head + (at - cf)
             if local < head:
-                log("【分镜轨】%d 帧的锚落在续写头（0..%d）—— 自动挪到接缝 %d"
-                    % (local, max(0, head - 1), head))
                 local = head
-            while local in used and local < frame_count:
-                local += 1
+            if local in used:
+                orig = local
+                while local in used and local < frame_count:
+                    local += 1
+                if local >= frame_count:
+                    local = orig - 1
+                    while local in used and local >= head:
+                        local -= 1
+                if local < head or local >= frame_count:
+                    log("【分镜轨】%d 帧的锚与已有关键帧冲突且无空位，跳过" % orig)
+                    continue
+                log("【分镜轨】%d 帧的锚与已有关键帧撞位 —— 自动让到第 %d 帧" % (orig, local))
             if local >= frame_count:
                 continue
             used.add(local)
@@ -4366,7 +4470,8 @@ class CSGlideCast:
         # 时间轴音频驱动存在磁盘 bzsa.driver 里，不进 h3_data；编辑/裁剪音轨
         # 后 h3_data 一字不变，ComfyUI 判定节点没变、直接复用上次输出，
         # 表现就是「编辑音轨后采样被跳过」。把驱动指纹拼进来强制失效。
-        return str(h3_data or "") + "|" + _audio_driver_stamp(h3_data)
+        return (str(h3_data or "") + "|" + _audio_driver_stamp(h3_data)
+                + "|" + _archive_state_stamp(h3_data))
 
 
 def _add_keyframes(cond, kfs):
@@ -4412,6 +4517,59 @@ def _audio_driver_stamp(raw):
             mt = int(os.path.getmtime(p)) if os.path.isfile(p) else 0
             out.append("B%s:%d:%d" % (f, mt, int(ent.get("at") or 0)))
         return "|".join(out)
+    except Exception:
+        return ""
+
+
+def _archive_state_stamp(raw):
+    """当前段与前一段的磁盘存档指纹（current_stage / take / 断链状态 / cont与film mtime）。
+
+    ComfyUI 只看节点输入字面值决定是否命中缓存：用户切时间轴版本、切一二三采、
+    点断链/接上、或只改采样器 seed 重抽前段/一采后，h3_data 一字未变。
+    把磁盘存档真值拼进 IS_CHANGED，彻底杜绝二采/三采吃到旧版潜空间或后段接到旧尾巴。
+    """
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        ch = data.get("chain") or {}
+        name = str(ch.get("name") or "").strip()
+        if not name:
+            return ""
+        from .. import csglide_chain as _chain
+        from ..core.csglide_ticket import resolve_clip_id
+        cid = resolve_clip_id(name, ch.get("clip"), ch.get("shot"), _chain.film_summary)
+        doc = _chain.load_chain(name) or {}
+        stg = str(doc.get("stage") or "s1")
+        order = [str(c) for c in (doc.get("order") or []) if c]
+        tr = ((doc.get("transitions") or {}).get(cid) or {}) if cid else {}
+        parts = ["S:" + stg, "T:" + str(tr.get("type") or "")]
+
+        def _fstamp(p):
+            if p and os.path.isfile(p):
+                st = os.stat(p)
+                return "%d:%d" % (st.st_mtime_ns, int(st.st_size))
+            return "0"
+
+        if cid:
+            cm = _chain.load_clip(name, cid) or {}
+            ctk = int(cm.get("current_take") or 0)
+            parts.append("C:%s:%d" % (cid, ctk))
+            for st_k in ("s1", "s2"):
+                parts.append(st_k + "c=" + _fstamp(_chain.clip_cont_resolve(name, cid, st_k)))
+            parts.append("s2f=" + _fstamp(_chain.clip_film_resolve(name, cid, "s2")))
+            if cid in order:
+                idx = order.index(cid)
+                if idx > 0:
+                    prev = order[idx - 1]
+                    pm = _chain.load_clip(name, prev) or {}
+                    ptk = int(pm.get("current_take") or 0)
+                    parts.append("P:%s:%d" % (prev, ptk))
+                    try:
+                        cands = _chain.clip_continuation_candidates(name, prev, prefer_stage="s1")
+                    except Exception:
+                        cands = []
+                    for cp in cands[:2]:
+                        parts.append("pc=" + _fstamp(cp))
+        return "|".join(parts)
     except Exception:
         return ""
 

@@ -1143,6 +1143,8 @@ def all_clip_cids(d):
 
 def save_run_receipt(d, rec):
     """保存一次执行的中央回执。prompt_id 是主键，cid/take 是归属。"""
+    if ensure_db(d) != "db":
+        return False
     conn = _connect(d, create=True)
     prompt_id = str(rec.get("prompt_id") or "")
     if not prompt_id:
@@ -1552,8 +1554,9 @@ def _merge_desk(old, incoming, allow_empty=False, live_cids=None):
         out["segs"] = merged
     elif osegs:
         out["segs"] = {str(k): str(v or "") for k, v in osegs.items()}
-    if not str(out.get("global") or "") and str(old.get("global") or ""):
-        out["global"] = str(old.get("global"))
+    if not allow_empty and not str(out.get("global") or "") and str(old.get("global") or ""):
+        if "global" not in (incoming or {}):
+            out["global"] = str(old.get("global"))
     return out
 
 
@@ -1655,11 +1658,15 @@ def load_rack(d, cid):
         if ts_ref and ts_ref >= ts_slot:
             # hash 优先；没 hash 的旧引用按名字回退，只取最新一条 ——
             # alias 不再唯一，直接 JOIN 会出重复行把槽位撑乱。
+            # 文件路径以素材池为权威（支持整片一键换图），但段内裁剪/别名/音频参数
+            # 以本段 rack_slots 优先，避免同文件哈希在不同段互相覆盖参数。
             rows = conn.execute(
                 "SELECT r.kind, r.slot_idx,"
                 " COALESCE(ph.file, pa.file) AS file,"
-                " COALESCE(ph.params, pa.params) AS params"
+                " COALESCE(rs.params, ph.params, pa.params) AS params"
                 " FROM rack_refs r"
+                " LEFT JOIN rack_slots rs"
+                "   ON rs.cid=r.cid AND rs.kind=r.kind AND rs.slot_idx=r.slot_idx"
                 " LEFT JOIN asset_pool ph ON ph.hash=r.hash AND r.hash<>''"
                 " LEFT JOIN (SELECT alias, file, params FROM ("
                 "   SELECT alias, file, params, ROW_NUMBER() OVER ("
@@ -1697,9 +1704,14 @@ def load_rack(d, cid):
             for idx, item in slots[kind]:
                 arr[idx] = item
             out[kind] = arr
+        seg_cfg = _meta_get(conn, "rack.cfg." + cid)
+        if not isinstance(seg_cfg, dict):
+            seg_cfg = {}
+        fps_val = seg_cfg.get("fps") if "fps" in seg_cfg else _meta_get(conn, "rack.fps", 0)
+        aud_val = seg_cfg.get("audio_out") if "audio_out" in seg_cfg else _meta_get(conn, "rack.audio_out", 0)
         return {"slots": out,
-                "fps": _meta_get(conn, "rack.fps", 0) or 0,
-                "audio_out": _meta_get(conn, "rack.audio_out", 0) or 0}
+                "fps": fps_val or 0,
+                "audio_out": aud_val or 0}
 
 
 def save_rack(d, cid, rack):
@@ -1752,10 +1764,15 @@ def save_rack(d, cid, rack):
                 _meta_set(conn, "rack.empty." + cid,
                           {"fps": (rack or {}).get("fps", 0),
                            "audio_out": (rack or {}).get("audio_out", 0)})
+            seg_cfg = {}
             if (rack or {}).get("fps") is not None:
+                seg_cfg["fps"] = rack.get("fps")
                 _meta_set(conn, "rack.fps", rack.get("fps"))
             if (rack or {}).get("audio_out") is not None:
+                seg_cfg["audio_out"] = rack.get("audio_out")
                 _meta_set(conn, "rack.audio_out", rack.get("audio_out"))
+            if seg_cfg:
+                _meta_set(conn, "rack.cfg." + cid, seg_cfg)
             conn.commit()
         except Exception:
             conn.rollback()

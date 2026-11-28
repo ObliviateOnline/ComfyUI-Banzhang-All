@@ -152,25 +152,27 @@ function ownerOfToken(text, pos, tokLen, names) {
   return bestDirect || bestR || bestL;
 }
 
-/* 把 target（0 基编号 → 槽位）落到数组里：被点名的进指定格，其余按原相对
-   顺序补进剩下的格子。编号是位置本身，挪了中间的必然带动后面——这是改动
-   的本意。返回实际换了位置的个数。 */
+/* 把 target（0 基编号 → 槽位）落到数组里：被点名的进指定格，其余有效素材按原相对
+   顺序补进剩下的格子，跳过历史残留的空壳 {} 并裁掉尾空槽 —— 否则每次点排序都会把
+   旧空格当成"未点名素材"往前塞、把真图往后顶，越点空格越多。返回实际换了位置的个数。 */
 function applyOrder(kind, target, st) {
   const arr = st.slots[kind];
+  const oldIndex = new Map();
+  arr.forEach((s, idx) => { if (s && s.file) oldIndex.set(s, idx); });
   const need = Math.max(...target.keys()) + 1;
-  while (arr.length < need) arr.push({});      // 编号超出现有长度：补空位撑住
   const placed = new Set(target.values());
-  const out = new Array(arr.length).fill(null);
+  const out = new Array(Math.max(arr.length, need)).fill(null);
   for (const [i, slot] of target) out[i] = slot;
   let k = 0;
   for (const s of arr) {
-    if (placed.has(s)) continue;
+    if (!s || !s.file || placed.has(s)) continue;
     while (k < out.length && out[k] !== null) k += 1;
     if (k < out.length) out[k] = s; else out.push(s);
   }
   for (let i = 0; i < out.length; i++) if (out[i] === null) out[i] = {};
+  while (out.length && !(out[out.length - 1] && out[out.length - 1].file)) out.pop();
   let moved = 0;
-  for (const [i, slot] of target) if (arr.indexOf(slot) !== i) moved += 1;
+  for (const [i, slot] of target) if (oldIndex.get(slot) !== i) moved += 1;
   /* 原地写回：视频/音频卡的闭包拿的是 slot 对象而不是数组，换数组引用会挂 */
   arr.length = out.length;
   for (let i = 0; i < out.length; i++) arr[i] = out[i];
@@ -328,6 +330,23 @@ export function installSort(ui) {
     return map;
   }
 
+  const flatKey = (s) => String(s || "")
+    .replace(/\.(png|jpe?g|webp|bmp|gif|tiff?|mp4|mov|webm|wav|mp3)$/i, "")
+    .toLowerCase()
+    .replace(/[\s_\-·．.,，、:：;；()（）\[\]【】]/g, "");
+
+  function matchNameIn(want, names) {
+    if (!want) return null;
+    if (names.has(want)) return { name: want, slot: names.get(want) };
+    const fw = flatKey(want);
+    if (!fw) return null;
+    for (const [nm, slot] of names) {
+      const fn = flatKey(nm);
+      if (fn && fn === fw) return { name: nm, slot };
+    }
+    return null;
+  }
+
   function sortSlots(st, texts) {
     const done = [];        // { nm, tok } 认出名字并落位
     const noOwner = [];     // 读到编号，但附近没找到架上认得的名字
@@ -344,47 +363,75 @@ export function installSort(ui) {
       if (!names.size) continue;
       const defWant = defWantOf(texts);
       const target = new Map();
+      const missingWantIdx = new Set();
       const noOwnerFrom = noOwner.length;   // 本 kind 的「认不出」条目从这条开始
+      const occs = [];
       for (const text of texts) {
         for (const m of text.matchAll(new RegExp(TOKEN_RE[kind].source, "g"))) {
           const idx = parseInt(m[1], 10) - 1;
           if (!(idx >= 0 && idx < MAX_SLOTS)) continue;
           const tok = `@${TOKEN_LABEL[kind]}${idx + 1}`;
           tokens += 1;
-          if (target.has(idx)) {
-            /* 同一个编号在文本里出现两次：新模板必然如此（定义式一行 + 编号
-               对照一行，都写 @图片25）。这不算冲突 —— 只有当第二次指的是
-               **另一件**素材时才是真问题（一个编号指向两个素材）。
-               所以这里照样去认一次主人，比对是不是同一件：同一件不报，
-               不同件才报「编号重复」。 */
-            const again = ownerOfToken(text, m.index, m[0].length, names);
-            if (!again || again.slot !== target.get(idx)) dupIdx.push(tok);
-            continue;                              // 多个节点抢同一编号：先写的赢
-          }
-          /* ① 定义句点名了这一格 → 直接用（最高优先级，不走位置推断） */
-          const want = (kind === "images") ? defWant.get(idx) : "";
-          let hit = (want && names.has(want)) ? { name: want, slot: names.get(want) } : null;
-          if (!hit && want) {
-            /* 定义句点名了，但架上没有这件素材 —— 单独记一条，别混进
-               "没认出名字"：那一句会让用户以为是自己没写清楚，而真因是
-               **素材缺失**（空位由 sortByPrompt 末尾的槽位纠错去腾）。 */
-            if (!wantGone.some((w) => w.tok === tok)) wantGone.push({ tok, claim: want });
-            hit = null;
-          }
-          /* ② 定义句没点名 → 退回"@标签附近找名字" */
-          if (!hit) hit = ownerOfToken(text, m.index, m[0].length, names);
-          if (!hit) { noOwner.push([tok, text, m.index, idx]); continue; }
-          /* 同一件素材被两个编号点名（多半是认错了主人）：也是先写的赢，
-             否则它会同时占两格，其余素材集体后移。 */
-          if (claimed.has(hit.slot)) {
-            dupSlot.push(`${tok}（${hit.name}已被 ${claimedBy.get(hit.slot) || "?"} 占位）`);
-            continue;
-          }
-          target.set(idx, hit.slot);
-          claimed.add(hit.slot);
-          claimedBy.set(hit.slot, tok);
-          done.push({ nm: hit.name, tok });
+          occs.push({ text, pos: m.index, len: m[0].length, idx, tok });
         }
+      }
+
+      /* 两轮优先级（防场景句里的位置推断抢走后面定义句的素材）：
+         第一轮只认「定义句点名（defWant）」与「直接定义（ownerOfToken.direct）」；
+         第二轮才对第一轮未落位且未被 defWant 判缺的编号，退回邻近位置推断。 */
+      const bind = (idx, tok, hit) => {
+        if (target.has(idx)) {
+          if (hit.slot !== target.get(idx) && !dupIdx.includes(tok)) dupIdx.push(tok);
+          return true;
+        }
+        if (claimed.has(hit.slot)) {
+          const msg = `${tok}（${hit.name}已被 ${claimedBy.get(hit.slot) || "?"} 占位）`;
+          if (!dupSlot.includes(msg)) dupSlot.push(msg);
+          return true;
+        }
+        target.set(idx, hit.slot);
+        claimed.add(hit.slot);
+        claimedBy.set(hit.slot, tok);
+        done.push({ nm: hit.name, tok });
+        return true;
+      };
+
+      /* Pass 1A: 显式定义句 defWant（最高优先级） */
+      if (kind === "images") {
+        for (const o of occs) {
+          if (target.has(o.idx) || missingWantIdx.has(o.idx)) continue;
+          const want = defWant.get(o.idx);
+          if (!want) continue;
+          const hit = matchNameIn(want, names);
+          if (hit) {
+            bind(o.idx, o.tok, hit);
+          } else {
+            missingWantIdx.add(o.idx);
+            if (!wantGone.some((w) => w.tok === o.tok)) wantGone.push({ tok: o.tok, claim: want });
+          }
+        }
+      }
+
+      /* Pass 1B: 直接定义句（ownerOfToken.direct === true） */
+      for (const o of occs) {
+        if (missingWantIdx.has(o.idx)) continue;
+        const hit = ownerOfToken(o.text, o.pos, o.len, names);
+        if (hit && hit.direct) bind(o.idx, o.tok, hit);
+      }
+
+      /* Pass 2: 邻近位置兜底（仅处理未落位且未被定义句点名缺失的编号） */
+      for (const o of occs) {
+        if (missingWantIdx.has(o.idx)) continue;
+        if (target.has(o.idx)) {
+          const again = ownerOfToken(o.text, o.pos, o.len, names);
+          if (again && again.direct && again.slot !== target.get(o.idx) && !dupIdx.includes(o.tok)) {
+            dupIdx.push(o.tok);
+          }
+          continue;
+        }
+        const hit = ownerOfToken(o.text, o.pos, o.len, names);
+        if (!hit) { noOwner.push([o.tok, o.text, o.pos, o.idx]); continue; }
+        bind(o.idx, o.tok, hit);
       }
       /* 同一个编号在另一处出现时认出了主人（典型：新模板里
          「将 @图片25 定义为本段的空间关系参照图」认不出名字，而后面
@@ -462,7 +509,10 @@ export function installSort(ui) {
   }
 
   function sortByPrompt() {
-    const texts = promptTexts();
+    /* 段身份以媒体架当前显示的真实段（ui.st.cur）为准，防止文案台 chain.clip 滞后时
+       拿到上一段的提示词来排本段媒体架。 */
+    const curCid = (ui.st && ui.st.cur && /^clip_/i.test(String(ui.st.cur))) ? String(ui.st.cur) : "";
+    const texts = promptTexts(curCid || undefined);
     if (!texts.length) {
       ui.toast("没找到接本媒体架的节点：把「参考素材」接到导演台的 refs 输入再点", true);
       return;

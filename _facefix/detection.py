@@ -107,7 +107,7 @@ def _bbox_of(mask, frame_h=None, frame_w=None, scale=(1.0, 1.0)):
 def _sam3_track(sam3_model, frames, sam3_cond, threshold=SAM3_THRESHOLD):
     """一次会话跑完整段追踪。
 
-    返回 (逐帧人脸并集遮罩, per_obj [N][K] bbox, W, H)。
+    返回 (masks_low [N,K,Hm,Wm] bool, per_obj [N][K] bbox, W, H)。
     仅保留通过人脸几何过滤的对象遮罩，不把分割结果退化为矩形。
     """
     height, width = int(frames.shape[1]), int(frames.shape[2])
@@ -133,18 +133,113 @@ def _sam3_track(sam3_model, frames, sam3_cond, threshold=SAM3_THRESHOLD):
     hm, wm = int(masks.shape[-2]), int(masks.shape[-1])
     scale = (width / float(max(1, wm)), height / float(max(1, hm)))
     per_obj = []
-    union = torch.zeros((n, hm, wm), dtype=torch.bool, device=masks.device)
+    masks_cpu = masks.detach().cpu().bool()
     for i in range(n):
         bboxes = []
         for j in range(k):
-            box = _bbox_of(masks[i, j], height, width, scale)
+            box = _bbox_of(masks_cpu[i, j], height, width, scale)
             bboxes.append(box)
-            if box is not None:
-                union[i] |= masks[i, j].bool()
+            if box is None:
+                masks_cpu[i, j].zero_()
         per_obj.append(bboxes)
-    frame_masks = torch.nn.functional.interpolate(
-        union.cpu().float()[:, None], size=(height, width), mode="nearest-exact")[:, 0]
-    return frame_masks, per_obj, width, height
+    return masks_cpu, per_obj, width, height
+
+
+def _sam3_small_face_recall(sam3_model, sam3_clip, detect_frames, sam3_cond, threshold):
+    """小脸两阶段召回：当全图直接搜人脸无果时，先搜 person 粗定位人物，
+    把人物上半身裁剪并放大到至少 512px 后二次跑 SAM3 精检人脸，再映射回原片坐标。
+    """
+    if sam3_clip is None:
+        return None, [], 0, 0
+    person_cond, _ = encode_prompt(sam3_clip, "person")
+    if person_cond is None:
+        return None, [], 0, 0
+    n, height, width = int(detect_frames.shape[0]), int(detect_frames.shape[1]), int(detect_frames.shape[2])
+    coarse_thresh = max(0.25, float(threshold) - 0.15)
+    cls = _video_track_class()
+    out = cls.execute(
+        images=detect_frames, model=sam3_model, conditioning=person_cond,
+        detection_threshold=coarse_thresh, max_objects=4,
+        detect_interval=DETECT_INTERVAL)
+    res = out.result if getattr(out, "result", None) is not None else out.args
+    packed = res[0].get("packed_masks")
+    if packed is None:
+        return None, [], width, height
+    pmasks = _unpack(packed).detach().cpu().bool()   # [N,K,Hm,Wm]
+    if pmasks.ndim != 4 or pmasks.shape[1] == 0:
+        return None, [], width, height
+
+    # 取所有人物的全局并集包围盒（优先保上半身，左右适度留白）
+    any_p = pmasks.any(dim=(0, 1))
+    rows = torch.any(any_p, dim=1).nonzero()
+    cols = torch.any(any_p, dim=0).nonzero()
+    if rows.numel() == 0 or cols.numel() == 0:
+        return None, [], width, height
+    hm, wm = int(pmasks.shape[-2]), int(pmasks.shape[-1])
+    sx, sy = width / float(max(1, wm)), height / float(max(1, hm))
+    px1 = int(rows[0]) * 0 + int(cols[0]) * sx
+    px2 = (int(cols[-1]) + 1) * sx
+    py1 = int(rows[0]) * sy
+    py2 = (int(rows[-1]) + 1) * sy
+    pw, ph = px2 - px1, py2 - py1
+    if pw < 8 or ph < 8:
+        return None, [], width, height
+
+    # 人物区域已占画面大半时放大无意义，直接跳过
+    if (pw * ph) / float(max(1, width * height)) > 0.65:
+        return None, [], width, height
+
+    pad_x = max(16.0, pw * 0.2)
+    pad_y = max(16.0, ph * 0.2)
+    cx1 = max(0, int(round(px1 - pad_x)))
+    cy1 = max(0, int(round(py1 - pad_y)))
+    cx2 = min(width, int(round(px2 + pad_x)))
+    cy2 = min(height, int(round(py2 + pad_y)))
+    cw, ch = cx2 - cx1, cy2 - cy1
+    if cw < 16 or ch < 16:
+        return None, [], width, height
+
+    # 放大到短边至少 512px（上限 1024px）再精检人脸
+    scale_up = max(1.0, min(4.0, 512.0 / float(min(cw, ch))))
+    tw = max(32, min(1024, int(round(cw * scale_up))))
+    th = max(32, min(1024, int(round(ch * scale_up))))
+    sub_frames = torch.nn.functional.interpolate(
+        detect_frames[:, cy1:cy2, cx1:cx2, :3].permute(0, 3, 1, 2),
+        size=(th, tw), mode="bicubic", align_corners=False
+    ).permute(0, 2, 3, 1).clamp(0.0, 1.0)
+
+    sub_masks, sub_per_obj, _, _ = _sam3_track(
+        sam3_model, sub_frames, sam3_cond, threshold=max(0.25, float(threshold) - 0.1))
+    if sub_masks is None or not sub_per_obj or not sub_per_obj[0]:
+        return None, [], width, height
+
+    # 将局部坐标和低分掩码映射回原片坐标系
+    k = len(sub_per_obj[0])
+    rx = cw / float(tw)
+    ry = ch / float(th)
+    mapped_obj = []
+    for i in range(n):
+        row = []
+        for j in range(k):
+            b = sub_per_obj[i][j]
+            if b is None:
+                row.append(None)
+            else:
+                row.append([cx1 + b[0] * rx, cy1 + b[1] * ry,
+                            cx1 + b[2] * rx, cy1 + b[3] * ry])
+        mapped_obj.append(row)
+
+    # 掩码映射到原片低分网格（与 hm×wm 对齐，省内存）
+    full_masks = torch.zeros((n, k, hm, wm), dtype=torch.bool)
+    mx1 = max(0, min(wm - 1, int(round(cx1 / sx))))
+    my1 = max(0, min(hm - 1, int(round(cy1 / sy))))
+    mx2 = max(mx1 + 1, min(wm, int(round(cx2 / sx))))
+    my2 = max(my1 + 1, min(hm, int(round(cy2 / sy))))
+    resized_sub = torch.nn.functional.interpolate(
+        sub_masks.float(), size=(my2 - my1, mx2 - mx1), mode="nearest-exact"
+    ) > 0.5
+    full_masks[:, :, my1:my2, mx1:mx2] = resized_sub
+    return full_masks, mapped_obj, width, height
 
 
 def _iou(a, b):
@@ -252,6 +347,52 @@ def _group_tracks(per_obj):
     return [groups[r] for r in sorted(groups)]
 
 
+def _complete_face_mask(face_mask_low):
+    """对单张人脸的逐帧掩码 [N,Hm,Wm] bool 做「二维凸包补全 + 自适应微外扩」。
+
+    解决 SAM3 使用 human face 提示词时，因张嘴、胡须、深色嘴唇或阴影把嘴巴/下巴
+    抠空或截断的问题：
+      1) 逐帧求所有前景点的二维凸包并实心填充，100% 补齐口腔内洞与边缘缺口；
+      2) 按当前帧脸部尺寸自适应微外扩（左右与上方约 6%、下方嘴/下巴方向约 12%），
+         把嘴角和下颌线完整包进重绘与贴回区，同时不拉进大面积头发。
+    """
+    arr = face_mask_low.detach().cpu().numpy().astype(np.uint8)
+    n, hm, wm = arr.shape
+    out = np.zeros_like(arr)
+    try:
+        import cv2
+        for i in range(n):
+            ys, xs = np.nonzero(arr[i])
+            if xs.size < 3:
+                out[i] = arr[i]
+                continue
+            pts = np.stack([xs, ys], axis=1).astype(np.int32)
+            hull = cv2.convexHull(pts)
+            canvas = np.zeros((hm, wm), dtype=np.uint8)
+            cv2.fillConvexPoly(canvas, hull, 1)
+
+            bw = int(xs.max() - xs.min() + 1)
+            bh = int(ys.max() - ys.min() + 1)
+            pad_x = max(1, int(round(min(bw, bh) * 0.06)))
+            pad_top = pad_x
+            pad_bot = max(1, int(round(bh * 0.12)))
+
+            # 构造略微向下偏置的椭圆膨胀核：上下总高 = pad_top + pad_bot + 1，
+            # 锚点设在 (pad_x, pad_top)，实现上扩 pad_top、下扩 pad_bot、左右各扩 pad_x。
+            kw = pad_x * 2 + 1
+            kh = pad_top + pad_bot + 1
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kw, kh))
+            out[i] = cv2.dilate(canvas, kernel, anchor=(pad_x, pad_top))
+    except Exception:
+        from scipy import ndimage
+        for i in range(n):
+            if not arr[i].any():
+                continue
+            filled = ndimage.binary_fill_holes(arr[i] > 0)
+            out[i] = ndimage.binary_dilation(filled, iterations=2).astype(np.uint8)
+    return torch.from_numpy(out > 0)
+
+
 def _merged_boxes(per_obj, members):
     """一组 obj_id → 一条逐帧框序列（同一帧多个成员时取面积最大的那个框）。"""
     out = []
@@ -265,23 +406,77 @@ def _merged_boxes(per_obj, members):
     return out
 
 
+def detect_scene_cuts(images):
+    """单帧级精准切镜检测：优先 PySceneDetect ContentDetector，无库时自动走内置同款 HSV 兜底。
+
+    返回精确覆盖 [0, T) 的单镜头区间列表 [(start, end), ...]，供检测与渲染共用。
+    """
+    T = int(images.shape[0])
+    if T <= 5:
+        return [(0, T)]
+    small = torch.nn.functional.interpolate(
+        images[..., :3].detach().cpu().float().permute(0, 3, 1, 2),
+        size=(90, 160), mode="area"
+    ).permute(0, 2, 3, 1).clamp(0.0, 1.0).mul_(255.0).to(torch.uint8).numpy()
+
+    cuts = []
+    used_scenedetect = False
+    try:
+        from scenedetect.detectors import ContentDetector
+        det = ContentDetector(threshold=27.0, min_scene_len=5)
+        for i in range(T):
+            bgr = small[i][:, :, ::-1]
+            res = det.process_frame(i, bgr)
+            if res:
+                cuts.extend(int(c) for c in res)
+        used_scenedetect = True
+    except Exception:
+        used_scenedetect = False
+
+    if not used_scenedetect:
+        try:
+            import cv2
+            hsvs = [cv2.cvtColor(small[i], cv2.COLOR_RGB2HSV).astype(np.float32) for i in range(T)]
+            last_cut = 0
+            for i in range(1, T):
+                dh = np.abs(hsvs[i][..., 0] - hsvs[i - 1][..., 0])
+                dh = np.minimum(dh, 180.0 - dh) * (255.0 / 90.0)
+                ds = np.abs(hsvs[i][..., 1] - hsvs[i - 1][..., 1])
+                dv = np.abs(hsvs[i][..., 2] - hsvs[i - 1][..., 2])
+                score = float((dh.mean() + ds.mean() + dv.mean()) / 3.0)
+                if score >= 27.0 and (i - last_cut) >= 5:
+                    cuts.append(i)
+                    last_cut = i
+        except Exception:
+            diffs = np.abs(small[1:].astype(np.float32) - small[:-1].astype(np.float32)).mean(axis=(1, 2, 3))
+            last_cut = 0
+            for i, d in enumerate(diffs, start=1):
+                if float(d) >= 18.0 and (i - last_cut) >= 5:
+                    cuts.append(i)
+                    last_cut = i
+
+    bounds = [0] + sorted(set(c for c in cuts if 1 <= c < T)) + [T]
+    return [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1) if bounds[i + 1] > bounds[i]]
+
+
 def detect_faces(detect_frames=None, h3_latent=None, vae=None,
                  sam3_model=None, sam3_cond=None, sam3_threshold=SAM3_THRESHOLD,
-                 max_frames=None):
-    """主入口。返回 {"faces","frame_masks","backend","frame_size","note"}。
+                 max_frames=None, sam3_clip=None):
+    """主入口。返回 {"faces","frame_masks","shots","backend","frame_size","note"}。
 
-    frame_masks 保留 SAM3 分割轮廓，供裁剪、重绘和贴回共用。
-    外部检测帧优先；未接时用 VAE 内部解码一采 latent 的关键帧兜底。
+    先按 PySceneDetect 切出单镜头，再逐镜头独立跑 SAM3 追踪：
+      1) 每个新镜头的第一帧都是 frame_idx=0（0 % DETECT_INTERVAL == 0），100% 强制检测不漏帧；
+      2) 每个镜头记忆池完全隔离，绝不跨镜串脸，且各自独享 MAX_OBJECTS 配额。
     """
     if sam3_model is None:
         return {
-            "faces": [], "frame_masks": None, "backend": "none", "frame_size": [],
+            "faces": [], "frame_masks": None, "shots": [], "backend": "none", "frame_size": [],
             "note": "未接「SAM3.1模型」：CheckpointLoaderSimple 的 MODEL 口接过来"
                     "（没有降级检测器）",
         }
     if sam3_cond is None:
         return {
-            "faces": [], "frame_masks": None, "backend": "none", "frame_size": [],
+            "faces": [], "frame_masks": None, "shots": [], "backend": "none", "frame_size": [],
             "note": "提示词没编成条件，本次不检测（没有降级检测器）",
         }
 
@@ -292,72 +487,113 @@ def detect_faces(detect_frames=None, h3_latent=None, vae=None,
         source = "VAE 内部解码关键帧"
         if detect_frames is None:
             return {
-                "faces": [], "frame_masks": None, "backend": "none", "frame_size": [],
+                "faces": [], "frame_masks": None, "shots": [], "backend": "none", "frame_size": [],
                 "note": "未接检测帧且未接解码VAE：接「检测帧」或「解码VAE」即可自动检测",
             }
     else:
         source = "外部检测帧"
 
+    total_n = int(detect_frames.shape[0])
+    height, width = int(detect_frames.shape[1]), int(detect_frames.shape[2])
+    shots = detect_scene_cuts(detect_frames)
+
+    from . import frames as frames_mod
+    faces = []
+    used_recall = False
+    hit_cap = False
+    total_tracks = 0
+    union_low = None
+    low_shape = None
+
     try:
-        frame_masks, per_obj, width, height = _sam3_track(
-            sam3_model, detect_frames, sam3_cond, threshold=sam3_threshold)
+        for shot_idx, (s, e) in enumerate(shots):
+            sub_frames = detect_frames[s:e]
+            masks_low, per_obj, _, _ = _sam3_track(
+                sam3_model, sub_frames, sam3_cond, threshold=sam3_threshold)
+            if (masks_low is None or not per_obj or not per_obj[0]) and sam3_clip is not None:
+                masks_low, per_obj, _, _ = _sam3_small_face_recall(
+                    sam3_model, sam3_clip, sub_frames, sam3_cond, sam3_threshold)
+                if masks_low is not None and per_obj and per_obj[0]:
+                    used_recall = True
+            if masks_low is None or not per_obj or not per_obj[0]:
+                continue
+
+            hm, wm = int(masks_low.shape[2]), int(masks_low.shape[3])
+            if union_low is None:
+                low_shape = (hm, wm)
+                union_low = torch.zeros((total_n, hm, wm), dtype=torch.bool)
+            elif (hm, wm) != low_shape:
+                masks_low = torch.nn.functional.interpolate(
+                    masks_low.float(), size=low_shape, mode="nearest-exact"
+                ) > 0.5
+
+            n_obj = len(per_obj[0])
+            total_tracks += n_obj
+            if n_obj >= MAX_OBJECTS:
+                hit_cap = True
+            groups = _group_tracks(per_obj)
+            for members in groups:
+                sub_boxes = _merged_boxes(per_obj, members)
+                valid = [(i, b) for i, b in enumerate(sub_boxes) if b is not None]
+                if not valid:
+                    continue
+                sub_mask_low = _complete_face_mask(masks_low[:, members].any(dim=1))
+                full_mask_low = torch.zeros((total_n, low_shape[0], low_shape[1]), dtype=torch.bool)
+                full_mask_low[s:e] = sub_mask_low
+                union_low |= full_mask_low
+
+                full_boxes = [None] * total_n
+                for i, b in enumerate(sub_boxes):
+                    full_boxes[s + i] = b
+                best_local, best_box = max(valid, key=lambda ib: _area(ib[1]))
+                best_global = s + best_local
+                rgb = np.clip(detect_frames[best_global].detach().cpu().float().numpy() * 255.0,
+                              0, 255).astype(np.uint8)
+                pos = len(faces)
+                faces.append({
+                    "index": pos,
+                    "boxes": full_boxes,
+                    "mask_low": full_mask_low,
+                    "shot_index": shot_idx,
+                    "status": "tracked",
+                    "thumb": frames_mod.make_thumb(rgb, best_box),
+                    "ratio": best_global / max(1, total_n - 1),
+                    "box": best_box,
+                    "tracks": ["S%d#%d" % (shot_idx + 1, m) for m in members],
+                    "frames_valid": len(valid),
+                })
     except ImportError:
         return {
-            "faces": [], "frame_masks": None, "backend": "sam3.1", "frame_size": [],
+            "faces": [], "frame_masks": None, "shots": shots, "backend": "sam3.1", "frame_size": [],
             "note": "当前 ComfyUI 没有 SAM3 追踪节点（comfy_extras/nodes_sam3.py）",
         }
     except Exception as e:
         return {
-            "faces": [], "frame_masks": None, "backend": "sam3.1", "frame_size": [],
+            "faces": [], "frame_masks": None, "shots": shots, "backend": "sam3.1", "frame_size": [],
             "note": "SAM3.1 追踪失败：%s" % str(e).splitlines()[0][:120],
         }
 
-    if not per_obj or not per_obj[0]:
+    if not faces or union_low is None:
         return {
-            "faces": [], "frame_masks": None, "backend": "sam3.1",
+            "faces": [], "frame_masks": None, "shots": shots, "backend": "sam3.1",
             "frame_size": [width, height],
-            "note": "SAM3.1 在 %s 上没追踪到人脸（可把文本条件改成 face / 人脸）" % source,
+            "note": "SAM3.1 在 %s 上没追踪到人脸（可调低阈值或改提示词为 face / 人脸）" % source,
         }
 
-    # [obj_id ≠ 人] SAM3 的记忆追踪给的是「一段追踪」，遮挡／快转／一帧糊脸都会
-    # 让同一个人另起 id。先按人归并（判据见 MERGE_* 注释），再每人出一个目标：
-    # 面板按人数开格、预览按人数出小视频、裁剪并集也不会被碎片拉宽。
-    n_obj = len(per_obj[0]) if per_obj else 0
-    groups = _group_tracks(per_obj)
-    from . import frames as frames_mod
-    faces = []
-    for pos, members in enumerate(groups):
-        per_frame = _merged_boxes(per_obj, members)
-        valid = [(i, b) for i, b in enumerate(per_frame) if b is not None]
-        if not valid:
-            continue
-        best_frame, best_box = max(valid, key=lambda ib: _area(ib[1]))
-        rgb = np.clip(detect_frames[best_frame].detach().cpu().float().numpy() * 255.0,
-                      0, 255).astype(np.uint8)
-        faces.append({
-            "index": pos,
-            "boxes": per_frame,
-            "status": "tracked",
-            "thumb": frames_mod.make_thumb(rgb, best_box),
-            # 记录最佳帧在检测序列里的相对位置：修复后解码出的帧数不同，
-            # 但按同一比例能找到同一时刻，前后对比才不会错帧。
-            "ratio": best_frame / max(1, len(per_frame) - 1),
-            "box": best_box,
-            # 这个人由哪几段追踪合并而来，只进明细，供「为什么 N 个人」追溯。
-            "tracks": list(members),
-            "frames_valid": len(valid),
-        })
+    frame_masks = torch.nn.functional.interpolate(
+        union_low.float()[:, None], size=(height, width), mode="nearest-exact")[:, 0]
 
-    # [人数上限] SAM3 的 max_objects 命中上限时会静默丢弃后面的人，
-    # 报告必须说出来，否则用户只看到"共 8 段"却不知道为什么少了人。
-    note = "已用 SAM3.1 记忆追踪 %s，共 %d 个人" % (source, len(faces))
-    if len(groups) != n_obj:
-        note += "（%d 段追踪已合并）" % n_obj
-    if n_obj >= MAX_OBJECTS:
-        note += "（追踪段数已达 %d 上限，画面里更多人可能未覆盖）" % MAX_OBJECTS
+    note = "已用 SAM3.1 分镜追踪 %s（%d 镜），共 %d 个人" % (source, len(shots), len(faces))
+    if used_recall:
+        note += "（人物放大二阶段召回）"
+    if len(faces) != total_tracks:
+        note += "（%d 段追踪已合并）" % total_tracks
+    if hit_cap:
+        note += "（单镜追踪段数已达 %d 上限）" % MAX_OBJECTS
     return {
         "faces": faces,
         "frame_masks": frame_masks,
+        "shots": shots,
         "backend": "sam3.1",
         "frame_size": [width, height],
         "note": note,

@@ -104,9 +104,9 @@ function deskText(desk, clip) {
 }
 
 /* 文本 → 三类被引用的槽号集合（**0 基**，与数组下标同号）。
-   先过项目级 normalizeRefs：`<Picture 3>` / `image 3` 与 `@图片3` 是同一件事的
-   不同写法，不归一就会"明明写了却不亮"。 */
-export function usedSets(text) {
+   先过项目级 normalizeRefs；若文案台开启了别名模式（alias===true），
+   额外按当前槽位别名命中补充高亮，避免文案台和导演台认别名、媒体架却置灰。 */
+export function usedSets(text, slots, aliasOn) {
   const out = emptySets();
   let t = String(text || "");
   if (!t) return out;
@@ -117,6 +117,25 @@ export function usedSets(text) {
     while ((m = re.exec(t))) {
       const n = parseInt(m[1], 10);
       if (n >= 1 && n <= MAX_SLOTS) out[kind].add(n - 1);
+    }
+  }
+  if (aliasOn && slots && typeof slots === "object") {
+    const low = t.toLowerCase();
+    for (const kind of KINDS) {
+      const arr = Array.isArray(slots[kind]) ? slots[kind] : [];
+      for (let i = 0; i < arr.length; i++) {
+        const it = arr[i];
+        if (!it || !it.file) continue;
+        const aliases = Array.isArray(it.alias) ? it.alias
+          : (typeof it.alias === "string" && it.alias ? [it.alias] : []);
+        for (const a of aliases) {
+          const s = String(a || "").trim();
+          if (s && low.indexOf(s.toLowerCase()) >= 0) {
+            out[kind].add(i);
+            break;
+          }
+        }
+      }
     }
   }
   return out;
@@ -273,7 +292,12 @@ export function installRefs(ui) {
     } catch (e) {
       known = false;
     }
-    ui.refUsed = usedSets(text);
+    let aliasOn = false;
+    try {
+      const d = deskOf(ui);
+      aliasOn = !!(d && deskState(d).alias === true);
+    } catch (_) { aliasOn = false; }
+    ui.refUsed = usedSets(text, ui.st && ui.st.slots, aliasOn);
     ui.refKnown = known;
     ui.refSrc = { clip, chars: text.length, desk: known, known };
     /* 亮/灰是**装饰**：它挂了也绝不能让媒体架面板建不起来（这条链一旦在

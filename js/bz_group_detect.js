@@ -69,11 +69,11 @@ function collectCrossEdges(links, nodeGroup) {
   return edges;
 }
 
-/* 导演台读档口语义：整片/本段一采 → 第 1 个 latent 阶段，本段二采 → 第 2 个。
-   总线口 12/13 由提交期按开关动态改接，不参与静态识别。 */
+/* 导演台读档口语义：本段一采(8) → 第 1 个 latent 阶段，本段二采(9/10) → 第 2 个。
+   总线口 11/12 由提交期按开关动态改接，不参与静态识别。 */
 function castPortStage(slot, latentIds) {
-  if (slot === 7 || slot === 9) return latentIds[0] || null;
-  if (slot === 10 || slot === 11) return latentIds[1] || null;
+  if (slot === 8) return latentIds[0] || null;
+  if (slot === 9 || slot === 10) return latentIds[1] || null;
   return null;
 }
 

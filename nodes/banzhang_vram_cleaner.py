@@ -463,6 +463,8 @@ _节点缓存表 = (
     ("banzhang_rife_model", "_GRID_CACHE", "插帧网格"),
     ("banzhang_video_tools", "_NVENC_CACHE", "NVENC 编码器"),
     ("csglide_chain", "_FFPROBE_CACHE", "视频元数据"),
+    ("banzhang_mmh3_upscale", "MODEL_CACHE", "H3 终极放大模型"),
+    ("banzhang_h3_latent_upscaler_3d", "MODEL_CACHE", "H3 3D放大模型"),
 )
 
 
@@ -503,7 +505,11 @@ def _release_node_caches():
             if not 缓存:
                 continue
             个数 = len(缓存)
-            缓存.clear()
+            清函数 = getattr(模块, "clear_model_cache", None) if 属性名 == "MODEL_CACHE" else None
+            if callable(清函数):
+                清函数()
+            else:
+                缓存.clear()
             if 个数:
                 条数 += 个数
                 已清.append(f"{说明}×{个数}")

@@ -22,6 +22,7 @@ const LABELS = {
         widgets: { prompt: "📝 生成提示词" },
         inputs: {
             clip: "🔤 文本编码器 CLIP", vae: "🧊 视频 VAE", ripple: "🎬 视频",
+            audio_vae: "🔉 音频 VAE",
         },
         outputs: { positive: "🧭 正向条件", latent: "🧊 空白潜空间" },
     },

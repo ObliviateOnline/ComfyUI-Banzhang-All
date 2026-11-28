@@ -17,10 +17,10 @@ export function injectBoardCss() {
 /* 常驻错误行：有锚时 hint 会被隐藏，「保存/读取失败」不能跟着一起没了。
    右上角小字、不吃点击（pointer-events:none），避免压住 × 删除钮。 */
 .bzsb-err{position:absolute;top:2px;right:6px;max-width:60%;font-size:10px;line-height:13px;color:#e05a4e;text-align:right;pointer-events:none;}
-.bzsb-anchor{position:absolute;top:4px;width:48px;cursor:grab;user-select:none;touch-action:none;}
+.bzsb-anchor{position:absolute;top:6px;width:48px;cursor:grab;user-select:none;touch-action:none;}
 .bzsb-anchor img{width:48px;height:32px;object-fit:cover;border-radius:4px;border:1px solid #e8b45a;display:block;}
 .bzsb-at{font-size:10px;color:#e8b45a;text-align:center;line-height:14px;}
-.bzsb-x{position:absolute;top:-6px;right:-6px;width:14px;height:14px;border-radius:50%;border:none;background:#c0392b;color:#fff;font-size:10px;line-height:14px;padding:0;cursor:pointer;display:none;}
+.bzsb-x{position:absolute;top:-5px;right:-4px;width:14px;height:14px;border-radius:50%;border:none;background:#c0392b;color:#fff;font-size:10px;line-height:14px;padding:0;cursor:pointer;display:none;}
 .bzsb-anchor:hover .bzsb-x{display:block;}
 .bzsb-preview{position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.72);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;cursor:zoom-out;}
 .bzsb-preview img{max-width:82vw;max-height:78vh;border-radius:8px;border:2px solid #e8b45a;}

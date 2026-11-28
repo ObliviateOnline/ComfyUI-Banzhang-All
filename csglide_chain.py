@@ -523,8 +523,11 @@ def film_pick(name, cid, take=1, stage=None, variant=None, meta=None, fallback=N
     cand = clip_film(name, cid, take, s)
     if os.path.isfile(cand):
         return cand
-    # 已按阶段登记的新档案缺哪采就如实缺失，不能拿另一采冒充当前阶段。
-    return "" if films else fallback or clip_film(name, cid, take)
+    # 已按阶段登记的新档案（含仅写了潜空间但解码/编码失败尚无成片的 take）
+    # 缺哪采就如实缺失，不能拿上一版或另一采的 fallback 冒充当前版本成片。
+    if films or tp.get("stages") or tp.get("run_fingerprint"):
+        return ""
+    return fallback or clip_film(name, cid, take)
 
 
 @chainlocked
@@ -631,7 +634,10 @@ def board_set(name, entries):
         seen.add(key)
         clean.append({"file": rel, "at": at, "mtime": int(os.path.getmtime(p))})
     clean.sort(key=lambda x: x["at"])
-    conn = store._connect(chain_dir(name), create=True)
+    d = chain_dir(name)
+    if store.ensure_db(d) != "db":
+        raise RuntimeError("老工程（JSON 档案）不支持分镜图片轴，请新建状态库工程")
+    conn = store._connect(d, create=True)
     store._meta_set(conn, "bzsa.board", clean)
     with _film_memo_lock:
         _film_memo.pop(str(name), None)
@@ -681,6 +687,44 @@ def clip_cont_resolve(name, cid, stage=None):
             return p
     exact = clip_cont(name, cid, cur, stage)
     return exact if exact and os.path.isfile(exact) else None
+
+
+def clip_continuation_candidates(name, cid, prefer_stage=None):
+    """返回上一段当前版本在磁盘上实际存在的全部承接档候选（按优先序去重）。
+
+    一采 (s1 576×320) 与二采 (s2 864×480) 共存时，cont_saved 可能被 s2 覆盖；
+    续接方（CSGlideCast._continuation_latent）需要按本次画布分辨率匹配对应档，
+    不能因为列表里只有 s2 就直接报分辨率不一致而忽略盘上完好的 s1 档。
+    仍严格校验 cont_saved_of 归属且不回退旧 take、不扫目录。
+    """
+    meta = load_clip(name, cid) or {}
+    take = int(meta.get("current_take") or 1)
+    rec = (meta.get("take_params") or {}).get(str(take)) or {}
+    owner = str(rec.get("cont_saved_of") or "")
+    if owner and owner != str(cid):
+        raise ValueError("上一段（%s）的承接档凭据属于 %s，已拒绝续接" % (cid, owner))
+    stages = rec.get("stages") or {}
+    order = []
+    if prefer_stage in ("s1", "s2", "s3"):
+        order.append(prefer_stage)
+    saved = str(rec.get("cont_saved") or "")
+    cands = []
+    seen = set()
+
+    def _add(p):
+        if p and os.path.isfile(p):
+            ap = os.path.normcase(os.path.abspath(p))
+            if ap not in seen:
+                seen.add(ap)
+                cands.append(p)
+
+    # 若调用方指定了优先阶段（如一采导演台优先 s1），先排该阶段，再排 cont_saved 与其余阶段。
+    for stg in order:
+        _add(str(stages.get(stg) or clip_cont(name, cid, take, stg)))
+    _add(saved)
+    for stg in dict.fromkeys((current_stage(name), "s1", "s2", "s3")):
+        _add(str(stages.get(stg) or clip_cont(name, cid, take, stg)))
+    return cands
 
 
 def clip_continuation_resolve(name, cid):
@@ -959,6 +1003,136 @@ def load_clip(name, cid):
     return _read_json(clip_json(name, cid), None)
 
 
+def _snapshot_clip_bounds(name):
+    """记录段顺序变动前各段的 (clip_from, clip_to) 与前驱，供音轨/分镜轨联动平移。"""
+    d = chain_dir(name)
+    if not store.has_db(d):
+        return None
+    try:
+        rows = (film_summary(name).get("clips") or [])
+        return [(str(r.get("id") or ""), int(r.get("clip_from") or 0), int(r.get("clip_to") or 0))
+                for r in rows if r.get("id")]
+    except Exception:
+        return None
+
+
+def _sync_tracks_after_order_change(name, old_bounds):
+    """段删/插/重排后统一联动：平移并裁剪 bzsa.layout 与 bzsa.board，再重切音频驱动。
+
+    · bzsa.layout 按 cid 跟着段边界平移 delta = new_cf - old_cf，并清掉已删段；
+    · bzsa.board 把原本落在该段 [old_cf, old_ct) 内的图片锚按段内相对帧搬到新位置，
+      所属段被删的锚一并摘除，避免在轴最右侧留下幽灵缩略图；
+    · 若工程挂了音轨（bzsa.tracks 非空），同步调用 _resync_audio_drivers 重切驱动。
+    """
+    d = chain_dir(name)
+    if not store.has_db(d):
+        return
+    with _film_memo_lock:
+        _film_memo.pop(str(name), None)
+    try:
+        new_rows = (film_summary(name).get("clips") or [])
+    except Exception:
+        return
+    new_map = {str(r.get("id") or ""): (int(r.get("clip_from") or 0), int(r.get("clip_to") or 0))
+               for r in new_rows if r.get("id")}
+    old_map = {cid: (cf, ct) for cid, cf, ct in (old_bounds or [])}
+    conn = store._connect(d, create=False)
+    if conn is None:
+        return
+    board_changed = False
+    try:
+        layout = store._meta_get(conn, "bzsa.layout", {}) or {}
+        if isinstance(layout, dict) and layout:
+            new_lay = {}
+            lay_changed = False
+            for tk, per_clip in layout.items():
+                if not isinstance(per_clip, dict):
+                    continue
+                out_c = {}
+                for cid, entry in per_clip.items():
+                    if cid not in new_map:
+                        lay_changed = True
+                        continue
+                    if not isinstance(entry, dict):
+                        continue
+                    ncf, nct = new_map[cid]
+                    ocf, _oct = old_map.get(cid, (ncf, nct))
+                    delta = ncf - ocf
+                    if delta != 0:
+                        lay_changed = True
+                        ne = dict(entry)
+                        if ne.get("f") is not None:
+                            ne["f"] = max(ncf, min(nct, int(round(float(ne["f"]))) + delta))
+                        if ne.get("t") is not None:
+                            ne["t"] = max(int(ne.get("f", ncf)), min(nct, int(round(float(ne["t"]))) + delta))
+                        if isinstance(ne.get("cuts"), list):
+                            nf = int(ne.get("f", ncf))
+                            nt = int(ne.get("t", nct))
+                            ne["cuts"] = sorted({int(round(float(c))) + delta for c in ne["cuts"]
+                                                 if nf < int(round(float(c))) + delta < nt})
+                        if isinstance(ne.get("del"), list):
+                            ne["del"] = [int(round(float(x))) + delta for x in ne["del"]
+                                         if ncf <= int(round(float(x))) + delta < nct]
+                        out_c[cid] = ne
+                    else:
+                        out_c[cid] = entry
+                if out_c:
+                    new_lay[tk] = out_c
+            if lay_changed:
+                store._meta_set(conn, "bzsa.layout", new_lay)
+                conn.commit()
+    except Exception as e:
+        print("[csglide_chain] ⚠ 段变动同步 bzsa.layout 失败（已跳过）：%s" % e)
+    try:
+        board = store._meta_get(conn, "bzsa.board", []) or []
+        if isinstance(board, list) and board and old_bounds:
+            new_board = []
+            seen = set()
+            for ent in board:
+                if not isinstance(ent, dict):
+                    continue
+                at = int(ent.get("at") or 0)
+                owner = None
+                for ocid, ocf, oct_ in old_bounds:
+                    if ocf <= at < oct_:
+                        owner = (ocid, ocf, oct_)
+                        break
+                if owner is None:
+                    # 原本就落在总长之外的孤儿锚，段变动后顺手清理。
+                    board_changed = True
+                    continue
+                ocid, ocf, _oct = owner
+                if ocid not in new_map:
+                    board_changed = True
+                    continue
+                ncf, nct = new_map[ocid]
+                rel_off = max(0, at - ocf)
+                nat = ncf + min(rel_off, max(0, (nct - ncf) - 1)) if nct > ncf else ncf
+                if nat != at:
+                    board_changed = True
+                ne = dict(ent)
+                ne["at"] = nat
+                key = (str(ne.get("file") or ""), nat)
+                if key not in seen:
+                    seen.add(key)
+                    new_board.append(ne)
+            if board_changed or len(new_board) != len(board):
+                new_board.sort(key=lambda x: int(x.get("at") or 0))
+                store._meta_set(conn, "bzsa.board", new_board)
+                conn.commit()
+                board_changed = True
+    except Exception as e:
+        print("[csglide_chain] ⚠ 段变动同步 bzsa.board 失败（已跳过）：%s" % e)
+    if board_changed:
+        ws_broadcast("board", name)
+    try:
+        tracks = store._meta_get(conn, "bzsa.tracks", []) or []
+        if tracks and new_rows:
+            _resync_audio_drivers(name)
+    except Exception as e:
+        print("[csglide_chain] ⚠ 段变动重切音频驱动失败（已跳过）：%s" % e)
+
+
 @chainlocked
 def reorder_clips(name, order, cur_cid=None):
     """按给定的段落 id 顺序重排 chain.order（时间轴拖动排序用）。
@@ -970,6 +1144,7 @@ def reorder_clips(name, order, cur_cid=None):
         chain.order 是时间轴与成片链的唯一依据，静默丢掉一段等于凭空删了一整段画面。
       · 返回新的完整顺序，前端据此回显（而不是自己猜）。
     """
+    old_bounds = _snapshot_clip_bounds(name)
     chain = load_chain(name)
     cur = [c for c in (chain.get("order") or []) if c]
     have = set(cur)
@@ -981,8 +1156,23 @@ def reorder_clips(name, order, cur_cid=None):
             seen.add(c)
             head.append(c)
     tail = [c for c in cur if c not in seen]
-    chain["order"] = head + tail
+    new_order = head + tail
+    changed = (new_order != cur)
+    chain["order"] = new_order
     save_chain(name, chain)
+    if changed:
+        # 顺序改变后，前驱变化且带承接头的段需要重抽（含插段到两段之间）
+        old_prev = {c: (cur[i - 1] if i > 0 else "") for i, c in enumerate(cur)}
+        for i, c in enumerate(new_order):
+            np = new_order[i - 1] if i > 0 else ""
+            if np != old_prev.get(c, ""):
+                try:
+                    m = load_clip(name, c) or {}
+                    if int(m.get("trim_frames") or 0) > 0:
+                        _raise_pending(name, c, "redo")
+                except Exception:
+                    pass
+        _sync_tracks_after_order_change(name, old_bounds)
     # 重排是"整片"动作，被拖动的那一段后端推不出来（前端只发新顺序）。记上
     # 前端传来的当前段（cur_cid），事后至少知道这次改序发生在编辑哪一段时。
     store.log_event(chain_dir(name), "reorder", str(cur_cid) if cur_cid else None,
@@ -1109,9 +1299,11 @@ def add_clip(name, **fields):
     # 记录（潜空间是 149 帧，档案却写 141，后面按档案裁就裁错了）。
     # 吸附只在 resize_clip 里做 —— 那是用户主动选时长，必须给他一个合法的。
     save_clip(name, cid, meta)
+    old_bounds = _snapshot_clip_bounds(name)
     chain["order"] = _dedup_order(chain.get("order"), name) + [cid]
     chain["current"] = cid
     save_chain(name, chain)
+    _sync_tracks_after_order_change(name, old_bounds)
     store.log_event(chain_dir(name), "clip_add", cid,
                     {"frames": meta.get("frames"), "shot": shot_uid}, "backend")
     ws_broadcast("clip_added", name, cid)
@@ -1194,6 +1386,7 @@ def bind_segment(name, payload):
         state["prompt"] = desk_text
     clip = load_clip(name, cid) or {}
     clip["state"] = state
+    store.save_clip_state(d, cid, state)
 
     if action == "insert_after":
         rack_snap = _empty_rack_snapshot()
@@ -1772,7 +1965,7 @@ def take_rows(name, cid):
             "takes": rows}
 
 
-def tail_fingerprint(name, cid, take, trim=None):
+def tail_fingerprint(name, cid, take, trim=None, stage=None):
     """这一段第 take 版**尾部窗口**的指纹。
 
     为什么只看尾部：下一段的引导头正是从这里取的。两版尾部指纹相同 = 下一段
@@ -1783,8 +1976,14 @@ def tail_fingerprint(name, cid, take, trim=None):
     把两个本该相同的尾部判成不同。取不到（没有潜空间档案 / safetensors 不
     可用）就返回 None，调用方必须按「无法验证」处理，不能当成「相同」。
     """
-    path = clip_cont(name, cid, take)
-    if not os.path.isfile(path):
+    stg = stage or current_stage(name)
+    path = ""
+    for s in dict.fromkeys((stg, "s1", "s2")):
+        cand = clip_cont(name, cid, take, s)
+        if os.path.isfile(cand):
+            path = cand
+            break
+    if not path:
         return None
     try:
         import hashlib
@@ -1802,7 +2001,16 @@ def tail_fingerprint(name, cid, take, trim=None):
         return None
     try:
         n = int(trim or DEFAULT_TRIM)
-        w = t[-n:] if (n > 0 and t.shape[0] > n) else t
+        # video 张量形状为 [B, C, T, H, W]（4x 时间压缩），必须沿时间维 dim=2 按
+        # 潜空间步数切片（原写法 t[-n:] 切在 batch 维 B=1 上恒为全张量）。
+        if t.ndim >= 5:
+            steps = max(1, (n - 1) // 4 + 1) if n > 0 else 0
+            w = t[:, :, -steps:] if (steps > 0 and t.shape[2] > steps) else t
+        elif t.ndim == 4:
+            steps = max(1, (n - 1) // 4 + 1) if n > 0 else 0
+            w = t[:, -steps:] if (steps > 0 and t.shape[1] > steps) else t
+        else:
+            w = t[-n:] if (n > 0 and t.shape[0] > n) else t
         q = torch.round(w.float() * 1000.0).contiguous()
         return hashlib.sha1(q.numpy().tobytes()).hexdigest()[:16]
     except Exception:
@@ -1843,26 +2051,36 @@ def set_take(name, cid, take, trim=None):
         return {"ok": True, "changed": False, "take": take, "from": old,
                 "tail_same": True, "next": None, "next_pending": None}
 
-    trim_n = int(trim or meta.get("trim_frames") or DEFAULT_TRIM)
-    fp_old = tail_fingerprint(name, cid, old, trim_n)
-    fp_new = tail_fingerprint(name, cid, take, trim_n)
-    same = None if (fp_old is None or fp_new is None) else (fp_old == fp_new)
-
     order = (load_chain(name) or {}).get("order") or []
     i = order.index(cid) if cid in order else -1
     nxt = order[i + 1] if 0 <= i < len(order) - 1 else None
     after = order[i + 1:] if i >= 0 else []
 
+    # 尾部窗口宽度由**下一段**承接本段的 trim_frames 决定（不是本段自己的头部 trim）。
+    nxt_trim = int((load_clip(name, nxt) or {}).get("trim_frames") or 0) if nxt else 0
+    trim_n = int(trim or nxt_trim or DEFAULT_TRIM)
+    fp_old = tail_fingerprint(name, cid, old, trim_n)
+    fp_new = tail_fingerprint(name, cid, take, trim_n)
+    same = None if (fp_old is None or fp_new is None) else (fp_old == fp_new)
+
     patch = {"current_take": take}
-    # 这一版自己带成片（重抽时 Join 写出来的就是 .tN.mp4）→ 成片直接指过去，
-    # 这一段不算待办；否则成片还是旧版那一版，得重拼。
-    own_film = clip_film(name, cid, take)
-    if os.path.isfile(own_film):
+    # 按时间轴当前选中阶段取该版本成片（不再硬编码 s1，否则二采/三采切版把画面打回一采）。
+    stg = current_stage(name)
+    own_film = film_pick(name, cid, take, stg, meta=meta, fallback="")
+    if own_film and os.path.isfile(own_film):
         patch["film"] = own_film
         patch["pending"] = None
     else:
         patch["pending"] = "rejoin"
     meta = update_clip(name, cid, patch)
+    # 清理 _RUN_TAKES 中该段的旧指纹绑定，避免切回旧版后再重跑复用到已失效映射。
+    try:
+        from . import banzhang_h3mc_archive as _arch
+        with _arch._RUN_LOCK:
+            for _k in [k for k in _arch._RUN_TAKES if k[0] == str(name) and k[1] == str(cid)]:
+                _arch._RUN_TAKES.pop(_k, None)
+    except Exception:
+        pass
     # 这版自己的生成参数（画布等）。前端拿它把面板回滚到"当时怎么生成的"，
     # 版本与参数从此绑定 —— 切到哪版，面板就是哪版的画布。
     tp = (meta.get("take_params") or {}).get(str(take)) or {}
@@ -1925,7 +2143,12 @@ def drop_take(name, cid, take):
         return {"ok": False, "error": "不能删当前正在用的第 %d 版 —— "
                                       "先切到别的版本再删。" % take}
     gone = []
-    for p in (clip_cont(name, cid, take), clip_film(name, cid, take)):
+    # 清理该版本下全部阶段（s1 / s2 / s3）的续拍档与成片，避免删版后留 .s2/.s3 孤儿文件。
+    paths = []
+    for _st in ("s1", "s2", "s3"):
+        paths.append(clip_cont(name, cid, take, _st))
+        paths.append(clip_film(name, cid, take, _st))
+    for p in dict.fromkeys(paths):
         if os.path.isfile(p):
             try:
                 os.remove(p)
@@ -1934,7 +2157,16 @@ def drop_take(name, cid, take):
                 return {"ok": False, "error": "删不掉 %s：%s"
                                               % (os.path.basename(p), e)}
     takes = [int(t) for t in (meta.get("takes") or []) if str(t).isdigit()]
-    meta = update_clip(name, cid, {"takes": [t for t in takes if t != take]})
+    tp = dict(meta.get("take_params") or {})
+    tp.pop(str(take), None)
+    meta = update_clip(name, cid, {"takes": [t for t in takes if t != take], "take_params": tp})
+    try:
+        from . import banzhang_h3mc_archive as _arch
+        with _arch._RUN_LOCK:
+            for _k in [k for k in _arch._RUN_TAKES if k[0] == str(name) and k[1] == str(cid)]:
+                _arch._RUN_TAKES.pop(_k, None)
+    except Exception:
+        pass
     store.log_event(chain_dir(name), "take_drop", cid,
                     {"take": take, "removed": gone}, "monitor")
     return {"ok": True, "take": take, "removed": gone, "clip": meta}
@@ -2234,9 +2466,9 @@ def collect_run(name, cid, prompt_id):
     # 20261111：按选中阶段校验对应的那份 cont（s1 仍是旧主档文件名）。
     cont_path = clip_cont(name, cid, take, stage)
     if not os.path.isfile(cont_path):
-        if group_mode and stage == "s3":
-            # 视频超分三采（RelayVSR）不产 latent 存档，永远没有 .s3.cont；
-            # 续拍真值在上游潜空间采，认最近一采已在盘的续拍档，语义不变。
+        if stage == "s3":
+            # 视频超分三采（RelayVSR 等）不产 latent 存档，永远没有 .s3.cont；
+            # 无论是否组模式，续拍真值都在上游潜空间采，认最近一采已在盘的续拍档。
             for lower in ("s2", "s1"):
                 cp = clip_cont(name, cid, take, lower)
                 if os.path.isfile(cp):
@@ -2300,7 +2532,10 @@ def collect_run(name, cid, prompt_id):
         if is_current_take and key in meta:
             rec[key] = meta[key]
     take_params[str(take)] = rec
-    update_clip(name, cid, {"take_params": take_params})
+    patch_collect = {"take_params": take_params}
+    if is_current_take:
+        patch_collect["pending"] = None
+    update_clip(name, cid, patch_collect)
 
     # 组模式收完自动把选中阶段切到最后出片的那采：监视器/时间轴/整片口
     # 都读 current_stage，切了立刻显示三采画面，不用手点。旧无组不自动切。
@@ -2401,8 +2636,12 @@ def _has_latent_on_disk(name, c):
     if not c.get("film"):
         return True
     take = max(1, int(c.get("current_take") or 1))
-    # 实时判定：用户手动删 latent 后加长/重抽拦截语义必须立刻生效。
-    return os.path.isfile(clip_cont(name, c.get("id"), take))
+    # 实时判定（覆盖多阶段 s1 / s2）：用户手动删 latent 后加长/重抽拦截语义必须立刻生效。
+    cid = c.get("id")
+    for stg in dict.fromkeys((current_stage(name), "s1", "s2")):
+        if os.path.isfile(clip_cont(name, cid, take, stg)):
+            return True
+    return False
 
 
 def _head_trim_of(c, n):
@@ -2947,6 +3186,14 @@ def head_parent(name, cid, fallback_prev=True):
         return ""
     if not fallback_prev:
         return ""
+    # 明确断链（取消接续）的段不以轴上前一段为头父段，防止上一段重抽时
+    # 误抬尾钉或误把已断链的下一段标成「要重抽」。
+    try:
+        tr = (transitions_of(name) or {}).get(str(cid)) or {}
+        if tr.get("type") == "unlink":
+            return ""
+    except Exception:
+        pass
     try:
         order = [str(c) for c in (load_chain(name).get("order") or [])]
         k = order.index(str(cid)) if str(cid) in order else -1
@@ -2970,9 +3217,15 @@ def _span_of(name, cid):
     的块宽分叉。
     """
     at = 0
+    tr_map = transitions_of(name) or {}
     for c in summary(name)["clips"]:
         n = int(c.get("frames") or 0)
-        trim = _head_trim_of(c, n)
+        cid_c = str(c.get("id") or "")
+        # 与 film_summary / export_film 同口径：明确断链（unlink）的段头部不剪头。
+        if (tr_map.get(cid_c) or {}).get("type") == "unlink":
+            trim = 0
+        else:
+            trim = _head_trim_of(c, n)
         net = max(1, n - trim)
         net = max(1, net - min(int(c.get("trim_tail") or 0), max(0, net - 1)))
         if c.get("id") == cid:
@@ -4073,6 +4326,64 @@ def copy_chain(name, new_name, snapshot=None):
     except Exception as e:
         print("[H3 Chain] 复制后改写路径失败（段与参数都在，重抽一次即可修正）：", e)
 
+    # 隔离音频驱动切片：复制工程若共用原片 input/cglide/<旧名>/*_drv*.wav，
+    # 之后编辑原片音频会原地覆写副本的驱动切片。把驱动 wav 拷到新工程目录并改写引用。
+    try:
+        if store.has_db(dst):
+            import re as _re_cp
+            _safe_s = _re_cp.sub(r'[\\/:*?"<>|]', "_", src_name)[:60] or "工程"
+            _safe_d = _re_cp.sub(r'[\\/:*?"<>|]', "_", dst_name)[:60] or "工程"
+            if _safe_s.strip(".") == "":
+                _safe_s = "工程"
+            if _safe_d.strip(".") == "":
+                _safe_d = "工程"
+            if _safe_s != _safe_d:
+                _inp = folder_paths.get_input_directory()
+                _sub_s = "cglide/" + _safe_s + "/"
+                _sub_d = "cglide/" + _safe_d + "/"
+                _dir_s = os.path.join(_inp, "cglide", _safe_s)
+                _dir_d = os.path.join(_inp, "cglide", _safe_d)
+                _conn_d = store._connect(dst, create=False)
+                if _conn_d is not None and os.path.isdir(_dir_s):
+                    _drv = store._meta_get(_conn_d, "bzsa.driver", {}) or {}
+                    _trks = store._meta_get(_conn_d, "bzsa.tracks", []) or []
+                    _copied_any = False
+
+                    def _clone_rel(rel_p):
+                        nonlocal _copied_any
+                        rp = str(rel_p or "").replace("\\", "/")
+                        if not rp.startswith(_sub_s):
+                            return rel_p
+                        fn = rp[len(_sub_s):]
+                        sp = os.path.join(_dir_s, fn)
+                        dp = os.path.join(_dir_d, fn)
+                        if os.path.isfile(sp):
+                            os.makedirs(_dir_d, exist_ok=True)
+                            shutil.copy2(sp, dp)
+                            _copied_any = True
+                            return _sub_d + fn
+                        return rel_p
+
+                    if isinstance(_drv, dict) and _drv:
+                        for _cid_k, _info_k in _drv.items():
+                            if isinstance(_info_k, dict):
+                                if _info_k.get("file"):
+                                    _info_k["file"] = _clone_rel(_info_k["file"])
+                                if isinstance(_info_k.get("parts"), list):
+                                    _info_k["parts"] = [_clone_rel(x) for x in _info_k["parts"]]
+                    if isinstance(_trks, list) and _trks:
+                        for _tr_k in _trks:
+                            if isinstance(_tr_k, dict) and isinstance(_tr_k.get("块"), list):
+                                for _bk in _tr_k["块"]:
+                                    if isinstance(_bk, dict) and _bk.get("文件"):
+                                        _bk["文件"] = _clone_rel(_bk["文件"])
+                    if _copied_any:
+                        store._meta_set(_conn_d, "bzsa.driver", _drv)
+                        store._meta_set(_conn_d, "bzsa.tracks", _trks)
+                        _conn_d.commit()
+    except Exception as e:
+        print("[H3 Chain] 复制后隔离音频驱动切片失败（不影响主档案）：", e)
+
     # 库/JSON 里的片名改成新名（同 rename_chain）：否则按名字找片子会翻出旧名。
     try:
         c = load_chain(dst_name)
@@ -4153,6 +4464,7 @@ def remove_clip(name, cid, force=False):
     meta = load_clip(name, cid) or {}
     if meta.get("film") and not force:
         return {"removed": False, "reason": "这一段已经拍出成片，不能从档案里抽掉"}
+    old_bounds = _snapshot_clip_bounds(name)
     idx = order.index(cid)
     # 同 id 的历史重复项（旧版发号撞号留下的幽灵）一并清掉；顺手把段落 json
     # 已经丢失的空壳段摘掉 —— 只删第一个同 id 项的话，幽灵留在 order 里，
@@ -4190,12 +4502,25 @@ def remove_clip(name, cid, force=False):
     if nxt:
         try:
             nm = load_clip(name, nxt) or {}
+            if idx == 0:
+                # 原首段被删后 nxt 成了新的第 0 段：清掉其 state.cont.frames 与 trim_frames，
+                # 防止重跑新首段时因「承接帧数 > 0 但轴上没有上一段」直接崩溃。
+                d_cur = chain_dir(name)
+                if store.has_db(d_cur):
+                    st_nxt = store.load_clip_state(d_cur, nxt)
+                    if isinstance(st_nxt, dict) and isinstance(st_nxt.get("cont"), dict):
+                        st_nxt["cont"] = dict(st_nxt["cont"])
+                        st_nxt["cont"]["frames"] = 0
+                        store.save_clip_state(d_cur, nxt, st_nxt)
             if int(nm.get("trim_frames") or 0) > 0:
+                if idx == 0:
+                    update_clip(name, nxt, {"trim_frames": 0})
                 _raise_pending(name, nxt, "redo")
                 note = ("往后紧接着的第 %d 段原来的续接窗口接的就是这一段，"
                         "已标为「要重抽」" % (idx + 1))
         except Exception:
             pass
+    _sync_tracks_after_order_change(name, old_bounds)
     ws_broadcast("clip_removed", name, cid)
     return {"removed": True, "id": cid, "index": idx + 1,
             "files": deleted, "failed": failed, "note": note}

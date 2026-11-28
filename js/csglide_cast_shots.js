@@ -330,7 +330,7 @@ export function installShots(ui) {
     if (p.shots.length === 0 && p.idx < 0) {
       const s = detachChain(clone(ui.st));
       normalizeNewShotCont(s);
-      const shot = { id: uid(), name: "", state: s };
+      const shot = { id: s.chain.shot, name: "", state: s };
       const snap = rackSnapshot();
       if (snap) shot.rack = snap;
       p.shots.push(shot);
@@ -438,7 +438,7 @@ export function installShots(ui) {
       /* seedFromScreen 已保证工程里至少有一段，所以新段恒为第 2+ 段，
          默认潜空间顺序续写 22 帧（20261108 与全局段间接续默认对齐）。 */
       normalizeNewShotCont(s, true);
-      const shot = { id: uid(), name: "", state: s };
+      const shot = { id: s.chain.shot, name: "", state: s };
       /* 新分段继承当前媒体架（与"继承班底"同一逻辑：班底跟着段走） */
       const snap = rackSnapshot();
       if (snap) shot.rack = snap;
@@ -504,7 +504,7 @@ export function installShots(ui) {
       s.prompt = "";
       s.slots = blankState().slots;
       s.cont = { mode: "latent", frames: 22 };
-      const shot = { id: uid(), name: "", state: s };
+      const shot = { id: s.chain.shot, name: "", state: s };
       p.shots.splice(i + 1, 0, shot);
       p.idx = i + 1;
       /* 全片共用：整片一副架面，插段不该清空它 —— 否则参考图凭空消失。
@@ -692,7 +692,7 @@ export function installShots(ui) {
       normalizeNewShotCont(s);
       /* 复制段恒在末尾：只要不是工程唯一段，就按"往后接"潜空间 22 帧头钉 */
       if (p.shots.length > 0) s.cont = { mode: "latent", frames: 22 };
-      const shot = { id: uid(), name: "", state: s };
+      const shot = { id: s.chain.shot, name: "", state: s };
       if (base.rack) shot.rack = clone(base.rack);
       /* 媒体架和文案台都先抄到临时段身份，且都是独立副本；随后再升级为真实 cid。 */
       copyRackSeg(base.clip || base.id, shot.id);
@@ -769,7 +769,7 @@ export function installShots(ui) {
       const p = proj();
       const s = detachChain(blankState());
       normalizeNewShotCont(s);
-      const shot = { id: uid(), name: "", state: s };
+      const shot = { id: s.chain.shot, name: "", state: s };
       p.shots.push(shot);
       p.idx = 0;
       ui.load(JSON.stringify(s));

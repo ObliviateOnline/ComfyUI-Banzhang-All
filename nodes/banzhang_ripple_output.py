@@ -22,7 +22,7 @@ def comparison_frames(images: torch.Tensor, ripple: dict) -> torch.Tensor:
 
         source = comfy.utils.common_upscale(source.movedim(-1, 1), int(images.shape[2]), int(images.shape[1]),
                                             "lanczos", "disabled").movedim(1, -1)
-    return torch.cat((source, images[..., :3]), dim=2).clone()
+    return torch.cat((source, images[..., :3]), dim=2)
 
 
 class BZ_RippleOutput:

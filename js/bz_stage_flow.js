@@ -47,7 +47,7 @@ function isEnabled(state, id) { return state.toggles[id] !== false; }
    提示这些口提交期按拓扑开关自动接线、无需手接；回退模式恢复原名
    （旧图的读档口本就靠手接，不能误标）。只改 .label 显示层，
    .name 与端口序号一律不动，接线与逻辑零影响。 */
-const AUTO_PORT_NAMES = ["整片潜空间", "整片", "本段一采潜空间", "本段二采潜空间", "本段二采视频", "下游潜空间", "下游视频"];
+const AUTO_PORT_NAMES = ["整片", "本段一采潜空间", "本段二采潜空间", "本段二采视频", "下游潜空间", "下游视频"];
 function paintAutoPorts(host, mode) {
   const outs = host.outputs || [];
   AUTO_PORT_NAMES.forEach((base, k) => {

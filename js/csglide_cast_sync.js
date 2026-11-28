@@ -83,6 +83,9 @@ export function installSync(ui) {
            灌好，并即时广播，媒体架/文案台零延迟切到新段（20261012）。 */
         const p = ui.proj();
         if (p.shots[p.idx] === shot) {
+          /* 先把媒体架上的临时段身份（shot.id）升级成真实 clip id 并落库，
+             避免残留孤儿 temp key 及后续切段丢失新段素材。 */
+          try { ui.claimRackSeg && ui.claimRackSeg(shot, shot.clip); } catch (_) {}
           try { ui.restoreShotRack(shot); } catch (_) {}
           /* 文案台临时段身份（shot.id）升级为真实 clip id，把提前抄好的段词搬
              过来，再广播 —— 文案台切到 clip id 时段词已就位、不会先空一拍。 */
@@ -409,11 +412,13 @@ export function installSync(ui) {
     delete tailState.cont.file;
     delete tailState.cont.latent_file;
     tailState.cont.frames = OVERLAP;
-    const tail = { id: ui.uid(), name: "", state: tailState };
+    const tail = { id: tailState.chain.shot, name: "", state: tailState };
     if (s.rack) tail.rack = JSON.parse(JSON.stringify(s.rack));
     own.length = a;                            // 前段改时长
     p.shots.splice(i + 1, 0, tail);
     p.idx = i + 1;
+    try { ui.copyDeskSeg && ui.copyDeskSeg(s.clip || s.id, tail.id); } catch (_) {}
+    try { ui.copyRackSeg && ui.copyRackSeg(s.clip || s.id, tail.id); } catch (_) {}
     ui.restoreShotRack(tail);
     ui.load(JSON.stringify(tailState));
     ui.commit();
@@ -427,6 +432,10 @@ export function installSync(ui) {
         await applyFrames(s.clip, i, a);
       }
       await registerShot(tail);
+      if (tail.clip) {
+        try { ui.claimDeskSeg && ui.claimDeskSeg(tail.id, tail.clip); } catch (_) {}
+        try { ui.claimRackSeg && ui.claimRackSeg(tail, tail.clip); } catch (_) {}
+      }
       /* add_clip 恒追加在档案末尾；拆中间段时新段必须按工程顺序重排一次，
          轴上的段序才与工程一致（拆最后段也调一次，幂等无副作用）。 */
       await syncArchiveOrder();

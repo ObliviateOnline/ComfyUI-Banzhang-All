@@ -545,3 +545,42 @@ def encode_audio_latent(audio_vae, waveform, label="", log=None, headroom=0.9):
         # 本该只走主机的动作都会继续报 OOM（实测过，见 _recover_cuda_cache）。
         _recover_cuda_cache()
         return encode_audio_latent_cpu(audio_vae, x, log=log), "cpu"
+
+
+_SILENCE_LATENT_CACHE = {}
+
+
+def silence_audio_latent(audio_vae, log=None):
+    """「无声」的唯一构造口：让 audio VAE 亲自编码一段全零波形。失败返回 None。
+
+    零 latent（torch.zeros）解码出来**不是静音**，是一段固定低频底噪，听感就是
+    脉冲 / 低频铺底；它还会当条件喂给模型，把整条音轨一起带偏。本包
+    csglide_cast.driver_stream_latents 与 _driver_silence_latent 两处注释都判过
+    zeros 死刑，可 _empty_av_latent 一直拿 zeros 当出厂默认值 —— 缺的就是这个
+    唯一入口，不是漏改一行（20261123）。
+
+    按 (采样率, hop) 缓存：静音波形与内容无关，一次编码全片复用；静音 latent
+    循环多少格都还是静音，不会像循环旋律那样「又唱一遍」。
+    """
+    if audio_vae is None:
+        return None
+    try:
+        sr = int(getattr(audio_vae, "audio_sample_rate", AUDIO_VAE_SR) or AUDIO_VAE_SR)
+        hop = int(audio_vae.spacial_compression_encode()) or 800
+    except Exception:
+        sr, hop = AUDIO_VAE_SR, 800
+    key = (sr, hop)
+    hit = _SILENCE_LATENT_CACHE.get(key)
+    if hit is not None:
+        return hit
+    try:
+        wav = torch.zeros(1, 2, max(hop * 2, sr // 20), dtype=torch.float32)
+        z, _dev = encode_audio_latent(audio_vae, wav, label="无声底片", log=log)
+        if z is not None and int(z.shape[-1]) > 0:
+            _SILENCE_LATENT_CACHE[key] = z
+            return z
+    except Exception as e:
+        if log:
+            log("⚠【音频】无声 latent 编码失败（%s）—— 调用方须自行兜底，"
+                "不要退回 zeros 当静音。" % e)
+    return None

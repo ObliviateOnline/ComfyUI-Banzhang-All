@@ -225,7 +225,8 @@ def normalization(channels):
 
 def zero_module(module):
     for p in module.parameters():
-        p.detach().zero_()
+        if not getattr(p, "is_meta", False):
+            p.detach().zero_()
     return module
 
 class AttnBlock3D(nn.Module):
@@ -287,8 +288,10 @@ class TemporalConv(nn.Module):
                                 padding=(padding, 0, 0),
                                 groups=channels)
         self.pwconv = nn.Conv3d(channels, channels, kernel_size=1)
-        nn.init.zeros_(self.pwconv.weight)
-        nn.init.zeros_(self.pwconv.bias)
+        if not getattr(self.pwconv.weight, "is_meta", False):
+            nn.init.zeros_(self.pwconv.weight)
+        if self.pwconv.bias is not None and not getattr(self.pwconv.bias, "is_meta", False):
+            nn.init.zeros_(self.pwconv.bias)
 
     def forward(self, x):
         identity = x
@@ -564,8 +567,7 @@ def _detect_arch(sd):
     else:
         cfg["temporal_every"] = 0
 
-    if any('attn' in k for k in sd): cfg["attn"] = True
-    cfg["attn"] = False
+    cfg["attn"] = any(k.endswith(".proj_out.weight") for k in sd)
     return cfg
 
 def load_model(name, device, precision=None):
@@ -584,14 +586,9 @@ def load_model(name, device, precision=None):
 
     raw_sd = _load_raw_sd(path)
     up_sd = _extract_upscaler_sd(raw_sd)
+    del raw_sd
     cfg = _detect_arch(up_sd)
 
-    model = LatentResizer3D(
-        in_channels=cfg["in_channels"], in_blocks=cfg["in_blocks"], out_blocks=cfg["out_blocks"],
-        channels=cfg["channels"], dropout=cfg["dropout"], attn=cfg["attn"],
-        temporal_every=cfg["temporal_every"], temporal_kernel=cfg["temporal_kernel"],
-    )
-    model.load_state_dict(up_sd, strict=True)
     if precision is None:
         # 原生精度：取权重文件里占比最高的浮点 dtype，模型保持该精度，不做转换
         float_dtypes = [t.dtype for t in up_sd.values() if t.is_floating_point()]
@@ -600,17 +597,28 @@ def load_model(name, device, precision=None):
         dtype = max(set(float_dtypes), key=float_dtypes.count)
     else:
         dtype = _PRECISION_DTYPES.get(precision, torch.float32)
-    model = model.to(device).eval().requires_grad_(False)
-    if dtype != torch.float32:
-        model = model.to(dtype)
 
-    # 权重已进模型，原始 state_dict（可达 1GB+）不再常驻
-    del raw_sd, up_sd
+    # 先在 CPU 上将目标精度转换完毕，再通过 meta 骨架 + assign=True 零复制加载，
+    # 避免初始化 2.6GB FP32 空权重与把 FP32 搬上 GPU 后再转 dtype 的双倍显存/内存峰值。
+    for k in list(up_sd.keys()):
+        v = up_sd[k]
+        if v.is_floating_point() and v.dtype != dtype:
+            up_sd[k] = v.to(dtype=dtype)
+
+    with torch.device("meta"):
+        model = LatentResizer3D(
+            in_channels=cfg["in_channels"], in_blocks=cfg["in_blocks"], out_blocks=cfg["out_blocks"],
+            channels=cfg["channels"], dropout=cfg["dropout"], attn=cfg["attn"],
+            temporal_every=cfg["temporal_every"], temporal_kernel=cfg["temporal_kernel"],
+        )
+    model.load_state_dict(up_sd, strict=True, assign=True)
+    del up_sd
     gc.collect()
+    model = model.to(device).eval().requires_grad_(False)
     _cache_put(cache_key, model)
     print(f"[H3 Latent放大-3D] 已加载放大模型: {name}")
     print(f"  参数量: {sum(p.numel() for p in model.parameters()):,} | "
-          f"注意力: 强制关闭 | 时序卷积: {'开' if cfg['temporal_every'] > 0 else '关'} "
+          f"注意力: {'开' if cfg['attn'] else '关'} | 时序卷积: {'开' if cfg['temporal_every'] > 0 else '关'} "
           f"(every={cfg['temporal_every']}, kernel={cfg['temporal_kernel']}) | "
           f"后端: {backend_lbl} | 精度: {precision or f'原生({dtype})'}")
     return model
@@ -876,7 +884,10 @@ def _spatial_chunked_upscale(run_seg, s, h_out, w_out, n_strips):
 #   - 掩码语义：1 = 该流完全重新生成；0 = 该流完全保持原样；中间值 = 部分重绘
 #     所以本节点只需把掩码写进潜空间，下游 KSampler 就会只按掩码重绘音频
 # ==========================================
-_H3_AUDIO_LATENT_FPS = 40.0
+from ..core import csglide_ledger as _ledger
+
+# 格率真值只在帧账层存一份（20261123）。这里按秒算掩码羽化，保持 float。
+_H3_AUDIO_LATENT_FPS = float(_ledger.AUDIO_LATENT_FPS)
 
 
 def _build_audio_repaint_mask(audio_shape, start_sec, end_sec, feather_sec, strength):

@@ -274,6 +274,9 @@ function buildUI(node) {
        段词/架面联动错乱还误报硬刷新警告。 */
     loadSeg: ui.loadSeg,
     switchSeg: ui.switchSeg,
+    /* hydrateRacks 必须对外：bz_project_sync 的灌库入口检查 node.gmr.hydrateRacks，
+       漏挂导致每次灌库都跌落到旧兜底路径，既不设 hydrating 也不预取缩略图。 */
+    hydrateRacks: ui.hydrateRacks,
     /* copySeg / claimSeg / dropSeg 也必须在返回对象上：导演台复制/认领/删段
        走 node.gmr.copySeg / claimSeg / dropSeg，漏挂 = 恒 undefined、静默失败
        （复制段抄素材一直没生效的根因之一，20261014）。 */

@@ -63,7 +63,9 @@ def _take_for_run(name, cid, run_key, meta, stage="s1"):
             # 缓存反而会在 current_take 推进后返旧值。同 run 里一采先写已缓存，
             # 上面 cache 命中即与一采同 take，不会分裂。
             return max(1, int(meta.get("current_take") or 1)), False
-        take = max(1, int(meta.get("current_take") or 0) + 1)
+        existing = [int(t) for t in (meta.get("takes") or []) if str(t).isdigit()]
+        top = max([int(meta.get("current_take") or 0)] + existing)
+        take = max(1, top + 1)
         _RUN_TAKES[key] = take
         if len(_RUN_TAKES) > 64:      # 只留最近 32 次，避免长跑内存无界增长
             for old in list(_RUN_TAKES)[:-32]:
@@ -193,8 +195,12 @@ def mirror_to_central(latent, prompt=None, unique_id=None, stage=None):
         if not isinstance(spec, dict) or spec.get("class_type") not in CAST_TYPES:
             continue
         raw = (spec.get("inputs") or {}).get("h3_data")
-        if isinstance(raw, str) and json.loads(raw).get("push_film_latent") is True:
-            return None    # 整片加工不属于当前单段，禁止覆盖该段的 take 和潜空间档。
+        if isinstance(raw, str) and raw.strip():
+            try:
+                if json.loads(raw).get("push_film_latent") is True:
+                    return None    # 整片加工不属于当前单段，禁止覆盖该段的 take 和潜空间档。
+            except Exception:
+                pass
 
     name, cid, ticket = _ticket_identity(prompt, unique_id)
     if not name or not cid:
@@ -240,9 +246,11 @@ def mirror_to_central(latent, prompt=None, unique_id=None, stage=None):
     selected = stages.get(chain.current_stage(name))
     rec["cont_saved"] = selected if selected and os.path.isfile(selected) else path
     tp[str(take)] = rec
+    # 不在 VAE 解码前提前清掉 pending：若解码 OOM 或视频编码中断，原「待重抽」
+    # 标记必须保留，由收片成功（collect_run -> set_film）统一清零。
     chain.update_clip(name, cid, {
         "takes": takes, "current_take": take,
-        "has_latent": True, "pending": None, "take_params": tp,
+        "has_latent": True, "take_params": tp,
     })
     _set_last_saved(path)
 

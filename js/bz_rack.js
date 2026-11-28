@@ -160,18 +160,22 @@ export function upstreamTextOf(n) {
 export const CAST_NODE_ID = "CSGlideCastCS";
 export const DESK_NODE_ID = "CSGlideDeskCS";
 
-/** 画布上所有导演台节点（通常只有一个）。 */
+/** 画布上所有导演台节点（优先活跃节点，跳过静音 mode=2 / 旁路 mode=4）。 */
 export function castNodes() {
   const g = (typeof app !== "undefined" && app && app.graph) || null;
   if (!g || !g._nodes) return [];
-  return g._nodes.filter((n) => n && n.type === CAST_NODE_ID);
+  const all = g._nodes.filter((n) => n && n.type === CAST_NODE_ID);
+  const active = all.filter((n) => n.mode !== 2 && n.mode !== 4);
+  return active.length ? active : all;
 }
 
-/** 画布上所有文案台节点（通常只有一个）。 */
+/** 画布上所有文案台节点（优先活跃节点，跳过静音 mode=2 / 旁路 mode=4）。 */
 export function deskNodes() {
   const g = (typeof app !== "undefined" && app && app.graph) || null;
   if (!g || !g._nodes) return [];
-  return g._nodes.filter((n) => n && n.type === DESK_NODE_ID);
+  const all = g._nodes.filter((n) => n && n.type === DESK_NODE_ID);
+  const active = all.filter((n) => n.mode !== 2 && n.mode !== 4);
+  return active.length ? active : all;
 }
 
 /** 找文案台节点：优先接在本台（导演台）上游的那台，否则取第一个。 */

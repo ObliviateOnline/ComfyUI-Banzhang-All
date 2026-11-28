@@ -2,18 +2,93 @@
   "MiniMaxH3MotionContextSaveLatent": {
     "display_name": "⚠️ H3 续拍存档（第三方原版·非班长版）",
     "inputs": {
-      "latent": { "name": "潜空间" },
-      "filename_prefix": { "name": "保存路径" },
-      "clip_index": { "name": "本片段编号" },
-      "archive_enabled": { "name": "启用存档" }
+      "latent": {
+        "name": "潜空间"
+      },
+      "filename_prefix": {
+        "name": "保存路径"
+      },
+      "clip_index": {
+        "name": "本片段编号"
+      },
+      "archive_enabled": {
+        "name": "启用存档"
+      }
     }
   },
   "BanZhang_H3_ClipArchive": {
     "display_name": "💾 H3 续拍存档",
     "inputs": {
-      "latent": { "name": "潜空间" },
-      "顺序锚": { "name": "顺序锚" },
-      "archive_enabled": { "name": "启用存档" }
+      "latent": {
+        "name": "潜空间"
+      },
+      "顺序锚": {
+        "name": "顺序锚"
+      },
+      "archive_enabled": {
+        "name": "启用存档"
+      }
+    }
+  },
+  "BZ_RippleClip": {
+    "display_name": "🎬 班长视频加载器",
+    "inputs": {
+      "video": {
+        "name": "🎬 视频文件"
+      },
+      "duration": {
+        "name": "⏱️ 片段时长"
+      },
+      "megapixels": {
+        "name": "📐 输出分辨率"
+      },
+      "window_start": {
+        "name": "🎞️ 起始帧"
+      },
+      "crop": {
+        "name": "✂️ 画面裁剪"
+      },
+      "allow_upscale": {
+        "name": "🔍 允许放大"
+      },
+      "resize_method": {
+        "name": "⚙️ 缩放算法"
+      },
+      "output_width": {
+        "name": "↔️ 输出宽度"
+      },
+      "output_height": {
+        "name": "↕️ 输出高度"
+      },
+      "uint8_stream": {
+        "name": "💾 省内存帧流"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "🎬 视频"
+      },
+      "1": {
+        "name": "🖼️ 画面"
+      },
+      "2": {
+        "name": "🎵 音频"
+      },
+      "3": {
+        "name": "🖼️ 首帧"
+      },
+      "4": {
+        "name": "🖼️ 尾帧"
+      },
+      "5": {
+        "name": "🎞️ 帧率"
+      },
+      "6": {
+        "name": "⏱️ 时长"
+      },
+      "7": {
+        "name": "🔢 总帧数"
+      }
     }
   }
 }

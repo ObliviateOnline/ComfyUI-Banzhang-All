@@ -342,7 +342,7 @@ function pinCastPortLabels(node) {
      重算，不手算固定像素补偿。 */
   const slotH = (typeof LiteGraph !== "undefined" && LiteGraph.NODE_SLOT_HEIGHT) || 20;
   (node.outputs || []).forEach((out, i) => {
-    if (i >= 9 && out) { out.hidden = true; out.draw = function () {}; }
+    if (i >= 8 && out) { out.hidden = true; out.draw = function () {}; }
   });
   const visibleRows = Math.max(
     (node.outputs || []).filter((o) => !o.hidden).length,
@@ -389,7 +389,7 @@ function hideCastAutoPortsDOM(node) {
     _bzHideStyleMap.set(id, st);
   }
   const sels = [];
-  for (let i = 9; i <= 13; i++) {
+  for (let i = 8; i <= 12; i++) {
     sels.push(`[data-node-id="${id}"] [data-slot-key$="-out-${i}"]`);
   }
   st.textContent = sels.join(",") + "{display:none!important}";

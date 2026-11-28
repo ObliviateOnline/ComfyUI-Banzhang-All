@@ -2551,12 +2551,14 @@ class BanZhang_H3MemoryOptimizer:
     """
 
     DESCRIPTION = (
-        "选一个档位即可，爆显存往下挪一档。只省前馈层，与 SLA 加速不冲突。"
+        "一站式 H3 显存优化 + SLA 注意力加速：爆显存往下调省显存档位，想提速直接选 SLA 加速档位。\n"
+        "· SLA 内置音频保护与稳速模式，总步数 ≤ 2（如 2 步二采精修）自动走完整算不伤画质。"
     )
 
 
     @classmethod
     def INPUT_TYPES(cls):
+        from .banzhang_sla_attention import SLA_PRESETS, SLA_PRESET_OFF
         return {
             "required": {
                 "模型": ("MODEL", {
@@ -2608,6 +2610,15 @@ class BanZhang_H3MemoryOptimizer:
                                "如果别的方法（sage 等）已经占了注意力补丁，本节点会保留它的 forward，"
                                "只叠加显存释放部分。",
                 }),
+                "SLA加速档位": (list(SLA_PRESETS.keys()), {
+                    "default": SLA_PRESET_OFF,
+                    "tooltip": (
+                        "内置 H3 SLA 注意力加速（声音已自动全程保护，稳速固定 top-k）：\n"
+                        "· 关闭（默认）：不启用稀疏加速\n"
+                        "· 稳画质 / 均衡推荐 / 极速：一采 3 步以上提速，≤2 步二采精修自动走完整算不伤画质\n"
+                        "· 全程狂飙：省 90%，2 步也强制加速（仅适合赶时间预览）"
+                    ),
+                }),
             },
         }
 
@@ -2616,12 +2627,17 @@ class BanZhang_H3MemoryOptimizer:
     CATEGORY = "👨‍🏫班长/MiniMax H3"
 
     def apply(self, 模型, 省显存档位=_MEM_PRESET_OFF,
-              前馈分块=None, 分块触发长度=None, 注意力头分组=None):
+              前馈分块=None, 分块触发长度=None, 注意力头分组=None,
+              SLA加速档位=None):
         from ..selflift import h3_mem
+        from .banzhang_sla_attention import SLA_PRESET_OFF, apply_sla_preset
 
         前馈分块, 分块触发长度, 注意力头分组 = _resolve_mem_preset(
             省显存档位, 前馈分块, 分块触发长度, 注意力头分组)
-        return (h3_mem.apply(模型.clone(), 前馈分块, 分块触发长度, 注意力头分组),)
+        out = h3_mem.apply(模型.clone(), 前馈分块, 分块触发长度, 注意力头分组)
+        if SLA加速档位 and SLA加速档位 != SLA_PRESET_OFF:
+            out = apply_sla_preset(out, SLA加速档位)
+        return (out,)
 
 
 # ============================================================

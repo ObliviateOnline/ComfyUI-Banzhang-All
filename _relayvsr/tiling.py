@@ -57,20 +57,40 @@ def axis_alphas(tiles, scale):
     return alphas
 
 
+class StitchPlan:
+    """预计算一次空间分块的归一化权重并复用单帧 float32 画布。
+
+    整段视频的分块几何与权重完全不变：把 alpha / total_weight 提前算好后，
+    每帧拼接省掉整帧 weights 分配与浮点除法，且只复用一块单帧 float32 缓冲，
+    避免 4K 下每帧反复申请/释放 140MB+ 临时数组。
+    """
+
+    def __init__(self, tiles_y, tiles_x, y_alphas, x_alphas, scale):
+        self.height = tiles_y[-1][1] * scale
+        self.width = tiles_x[-1][1] * scale
+        weights = np.zeros((self.height, self.width, 1), dtype=np.float32)
+        raw = []
+        for row, (y0, y1) in enumerate(tiles_y):
+            for col, (x0, x1) in enumerate(tiles_x):
+                alpha = (y_alphas[row][:, None] * x_alphas[col][None, :])[..., None]
+                top, left = y0 * scale, x0 * scale
+                tile_height, tile_width = (y1 - y0) * scale, (x1 - x0) * scale
+                region = (slice(top, top + tile_height), slice(left, left + tile_width))
+                weights[region] += alpha
+                raw.append((region, alpha))
+        inv_weights = 1.0 / np.maximum(weights, 1e-6)
+        self.entries = [(region, np.ascontiguousarray(alpha * inv_weights[region])) for region, alpha in raw]
+        self._buf = np.empty((self.height, self.width, 3), dtype=np.float32)
+
+    def stitch(self, tile_frames):
+        buf = self._buf
+        buf.fill(0.0)
+        for index, (region, norm_alpha) in enumerate(self.entries):
+            buf[region] += tile_frames[index] * norm_alpha
+        np.clip(buf, 0.0, 255.0, out=buf)
+        return np.rint(buf).astype(np.uint8)
+
+
 def stitch(tile_frames, tiles_y, tiles_x, y_alphas, x_alphas, scale):
     """把同一帧的各空间分块按权重拼回整帧，返回 HWC uint8。"""
-    height = tiles_y[-1][1] * scale
-    width = tiles_x[-1][1] * scale
-    pixels = np.zeros((height, width, 3), dtype=np.float32)
-    weights = np.zeros((height, width, 1), dtype=np.float32)
-    index = 0
-    for row, (y0, y1) in enumerate(tiles_y):
-        for col, (x0, x1) in enumerate(tiles_x):
-            alpha = (y_alphas[row][:, None] * x_alphas[col][None, :])[..., None]
-            top, left = y0 * scale, x0 * scale
-            tile_height, tile_width = (y1 - y0) * scale, (x1 - x0) * scale
-            region = (slice(top, top + tile_height), slice(left, left + tile_width))
-            pixels[region] += tile_frames[index].astype(np.float32) * alpha
-            weights[region] += alpha
-            index += 1
-    return np.clip(pixels / np.maximum(weights, 1e-6), 0, 255).round().astype(np.uint8)
+    return StitchPlan(tiles_y, tiles_x, y_alphas, x_alphas, scale).stitch(tile_frames)

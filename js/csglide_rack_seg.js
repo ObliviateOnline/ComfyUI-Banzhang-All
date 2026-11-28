@@ -38,6 +38,13 @@ export function installSeg(ui) {
       const p = castProject(ui.node);
       const nm = (p && p.name) || "";
       if (!nm) return true;
+      /* 新建/补齐多段时 add_clip / bind_segment 刚签发新 cid 并写进导演台
+         gcast_project.shots，但 bzStore.film(nm) 尚未完成 refresh —— 以前只查
+         bzStore 导致新段的 scheduleRackSave 被静默拦下、切走或刷新后素材丢失。
+         导演台内存 shots 与 bzStore 任一认得该 cid 即放行。 */
+      const gp = p && p.cast && p.cast.properties && p.cast.properties.gcast_project;
+      const shots = (gp && Array.isArray(gp.shots)) ? gp.shots : [];
+      if (shots.some((s) => s && String(s.clip || "") === String(cid))) return true;
       const f = bzStore.film(nm);
       const list = (f && f.clips) || [];
       if (!list.length) return true;      // 缓存还没到，不拦
@@ -308,7 +315,11 @@ export function installSeg(ui) {
       if (!central.rack || !central.rack.slots || central.rack_present === false) return;
       if (central.rack_present == null && !rackHasFile(cr)) return; // 旧后端无法区分缺失和空
       const mem = ui.st.segs[key];
-      if (mem && rackHasFile(mem) && sameSlots(mem, cr)) return;   // 一致，不动
+      const exactSame = !!(mem && sameSlots(mem, cr)
+        && JSON.stringify(mem.slots || {}) === JSON.stringify(cr.slots || {})
+        && (Number(mem.fps) || 0) === (Number(cr.fps) || 0)
+        && (Number(mem.audio_out) || 0) === (Number(cr.audio_out) || 0));
+      if (exactSame) return;   // 含裁剪/别名/音频参数完全一致，不动
       console.log("[B1] 素材以中央为准:", key,
                   "中央首图=" + firstImg(cr), "本地首图=" + firstImg(mem));
       ui.st.segs[key] = cr;
@@ -420,6 +431,8 @@ export function installSeg(ui) {
     hydrating = true;
     try {
     let n = 0;
+    /* 整包灌库代表新工程全量视图：先清空旧工程残留的 segs，再灌入本工程各段。 */
+    ui.st.segs = {};
     Object.keys(racks || {}).forEach((cid) => {
       const rk = racks[cid];
       if (rk && rk.slots) {
@@ -430,13 +443,21 @@ export function installSeg(ui) {
         n++;
       }
     });
+    if (!n) {
+      /* 切到空工程 / 老 JSON 工程（库内无 racks）：显式清空可见架面，避免残留旧工程素材。 */
+      try { load(emptyRack(), true); } finally { ui.st.cur = curCid ? String(curCid) : ""; }
+      syncSegChip();
+      ui.commit();
+      console.log("[状态库] 媒体架 hydrateRacks 灌入 0 段（已清空架面）");
+      return 0;
+    }
     /* 后端 current 可能是空串（刚由音频排段建出来的新工程）。以前这里直接
        跳过整个 if，架面停在旧 DOM 上不重画 —— 库里已经换成 3 个音频槽，
        用户却还看着 1 张卡。退回架面自己的当前段，再兜底第一段。 */
     curCid = curCid ? String(curCid) : String(ui.st.cur || "");
-    if (!curCid && n) curCid = Object.keys(racks || {})[0] || "";
+    if (!curCid || !ui.st.segs[curCid]) curCid = Object.keys(ui.st.segs)[0] || "";
     if (curCid) {
-      if (ui.st.cur === curCid) {
+      if (ui.st.cur === curCid || ui.st.shared) {
         const mem = ui.st.segs[curCid];
         if (mem) {
           try { load(mem, true); } finally { ui.st.cur = curCid; }
@@ -515,7 +536,10 @@ export function installSeg(ui) {
         curRow = sf.clips.find((c) => c && c.id === ui.st.cur) || null;
       }
     } catch (_) { curRow = null; }
-    const n = (curRow && curRow.index) || ((p.index ?? 0) + 1);
+    const gp = p && p.cast && p.cast.properties && p.cast.properties.gcast_project;
+    const shots = (gp && Array.isArray(gp.shots)) ? gp.shots : [];
+    const shotIdx = shots.findIndex((s) => s && (String(s.clip || "") === String(ui.st.cur) || String(s.id || "") === String(ui.st.cur)));
+    const n = (shotIdx >= 0 ? shotIdx + 1 : 0) || (curRow && curRow.index) || ((p.index ?? 0) + 1);
     const locked = !!(curRow && curRow.locked);
     /* 段号只在导演台那边有；档案里只有 id，显示不出来就说"已按段记忆" */
     chip.textContent = (p.clip === ui.st.cur || p.shot === ui.st.cur)
@@ -603,7 +627,7 @@ export function installSeg(ui) {
     /* 空快照 + 架面本来就有素材 = 这次 load 什么都没改。既不要推倒重画
        （缩略图重新解码 = 肉眼可见的一闪），也不要 fit（面板高度再抖一次）。
        只把段芯片文字对齐就走。显式切段 / 灌库 / 清空都带 force，不受影响。 */
-    if (!hasSlots && !force && firstImg(ui.st)) { syncSegChip(); return; }
+    if (!hasSlots && !force && rackHasFile(ui.st)) { syncSegChip(); return; }
     syncSegChip();
     ui.renderImages();
     ui.rebuildMedia();
@@ -645,14 +669,27 @@ export function installSeg(ui) {
     if (!p || !p.name || d.name !== p.name) { console.warn("[联动] 媒体架跳过: 名字不匹配 d.name=" + (d.name || "") + " cp.name=" + (p && p.name || "无")); return; }
     if (d.reason === "project") {
       lastGen = d.gen || lastGen || 0;
+      ui.st.shared = false;
       load(emptyRack(), true);
-      /* 新工程 = 从零开始，分段记忆一并清零。load() 现在只在 raw 真的带了
+      /* 新工程 = 从零开始，分段记忆与共用状态一并清零。load() 现在只在 raw 真的带了
          segs/cur 时才动它们，所以这里必须显式清 —— 否则会带着上一部片子的
          段记忆进入新工程。 */
       ui.st.segs = {};
       ui.st.cur = "";
       ui.commit();
       ensureStoreSub();
+      return;
+    }
+    if (d.reason === "project_switch") {
+      /* 切到已有工程 / 还原工程：applyProjectBundle 已完成 hydrateRackNode，
+         绝不可清空架面，只更新 store 订阅与段芯片。 */
+      lastGen = d.gen || lastGen || 0;
+      ensureStoreSub();
+      if (d.clip && String(d.clip) !== String(ui.st.cur) && !ui.st.shared) {
+        switchSeg(String(d.clip));
+      } else {
+        syncSegChip();
+      }
       return;
     }
     ensureStoreSub();

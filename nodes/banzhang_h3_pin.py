@@ -28,6 +28,8 @@
 
 import torch
 
+from ..core import csglide_ledger as _ledger
+
 try:
     from comfy.nested_tensor import NestedTensor
 except Exception:      # pragma: no cover
@@ -97,12 +99,14 @@ def pin_extent_T(T, is_video, head_frames, tail_frames, n_video_steps):
         h = _steps_covering(head_frames, T, from_tail=False)[0]
         t = _steps_covering(tail_frames, T, from_tail=True)[0]
     else:
-        # 声音：拿本片「画面总帧数 : 声音总格数」的比例折算，不写死 5/3
-        # —— 比例随分辨率/长度变，写死就会在别的尺寸上悄悄偏。
+        # 声音：格率是常量 40Hz、画面 24fps，比例 5/3 **与画布宽高无关**。
+        # 旧写法拿「声音总格数 T / 画面总帧数」反推比例，可 T 自己就是取整值，
+        # 等于拿被污染的数当尺子：107 帧反推 1.663551、379 帧反推 1.667546，
+        # 真值 1.666667 —— 误差二次传播（20261123）。改吃帧账唯一换算口，
+        # 尾部按累积区间取整，误差不跨段累积。
         nvf = max(1, _pixel_frames_of(n_video_steps))
-        scale = T / float(nvf)
-        h = int(round(int(head_frames) * scale))
-        t = int(round(int(tail_frames) * scale))
+        h = _ledger.audio_latent_t(int(head_frames))
+        t = _ledger.audio_span(max(0, nvf - int(tail_frames)), nvf)
     h = max(0, min(h, T))
     t = max(0, min(t, T - h))
     return h, t

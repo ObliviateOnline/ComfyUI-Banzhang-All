@@ -46,6 +46,57 @@ CODECS = {
     "av1": ("libsvtav1", "webm", 63),
 }
 
+# 硬件编码器优先探测表：离容器实测 open() 成功后才启用，失败无缝回退到软件编码器。
+_NVENC_CODECS = {
+    "h264": "h264_nvenc",
+    "h265": "hevc_nvenc",
+    "av1": "av1_nvenc",
+}
+_NVENC_PROBE_CACHE = {}
+
+
+def _nvenc_options(crf):
+    """NVENC 画质对齐 libx264 crf=18：收紧 cq 并开启空时自适应量化，避免抹平细腻纹理。"""
+    cq = max(12, int(crf) - 3)
+    return {
+        "preset": "p6",
+        "rc": "vbr",
+        "cq": str(cq),
+        "b": "0",
+        "spatial-aq": "1",
+        "temporal-aq": "1",
+        "aq-strength": "8",
+    }
+
+
+def _probe_nvenc(codec, width, height, fps, crf):
+    """在独立 CodecContext 里探测 NVENC 是否支持当前编码器与分辨率，结果按规格缓存。"""
+    nvenc = _NVENC_CODECS.get(codec)
+    if not nvenc or not torch.cuda.is_available():
+        return None
+    key = (nvenc, int(width), int(height))
+    cached = _NVENC_PROBE_CACHE.get(key)
+    if cached is not None:
+        return nvenc if cached else None
+    prev_level = av.logging.get_level()
+    av.logging.set_level(av.logging.PANIC)
+    try:
+        ctx = av.CodecContext.create(nvenc, "w")
+        ctx.width = int(width)
+        ctx.height = int(height)
+        ctx.pix_fmt = "yuv420p"
+        ctx.time_base = Fraction(1, max(1, int(round(float(fps)))))
+        ctx.options = _nvenc_options(crf)
+        ctx.open()
+        del ctx
+        _NVENC_PROBE_CACHE[key] = True
+        return nvenc
+    except Exception:
+        _NVENC_PROBE_CACHE[key] = False
+        return None
+    finally:
+        av.logging.set_level(prev_level)
+
 # Source audio codecs that each output container can remux untouched.
 COPYABLE_AUDIO = {
     "mp4": {"aac", "mp3", "ac3", "eac3", "alac"},
@@ -255,30 +306,95 @@ class VideoReader:
 
 
 class FrameSequenceReader:
-    """把内存里的连续帧当成视频源，读接口与 VideoReader 完全一致。
+    """把内存里的连续帧（Tensor / H3帧流 / uint8 帧序列）按时间块惰性读取。
 
     走「图像」入口时没有容器，所以也没有音轨：音频四件套留空，写入器据此只建视频流。
-    帧本身是解码器同格式的 uint8 (3,H,W) 张量，下游分块调度不用区分来源。
+    只在 read_chunk() 时把当前这一小块转成 uint8 (3,H,W) CPU 张量，避免一次性在内存里
+    多拷贝一整段副本。
     """
 
     def __init__(self, frames, fps):
-        self.frames = list(frames)
         # 分数化帧率，避免 29.97 这类值写成 29.970029 让时间戳累计漂移。
         self.fps = Fraction(max(1.0, float(fps))).limit_denominator(1001)
-        self.frame_estimate = len(self.frames)
         self.audio_stream = None
         self.audio_layout = None
         self.audio_rate = 0
         self.audio_copy = False
+        self._tensor = None
+        self._batch_iter = None
+        self._seq_iter = None
+        self._buf = deque()
         self._index = 0
 
+        if hasattr(frames, "批次"):
+            # 兼容本包 H3帧流（鸭子类型）：直接按批取 uint8，避免整段转 float32。
+            stream = frames.解() if hasattr(frames, "解") else frames
+            self.frame_estimate = int(getattr(stream, "帧数", 0))
+            self._batch_iter = iter(stream.批次(16))
+        elif isinstance(frames, torch.Tensor):
+            self._tensor = frames
+            self.frame_estimate = int(frames.shape[0])
+        else:
+            try:
+                self.frame_estimate = len(frames)
+            except TypeError:
+                self.frame_estimate = 0
+            self._seq_iter = iter(frames)
+
+    @staticmethod
+    def _to_chw_u8(frame):
+        if isinstance(frame, np.ndarray):
+            arr = frame if frame.dtype == np.uint8 else np.clip(np.rint(frame * 255.0), 0, 255).astype(np.uint8)
+            t = torch.from_numpy(np.ascontiguousarray(arr))
+            return t.permute(2, 0, 1).contiguous() if t.ndim == 3 and t.shape[-1] in (3, 4) else t
+        if frame.ndim == 3 and frame.shape[-1] in (3, 4) and frame.shape[0] not in (3, 4):
+            frame = frame[..., :3].permute(2, 0, 1)
+        if frame.dtype != torch.uint8:
+            frame = frame.mul(255).round().clamp(0, 255).to(torch.uint8)
+        return frame.cpu().contiguous()
+
     def read_chunk(self, count):
-        start = self._index
-        self._index = min(len(self.frames), start + count)
-        return self.frames[start:self._index], []
+        out = []
+        if self._tensor is not None:
+            total = int(self._tensor.shape[0])
+            if self._index < total:
+                end = min(total, self._index + count)
+                sub = self._tensor[self._index:end]
+                self._index = end
+                if sub.ndim == 4 and sub.shape[-1] >= 3:
+                    sub = sub[..., :3]
+                if sub.dtype != torch.uint8:
+                    sub = sub.mul(255).round().clamp(0, 255).to(torch.uint8)
+                sub = sub.movedim(-1, 1).cpu().contiguous()
+                out = [sub[i] for i in range(sub.shape[0])]
+            return out, []
+
+        if self._batch_iter is not None:
+            while len(self._buf) < count:
+                arr = next(self._batch_iter, None)
+                if arr is None:
+                    break
+                arr_u8 = arr if arr.dtype == np.uint8 else np.clip(np.rint(arr * 255.0), 0, 255).astype(np.uint8)
+                t = torch.from_numpy(np.ascontiguousarray(arr_u8[..., :3])).permute(0, 3, 1, 2).contiguous()
+                for i in range(t.shape[0]):
+                    self._buf.append(t[i])
+            while len(out) < count and self._buf:
+                out.append(self._buf.popleft())
+            return out, []
+
+        if self._seq_iter is not None:
+            for _ in range(count):
+                item = next(self._seq_iter, None)
+                if item is None:
+                    break
+                out.append(self._to_chw_u8(item))
+        return out, []
 
     def close(self):
-        self.frames = []
+        self._tensor = None
+        self._batch_iter = None
+        self._seq_iter = None
+        self._buf.clear()
 
 
 class VideoWriter:
@@ -308,15 +424,22 @@ class VideoWriter:
 
         try:
             self.output = av.open(path, mode="w", format=container)
-            self.video_stream = self.output.add_stream(encoder, rate=fps)
+            crf = int(round(min(max(crf, 0), crf_max)))
+            hw_encoder = _probe_nvenc(codec, self.width, self.height, fps, crf)
+            actual_encoder = hw_encoder or encoder
+            self.video_stream = self.output.add_stream(actual_encoder, rate=fps)
+            self.video_stream.thread_type = "AUTO"
             self.video_stream.width = self.width
             self.video_stream.height = self.height
             self.video_stream.pix_fmt = "yuv420p"
-            crf = int(round(min(max(crf, 0), crf_max)))
-            if encoder == "libsvtav1":
+            if hw_encoder:
+                nv_opts = _nvenc_options(crf)
+                self.video_stream.options = nv_opts
+                print(f"⚡ [班长 RelayVSR] 已启用硬件编码：{hw_encoder} ({self.width}×{self.height}, p6, cq={nv_opts['cq']}, AQ)")
+            elif actual_encoder == "libsvtav1":
                 speed = max(0, min(13, 12 - PRESETS.index(preset)))
                 self.video_stream.options = {"preset": str(speed), "crf": str(crf), "svtav1-params": "tune=0"}
-            elif encoder == "libx265":
+            elif actual_encoder == "libx265":
                 self.video_stream.options = {"preset": preset, "crf": str(crf), "x265-params": "log-level=error"}
             else:
                 self.video_stream.options = {"preset": preset, "crf": str(crf)}
@@ -389,7 +512,9 @@ class VideoWriter:
                 if payload is None or self._stop:
                     break
                 frames, audio = payload
-                for frame in frames:
+                for idx in range(len(frames)):
+                    frame = frames[idx]
+                    frames[idx] = None
                     video_frame = av.VideoFrame.from_ndarray(frame, format="rgb24")
                     if frame.shape[0] != self.height or frame.shape[1] != self.width:
                         video_frame = video_frame.reformat(
@@ -399,6 +524,7 @@ class VideoWriter:
                     else:
                         video_frame = video_frame.reformat(format="yuv420p")
                     self.output.mux(self.video_stream.encode(video_frame))
+                    del frame, video_frame
                 if self.audio_stream is not None:
                     if self.audio_copy:
                         self._mux_audio(audio)

@@ -17,10 +17,20 @@ export function captureExecutionGraph(graph, detected, definitions = new Map()) 
     if (cls === "BanZhang_RouteSwitch" && Array.isArray(n.widgets_values)) {
       params.count ??= n.widgets_values[0]; params.selected ??= n.widgets_values[1];
     }
+    /* 这里的 def 是前端 nodeData，它的 required 里混着前端自己注入的控件输入
+       （widget-input，实测形如 {"name":"audioUI","type":"AUDIO_UI","widget":{…},"link":null}）：
+       值由控件提供、不进提交体、后端 INPUT_TYPES 也不要求它。拿它查连线表必然落空，
+       于是画布上只要有一个这种节点，阶段编排就误判断口、拦停整条提交。
+       判据只认节点自身插槽上的 widget 承载，按这一类整排，不写名字白名单；
+       已转成真连线（link 非空）的不在排除之列，真断口照旧要报。
+       若前端改版不再挂 widget 字段，这里会退回成原来的报错，不会静默放行。 */
+    const widgetOnly = new Set((n.inputs || [])
+      .filter((p) => p.widget && p.link == null).map((p) => p.name));
     nodes[String(n.id)] = { id: String(n.id), class_type: cls, mode: n.mode || 0,
       inputs: (n.inputs || []).map((p) => ({ name: p.name, type: typeOf(p.type) })),
       outputs: (n.outputs || []).map((p) => ({ name: p.name || "", type: typeOf(p.type) })),
-      required: Object.keys(def?.input?.required || {}), isOutput: def ? !!def.output_node : (n.isOutput ?? null), params };
+      required: Object.keys(def?.input?.required || {}).filter((k) => !widgetOnly.has(k)),
+      isOutput: def ? !!def.output_node : (n.isOutput ?? null), params };
   }
   const links = Array.isArray(graph?.links) ? graph.links : Object.values(graph?.links || {});
   const edges = links.filter(Boolean).map((l) => {
@@ -113,18 +123,18 @@ export function planExecution(output, snapshot, options) {
   function archive(group, wanted, targetId) {
     const latents = snapshot.stages.filter((s) => s.kind === "latent");
     const index = latents.findIndex((s) => s.id === group?.id);
-    let port = wanted === "LATENT" ? [9, 10][index] : wanted === "VIDEO" && index === 1 ? 11 : null;
+    let port = wanted === "LATENT" ? [8, 9][index] : wanted === "VIDEO" && index === 1 ? 10 : null;
     if (wanted === "VIDEO" && index === 0) {
       const targetGroup = owner.get(targetId);
       if (!targetGroup) {
         /* 组外中转（选路器等）无法按目标位置定位档位，走下游总线口；
            读哪一档由后端按提交时冻结的 stage_flow 裁决（core/csglide_stage_bus），
            缺档宽容：返回 None＋中文日志，不炸前面的采。 */
-        port = 13;
+        port = 12;
       } else {
         const before = snapshot.stages.slice(0, snapshot.stages.findIndex((s) => s.id === targetGroup.id)).filter((s) => s.kind === "latent");
         const active = before.filter((s) => enabled.has(s.id));
-        if ((active.length ? active : before).at(-1)?.id === group.id) port = 13;
+        if ((active.length ? active : before).at(-1)?.id === group.id) port = 12;
       }
     }
     if (port == null || !g[castId]) throw new Error("节点 #" + targetId + " 所需上游的档位与自动管道不一致，无法唯一确定存档，请启用上游或明确接线");

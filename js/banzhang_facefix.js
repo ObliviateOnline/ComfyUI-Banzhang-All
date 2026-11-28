@@ -19,7 +19,7 @@ const HEAD_H = 22;        // 卡片内「全自动 / 检测到 N 张脸」一行
 const TILE_H = 132;       // 兜底行高：实测半格宽之前/未挂载时用
 const GAP = 8;
 const MAX_ROWS = 2;      // 最多两行（≤6 张），再多在卡片内滚动，避免节点过高
-const PARAMS_H = 22;     // 参数条一行：7 项横向平分（两行要多占 28px）
+const PARAMS_H = 48;     // 参数条两行（每行 4 项）：模式/外扩/长边/阈值 + 步数/降噪/羽化/修法
 const STATUS_H = 40;   // 状态区最小高：报告全文直显后实际高度由实测推导
 const COLS = 3;
 // 预览带最长边按比例推，但封顶 150px：节点被拉很宽时不让一条预览吃掉半屏，
@@ -46,10 +46,19 @@ function ensureStyles() {
     border-radius:6px;outline:none;font-family:inherit;}
   .bz-ff-prompt::placeholder{color:rgba(255,255,255,.32);}
   .bz-ff-prompt:focus{border-color:${C.blue};background:rgba(10,132,255,.14);}
-  /* [单行参数] 7 项平分一行：标签固定宽度，输入框吃掉剩余空间。
-     两行版要多占 28px，而面板下半截一直是最紧的地方。 */
-  .bz-ff-params{display:flex;align-items:center;height:${PARAMS_H}px;flex:none;margin-bottom:8px;}
-  .bz-ff-prow{display:flex;align-items:center;gap:5px;height:22px;flex:1;min-width:0;}
+  .bz-ff-chk{display:flex;align-items:center;gap:3px;font-size:10px;color:rgba(255,255,255,.72);
+    cursor:pointer;white-space:nowrap;user-select:none;}
+  .bz-ff-chk input{margin:0;cursor:pointer;accent-color:${C.blue};}
+  .bz-ff-confirm-btn{margin-left:auto;height:20px;padding:0 9px;border:1px solid rgba(255,255,255,.15);
+    border-radius:5px;font-size:10px;font-weight:700;color:rgba(255,255,255,.35);
+    background:rgba(255,255,255,.06);cursor:not-allowed;white-space:nowrap;
+    display:inline-flex;align-items:center;}
+  .bz-ff-confirm-btn.is-on{border-color:transparent;color:#fff;background:${C.green};
+    cursor:pointer;box-shadow:0 0 8px rgba(48,209,88,.5);}
+  .bz-ff-confirm-btn.is-on:hover{filter:brightness(1.1);}
+  /* [两行参数] 每行 4 项平分，清晰不拥挤 */
+  .bz-ff-params{display:flex;flex-direction:column;gap:4px;height:${PARAMS_H}px;flex:none;margin-bottom:8px;}
+  .bz-ff-prow{display:flex;align-items:center;gap:6px;height:22px;flex:none;min-width:0;}
   .bz-ff-p{display:flex;align-items:center;gap:3px;font-size:10px;
     color:rgba(255,255,255,.55);flex:1 1 0;min-width:0;white-space:nowrap;}
   /* 上下箭头保留（微调靠它）。每格只有 ~38px：数字靠左排、右侧 12px 留给 spin 按钮，
@@ -72,7 +81,7 @@ function ensureStyles() {
   .bz-ff-dot.err{background:${C.red};box-shadow:0 0 8px rgba(255,69,58,.6);}
   .bz-ff-card{box-sizing:border-box;border:1px solid ${C.line};border-radius:10px;flex:none;
     background:rgba(0,0,0,.3);padding:${PAD}px;display:flex;flex-direction:column;overflow:hidden;}
-  .bz-ff-head{display:flex;align-items:baseline;gap:8px;height:${HEAD_H}px;flex:none;}
+  .bz-ff-head{display:flex;align-items:center;gap:8px;height:${HEAD_H}px;flex:none;}
   .bz-ff-auto{font-size:11px;font-weight:700;color:${C.green};}
   .bz-ff-count{font-size:11px;color:rgba(255,255,255,.6);}
   /* [运行时动画预览带] 三种画面共用一条带：跑起来先播「修复前」循环（检测 84 秒 +
@@ -98,7 +107,12 @@ function ensureStyles() {
   .bz-ff-thumb{position:relative;height:var(--bz-tile-h,${TILE_H}px);border-radius:8px;overflow:hidden;
     background:rgba(255,255,255,.05);display:flex;
     border:1px solid rgba(255,255,255,.18);box-shadow:0 1px 3px rgba(0,0,0,.45);}
+  .bz-ff-thumb.is-disabled{opacity:.42;filter:grayscale(.85);}
   .bz-ff-thumb:hover{border-color:rgba(10,132,255,.7);}
+  .bz-ff-toggle{position:absolute;top:3px;right:4px;z-index:3;width:16px;height:16px;
+    border:none;border-radius:5px;padding:0;cursor:pointer;font-size:10px;line-height:16px;
+    text-align:center;color:#fff;background:rgba(48,209,88,.85);font-weight:700;}
+  .bz-ff-toggle.is-off{background:rgba(255,69,58,.85);}
   .bz-ff-idx{position:absolute;top:3px;left:4px;z-index:2;font-size:9px;font-weight:700;
     line-height:14px;padding:0 5px;border-radius:5px;color:#fff;background:rgba(0,0,0,.62);}
   .bz-ff-half{position:relative;flex:1;min-width:0;background:rgba(255,255,255,.04);cursor:zoom-in;}
@@ -112,7 +126,7 @@ function ensureStyles() {
     z-index:1;display:block;background:#000;}
   .bz-ff-half .tag{position:absolute;left:3px;bottom:3px;z-index:2;font-size:9px;color:#fff;
     background:rgba(0,0,0,.6);padding:0 5px;border-radius:5px;}
-  .bz-ff-badge{position:absolute;right:3px;top:3px;font-size:9px;line-height:1;
+  .bz-ff-badge{position:absolute;left:3px;top:3px;font-size:9px;line-height:1;
     color:#fff;background:rgba(10,132,255,.92);padding:3px 5px;border-radius:5px;
     font-weight:600;z-index:2;}
   .bz-ff-half .none{position:absolute;inset:0;display:flex;align-items:center;
@@ -157,6 +171,7 @@ const PORT_LABELS = {
   vae: "编解码VAE",
   sam3_model: "SAM3.1模型",
   sam3_clip: "SAM3.1文本编码",
+  av_latent: "原AV潜空间（可选）",
 };
 
 function pinPortLabels(n) {
@@ -188,7 +203,8 @@ app.registerExtension({
       // 提示词与数值参数都由面板自绘，原生 widget 收起来只留值
       const HIDDEN_WIDGETS = ["project_data", "sam3_prompt",
         "sam3_threshold", "steps", "denoise", "feather",
-        "裁剪模式", "包边比例", "放大百万像素", "crop_padding", "crop_long_edge"];
+        "裁剪模式", "包边比例", "放大百万像素", "crop_padding", "crop_long_edge",
+        "redraw_scope", "seed", "control_after_generate"];
       function bindWidgets() {
         for (const name of HIDDEN_WIDGETS) {
           const w = (node.widgets || []).find((x) => x.name === name);
@@ -209,13 +225,26 @@ app.registerExtension({
       }
       bindWidgets();
 
-      const state = { project: { faces: [] } };
+      const state = { project: { faces: [], confirm_before_sample: true } };
 
-      // ── 工具栏：标题 + 提示词 + 状态点 ─────────────────────────
+      // ── 工具栏：标题 + 提示词 + 选脸确认 + 继续采样 + 状态点 ────
       const root = el("div", "bz-ff-root");
       const toolbar = el("div", "bz-ff-toolbar", root);
       el("span", "bz-ff-title", toolbar).textContent = "🪞 人脸修复台";
       el("div", "bz-ff-spacer", toolbar);
+      const confirmChkWrap = el("label", "bz-ff-chk", toolbar);
+      confirmChkWrap.title = "勾选：检测完人脸后先暂停，等你勾选/跳过人脸后再采样；取消勾选：全自动直通。";
+      const confirmChk = document.createElement("input");
+      confirmChk.type = "checkbox";
+      confirmChk.checked = true;
+      confirmChkWrap.appendChild(confirmChk);
+      el("span", "", confirmChkWrap).textContent = "选脸确认";
+      confirmChk.addEventListener("change", () => {
+        state.project.confirm_before_sample = confirmChk.checked;
+        syncProject();
+      });
+      ["pointerdown", "keydown", "keyup", "wheel", "contextmenu", "dblclick"]
+        .forEach((ev) => confirmChkWrap.addEventListener(ev, (e) => e.stopPropagation()));
       const promptInput = el("input", "bz-ff-prompt", toolbar);
       promptInput.type = "text";
       promptInput.placeholder = "人脸提示词";
@@ -250,10 +279,25 @@ app.registerExtension({
         inp.addEventListener("change", () => {
           const w = wMap[name];
           if (!w) return;
+          if (min < 0 && inp.value.trim() === "") {
+            inp.value = "";
+            inp.placeholder = "自动";
+            if (w.value !== -1) {
+              w.value = -1;
+              node.graph?.change?.();
+            }
+            return;
+          }
           let v = parseFloat(inp.value);
-          if (!isFinite(v)) v = parseFloat(w.value) || min;
+          if (!isFinite(v)) v = parseFloat(w.value);
+          if (!isFinite(v)) v = min;
           v = Math.min(max, Math.max(min, v));
-          inp.value = step < 1 ? v.toFixed(2) : String(Math.round(v));
+          if (v < 0) {
+            inp.value = "";
+            inp.placeholder = "自动";
+          } else {
+            inp.value = step < 1 ? v.toFixed(2) : String(Math.round(v));
+          }
           if (w.value !== v) {
             w.value = v;
             node.graph?.change?.();
@@ -262,6 +306,30 @@ app.registerExtension({
         ["pointerdown", "keydown", "keyup", "wheel", "contextmenu", "dblclick"]
           .forEach((ev) => inp.addEventListener(ev, (e) => e.stopPropagation()));
         return inp;
+      }
+      const selectInputs = {};
+      function selectField(parent, label, name, options) {
+        const wrap = el("label", "bz-ff-p", parent);
+        el("span", "", wrap).textContent = label;
+        const sel = document.createElement("select");
+        for (const [val, text] of options) {
+          const opt = document.createElement("option");
+          opt.value = val;
+          opt.textContent = text;
+          sel.appendChild(opt);
+        }
+        wrap.appendChild(sel);
+        sel.addEventListener("change", () => {
+          const w = wMap[name];
+          if (w && w.value !== sel.value) {
+            w.value = sel.value;
+            node.graph?.change?.();
+          }
+        });
+        ["pointerdown", "keydown", "keyup", "wheel", "contextmenu", "dblclick"]
+          .forEach((ev) => sel.addEventListener(ev, (e) => e.stopPropagation()));
+        selectInputs[name] = sel;
+        return sel;
       }
       function paramsFromWidgets() {
         for (const name of ["sam3_threshold", "steps", "denoise", "feather",
@@ -272,10 +340,16 @@ app.registerExtension({
           const step = parseFloat(inp.step) || 1;
           if (Number(w.value) < 0) {
             inp.value = "";
-            inp.placeholder = "旧值";
+            inp.placeholder = "自动";
             continue;
           }
           inp.value = step < 1 ? Number(w.value).toFixed(2) : String(Math.round(Number(w.value)));
+        }
+        if (selectInputs["裁剪模式"] && wMap["裁剪模式"]) {
+          selectInputs["裁剪模式"].value = String(wMap["裁剪模式"].value || "auto");
+        }
+        if (selectInputs.redraw_scope && wMap.redraw_scope) {
+          selectInputs.redraw_scope.value = String(wMap.redraw_scope.value || "per_face");
         }
       }
       // [存档自愈] widget 值按顺序存档：增删参数后旧工程会整排错位（上轮
@@ -302,21 +376,61 @@ app.registerExtension({
 
       const params = el("div", "bz-ff-params", root);
       const row1 = el("div", "bz-ff-prow", params);
+      selectField(row1, "模式", "裁剪模式", [
+        ["auto", "智能自动"],
+        ["combined", "静止大框"],
+        ["tracked", "恒尺寸跟随"],
+        ["zoomed", "变焦跟随"],
+      ]).title = "智能自动：按每个镜头内人脸位移与缩放幅度自动择优（静止→静止大框，平移→恒尺寸跟随，推拉→变焦跟随）。";
       numField(row1, "外扩", "crop_padding", -1, 512, 1).title =
-        "单位 px，裁剪框四周各外扩的原片像素数；0 为不外扩，-1 使用包边比例。";
+        "单位 px，裁剪框四周各外扩的原片像素数；留空=自动（按包边比例），0=不外扩。";
       numField(row1, "长边", "crop_long_edge", -1, 4096, 16).title =
-        "单位 px，仅放大到该长边下限，不缩小；0 为原尺寸对齐，-1 使用放大百万像素。";
+        "单位 px，仅放大到该长边下限，不缩小；留空=自动（按放大百万像素），0=原尺寸对齐。";
       numField(row1, "阈值", "sam3_threshold", 0.05, 0.95, 0.05);
-      numField(row1, "步数", "steps", 1, 30, 1);
-      numField(row1, "降噪", "denoise", 0.05, 1, 0.05);
-      numField(row1, "羽化", "feather", 0, 64, 4);
+      const row2 = el("div", "bz-ff-prow", params);
+      numField(row2, "步数", "steps", 1, 30, 1);
+      numField(row2, "降噪", "denoise", 0.05, 1, 0.05);
+      numField(row2, "羽化", "feather", 0, 64, 4);
+      selectField(row2, "修法", "redraw_scope", [
+        ["per_face", "逐人单独修"],
+        ["merged", "合并一块修"],
+      ]).title = "逐人单独修：每张脸单独放大精修，远景小脸也能修清；合并一块修：所有人合框一次修完，速度更快。";
       sanitizeWidgets();
 
       // ── 人脸缩略图卡片 ─────────────────────────────────────────
       const card = el("div", "bz-ff-card", root);
       const head = el("div", "bz-ff-head", card);
-      el("div", "bz-ff-auto", head).textContent = "全自动";
+      el("div", "bz-ff-auto", head).textContent = "人脸列表";
       const count = el("div", "bz-ff-count", head);
+      const confirmBtn = el("button", "bz-ff-confirm-btn", head);
+      confirmBtn.type = "button";
+      confirmBtn.disabled = true;
+      confirmBtn.textContent = "▶ 开始采样";
+      confirmBtn.title = "开启「选脸确认」后，检测完人脸将在此亮起绿色，勾选完点击开始采样";
+      function setConfirmReady(on) {
+        confirmBtn.disabled = !on;
+        confirmBtn.classList.toggle("is-on", Boolean(on));
+      }
+      confirmBtn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        if (confirmBtn.disabled) return;
+        setConfirmReady(false);
+        setStatus("⏳ 已确认选脸，开始采样...", "busy");
+        try {
+          await api.fetchApi("/banzhang/facefix/confirm", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              node_id: String(node.id),
+              disabled_faces: state.project.disabled_faces || [],
+            }),
+          });
+        } catch (err) {
+          console.error("[人脸修复台] 发送确认失败", err);
+        }
+      });
+      ["pointerdown", "keydown", "keyup", "wheel", "contextmenu", "dblclick"]
+        .forEach((ev) => confirmBtn.addEventListener(ev, (e) => e.stopPropagation()));
       // 预览带只在这里建 DOM；播放与高度并入的代码在下面（那时布局函数才初始化完）
       const pv = el("div", "bz-ff-pv", card);
       const pvImg = document.createElement("img");
@@ -463,9 +577,27 @@ app.registerExtension({
         node._bz_fixingW = false;
       }
 
+      /* 落盘/导出瘦身：缩略图（thumb / thumb_after）是纯预览 Base64，9 张脸即可占
+         ~334 KB 且在工作流 JSON 里被 properties / widgets_values / widgets_values_named
+         连存 3 份（>1 MB）。内存 state.project 保留原图供当前会话预览，落盘与导出只留轻量配置。 */
+      function slimProjectRaw(proj) {
+        if (!proj || typeof proj !== "object") return "";
+        const copy = Object.assign({}, proj);
+        if (Array.isArray(copy.faces)) {
+          copy.faces = copy.faces.map((f) => {
+            if (!f || typeof f !== "object") return f;
+            const out = Object.assign({}, f);
+            delete out.thumb;
+            delete out.thumb_after;
+            return out;
+          });
+        }
+        return JSON.stringify(copy);
+      }
+
       let lastRaw = "";
       function syncProject() {
-        const raw = JSON.stringify(state.project);
+        const raw = slimProjectRaw(state.project);
         if (wMap.project_data) wMap.project_data.value = raw;
         node.properties.facefix_project = raw;
         // 只有内容真变了才标脏，重复执行同样结果不再刷「未保存」
@@ -485,9 +617,30 @@ app.registerExtension({
             "工作流执行后自动检测人脸\n接「SAM3.1模型」+「SAM3.1文本编码」\n此处显示识别到的人脸缩略图";
           return;
         }
+        const disabledSet = new Set(
+          (state.project.disabled_faces || []).map((x) => Number(x))
+        );
         faces.forEach((f, i) => {
-          const thumb = el("div", "bz-ff-thumb", grid);
+          const faceIdx = Number(f.index ?? i);
+          const isDisabled = disabledSet.has(faceIdx) || Boolean(f.disabled);
+          const thumb = el("div", "bz-ff-thumb" + (isDisabled ? " is-disabled" : ""), grid);
           el("span", "bz-ff-idx", thumb).textContent = String(i + 1);
+          const tog = el("button", "bz-ff-toggle" + (isDisabled ? " is-off" : ""), thumb);
+          tog.type = "button";
+          tog.textContent = isDisabled ? "✕" : "✓";
+          tog.title = isDisabled ? "已跳过此人脸，点击恢复修复" : "点击跳过此人脸（不修复）";
+          tog.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const cur = new Set((state.project.disabled_faces || []).map((x) => Number(x)));
+            if (cur.has(faceIdx)) cur.delete(faceIdx);
+            else cur.add(faceIdx);
+            state.project.disabled_faces = Array.from(cur);
+            f.disabled = cur.has(faceIdx);
+            syncProject();
+            renderFaces();
+          });
+          ["pointerdown", "keydown", "keyup", "wheel", "contextmenu", "dblclick"]
+            .forEach((ev) => tog.addEventListener(ev, (e) => e.stopPropagation()));
           const half = (src, label, isAfter) => {
             const d = el("div", "bz-ff-half", thumb);
             if (src) {
@@ -506,17 +659,17 @@ app.registerExtension({
             el("span", "tag", d).textContent = label;
             // [包边可视化] 后图在包边>1 时蓝色描边 + 徽章，修复范围状态一眼可见
             if (isAfter && Number(wMap.crop_padding?.value ?? -1) < 0) {
-              const cs = Math.round(Number(wMap["包边比例"]?.value ?? 1));
-              if (cs > 1) {
+              const cs = Number(wMap["包边比例"]?.value ?? 1);
+              if (cs > 1.01) {
                 d.classList.add("bz-ff-dilate");
-                el("span", "bz-ff-badge", d).textContent = "包边 ×" + cs;
+                el("span", "bz-ff-badge", d).textContent = "×" + cs.toFixed(1);
               }
             }
             return d;
           };
-          slots.set(Number(f.index ?? i), {
+          slots.set(faceIdx, {
             before: half(f.thumb, "前", false),
-            after: half(f.thumb_after || f.thumb, "后", true),
+            after: half(f.thumb_after, "后", true),
           });
         });
         syncAnims();                   // 重建后把已收到的小视频立刻挂回去
@@ -534,6 +687,8 @@ app.registerExtension({
             const proj = JSON.parse(fullJson);
             if (proj && typeof proj === "object") {
               state.project = proj;
+              confirmChk.checked = proj.confirm_before_sample !== false;
+              setConfirmReady(false);
               renderAll();
               syncProject();
             }
@@ -560,6 +715,7 @@ app.registerExtension({
         if (String(d.node_id) !== String(node.id)) return;
         const msg = d.exception_message || d.exception_type || "未知错误";
         const errTxt = "❌ 执行失败：" + msg;
+        setConfirmReady(false);
         setStatus(errTxt, "err");
         applySize();
       };
@@ -730,12 +886,31 @@ app.registerExtension({
           setStatus("⏳ " + String(d.text || ""), "busy");
           if (["完成", "已回退原片", "准备中"].includes(d.text)) stopFaceLoop();
           if (d.text === "准备中") {
+            setConfirmReady(false);
             liveLayout = null;
             animCache.forEach(rec => Object.values(rec).forEach(url => URL.revokeObjectURL(url)));
             animCache.clear();
             state.project.faces = [];
             renderFaces();
           }
+          return;
+        }
+        if (d.kind === "await_confirm") {
+          const incoming = Array.isArray(d.faces) ? d.faces : [];
+          if (incoming.length) {
+            const byIdx = new Map((state.project.faces || []).map((f) => [Number(f.index), f]));
+            state.project.faces = incoming.map((f, i) => {
+              const idx = Number(f.index ?? i);
+              const old = byIdx.get(idx) || {};
+              return { index: idx, thumb: f.thumb || old.thumb || null, thumb_after: null };
+            });
+          }
+          if (Array.isArray(d.disabled_faces)) {
+            state.project.disabled_faces = d.disabled_faces.map((x) => Number(x));
+          }
+          renderAll();
+          setConfirmReady(true);
+          setStatus("⏸ 请在上方勾选/跳过人脸，点击「▶ 开始采样」", "busy");
           return;
         }
         if (d.kind === "layout") {
@@ -857,6 +1032,22 @@ app.registerExtension({
         }
       }
 
+      chain(node, "onSerialize", function (o) {
+        if (!o || typeof o !== "object") return;
+        const slim = slimProjectRaw(state.project);
+        if (o.properties && "facefix_project" in o.properties) {
+          o.properties.facefix_project = slim;
+        }
+        if (wMap.project_data && Array.isArray(node.widgets) && Array.isArray(o.widgets_values)) {
+          const idx = node.widgets.indexOf(wMap.project_data);
+          if (idx >= 0 && idx < o.widgets_values.length) o.widgets_values[idx] = slim;
+        }
+        if (o.widgets_values_named && typeof o.widgets_values_named === "object"
+            && "project_data" in o.widgets_values_named) {
+          o.widgets_values_named.project_data = slim;
+        }
+      });
+
       chain(node, "onConfigure", function (data) {
         bindWidgets();
         // 新参数追加在末尾，旧工作流继续按原来的比例和 MP 计算。
@@ -870,6 +1061,7 @@ app.registerExtension({
         if (raw) {
           try {
             state.project = JSON.parse(raw);
+            confirmChk.checked = state.project.confirm_before_sample !== false;
             renderAll();
             // 刷新后报告照旧可见：存档里带着上次的 last_report，不用重跑
             showReport(state.project.last_report);

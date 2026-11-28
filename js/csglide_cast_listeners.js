@@ -86,8 +86,13 @@ export function installListeners(ui) {
       sh.state.height = nh;
       sh.state.ratio = ui.st.ratio;
     }
-    /* 参考尺寸（图片+视频）也整片同步，理由见 syncRefSizeToAll。 */
-    syncRefSizeToAll();
+    /* 参考尺寸（图片+视频）也整片同步，理由见 syncRefSizeToAll。
+       同时逐段 persistClipState 落盘，否则后端 _merge_db_authority 会在
+       全部渲染到第 2..N 段时用库里旧宽高把前端内存改动覆盖回去。 */
+    syncRefSizeToAll(true);
+    for (const sh of p.shots) {
+      if (sh && sh.clip && sh.state) persistClipState(sh.clip, sh.state);
+    }
     if (stale > 0) {
       flash(`⚠ 画布已整片改为 ${nw}×${nh}：有 ${stale} 段是按旧尺寸渲染的，`
         + `续拍潜空间不能缩放。请在时间轴上从第 1 段起重跑（每段重抽一次，`
@@ -96,16 +101,16 @@ export function installListeners(ui) {
   };
 
   /* 参考尺寸（图片+视频）是段级状态，但用户按"整片统一"理解它（与画布尺寸一致）。
-     改它时必须同步到所有段：否则全部渲染从第 2 段起读各自旧值，parseInitial 回落
-     "match"，自定义/原图档静默失效（20261112 用户报障）。视频以前连画布同步都漏了，
-     这里一并补上。 */
-  const syncRefSizeToAll = () => {
+     改它时必须同步到所有段并落盘：否则全部渲染从第 2 段起会被 DB 旧值覆盖，
+     自定义/原图档静默失效（20261112 用户报障）。 */
+  const syncRefSizeToAll = (skipPersist) => {
     const p = ui.proj();
     if (!p || !Array.isArray(p.shots)) return;
     for (const sh of p.shots) {
       if (!sh.state) continue;
       sh.state.ref_image_size = ui.st.ref_image_size;
       sh.state.ref_video_size = ui.st.ref_video_size;
+      if (!skipPersist && sh.clip) persistClipState(sh.clip, sh.state);
     }
   };
 

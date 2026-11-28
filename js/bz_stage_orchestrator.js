@@ -51,11 +51,11 @@ export function targetStages(mode, currentStage) {
 }
 
 /* 导演台读档口序号（nodes/csglide_cast.py RETURN_TYPES）：
- * 本段一采潜空间=9、本段二采潜空间=10。改接线时按上游阶段取对应口。 */
-export const READ_PORT = { s1: 9, s2: 10 };
-/* 视频口超分三采的读档口：本段二采视频=11（VIDEO，带音轨）。RelayVSRStreaming
+ * 本段一采潜空间=8、本段二采潜空间=9。改接线时按上游阶段取对应口。 */
+export const READ_PORT = { s1: 8, s2: 9 };
+/* 视频口超分三采的读档口：本段二采视频=10（VIDEO，带音轨）。RelayVSRStreaming
  * 的「视频」输入跨采活线来自二采合并，二采被裁出范围时改接本口。 */
-export const READ_PORT_VIDEO = { s2: 11 };
+export const READ_PORT_VIDEO = { s2: 10 };
 /* 二采合并节点的实时 VIDEO 输出口序号（nodes/banzhang_video_tools.py
  * RETURN_TYPES=("IMAGE","VIDEO","AUDIO")，口 1=📹视频对象）。二采本轮要跑时，
  * 三采「视频」口改接这里而非读档口 11，形成 一采→二采→三采 硬依赖、保证先后。 */

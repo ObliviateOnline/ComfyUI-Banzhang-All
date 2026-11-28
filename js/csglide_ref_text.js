@@ -50,12 +50,16 @@ export function audioRef(n) {
 
 export function normalizeRefs(text) {
   if (!text) return text;
-  let out = String(text);
-  out = out.replace(AUDIO_TAG, (m, d) => audioRef(+d) || m);
-  out = out.replace(AUDIO_WORD, (m, d) => audioRef(+d) || m);
-  for (const [re, rep] of REF_ALIASES) out = out.replace(re, rep);
-  out = out.replace(GLUE_RE, "$1 ");
-  return out;
+  const norm = (seg) => {
+    if (!seg) return seg;
+    let out = seg;
+    out = out.replace(AUDIO_TAG, (m, d) => audioRef(+d) || m);
+    out = out.replace(AUDIO_WORD, (m, d) => audioRef(+d) || m);
+    for (const [re, rep] of REF_ALIASES) out = out.replace(re, rep);
+    out = out.replace(GLUE_RE, "$1 ");
+    return out;
+  };
+  return mapOutside(String(text), norm);
 }
 
 /* ---- 别名：剧本里直接写角色名 → @图片N --------------------------------

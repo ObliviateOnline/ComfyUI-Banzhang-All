@@ -1058,7 +1058,10 @@ class PromptBuilder {
        真实 cid；同时留一条可验证的控制台标记，刷新后跑一次就能确认新版已生效。 */
     try {
       const out = built && built.prompt && built.prompt.output;
-      const key = out && Object.keys(out).find((k) => out[k] && out[k].class_type === CAST);
+      const cidKey = castNode && castNode.id != null ? String(castNode.id) : "";
+      const key = out && ((cidKey && out[cidKey] && out[cidKey].class_type === CAST)
+        ? cidKey
+        : Object.keys(out).find((k) => out[k] && out[k].class_type === CAST));
       const entry = key && out[key];
       if (entry && typeof (entry.inputs || {}).h3_data === "string") {
         const h3 = JSON.parse(entry.inputs.h3_data);

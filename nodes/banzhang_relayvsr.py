@@ -10,6 +10,7 @@ import time
 import weakref
 from pathlib import Path
 
+import numpy as np
 import comfy.model_management as mm
 import comfy.utils
 import folder_paths
@@ -38,6 +39,7 @@ from .._relayvsr.checkpoints import inspect_bundle
 from .._relayvsr.runtime import RelayVSREngine
 from .._relayvsr.streaming import (
     CODECS,
+    iter_upscaled_chunks,
     open_image_source,
     open_video_source,
     reference_count,
@@ -193,12 +195,174 @@ def _图像转帧(图像):
 
 
 def _打开帧源(视频, 图像, 帧率, 编码器):
-    """两个入口只能二选一：视频带音轨且帧率取文件本身，图像是内存里的帧序列。"""
+    """两个入口只能二选一：视频带音轨且帧率取文件本身，图像按时间块惰性读取（兼容 Tensor 与 H3帧流）。"""
     if 视频 is not None:
         return open_video_source(_取视频对象(视频), 编码器)
     if 图像 is not None:
-        return open_image_source(_图像转帧(图像), 帧率)
+        return open_image_source(图像, 帧率)
     raise ValueError("RelayVSR：「视频」和「图像」至少接一个——整段视频接「视频」，帧序列接「图像」。")
+
+
+# 支持按帧流消费的下游视频合并节点：遇到它们时「图像超分」自动吐惰性帧流，
+# 彻底省掉整段 40GB float32 RAM，用户无需改工作流或拨开关。
+_流式下游类型 = frozenset({"VHS_VideoCombine", "banzhangVideoCombine"})
+
+
+def _下游支持帧流(prompt, node_id):
+    """仅当本节点有下游且全部直接下游都支持流式迭代/帧包协议时返回 True。"""
+    if not prompt or node_id is None:
+        return False
+    me = str(node_id)
+    found = False
+    try:
+        for nid, node in prompt.items():
+            if str(nid) == me or not isinstance(node, dict):
+                continue
+            for v in (node.get("inputs") or {}).values():
+                if isinstance(v, list) and len(v) == 2 and str(v[0]) == me and v[1] == 0:
+                    found = True
+                    if node.get("class_type") not in _流式下游类型:
+                        return False
+    except Exception:
+        return False
+    return found
+
+
+def _探知帧源尺寸(图像):
+    """返回 (总帧数, 源高, 源宽)，兼容标准 IMAGE Tensor 与 H3帧流。"""
+    if hasattr(图像, "批次"):
+        st = 图像.解() if hasattr(图像, "解") else 图像
+        return int(getattr(st, "帧数", 0)), int(getattr(st, "高", 0)), int(getattr(st, "宽", 0))
+    if isinstance(图像, torch.Tensor) and 图像.ndim >= 3:
+        if 图像.ndim == 4:
+            return int(图像.shape[0]), int(图像.shape[1]), int(图像.shape[2])
+        return 1, int(图像.shape[0]), int(图像.shape[1])
+    total = len(图像)
+    if total <= 0:
+        return 0, 0, 0
+    first = 图像[0]
+    if hasattr(first, "shape") and len(first.shape) == 3:
+        return total, int(first.shape[0]), int(first.shape[1])
+    return total, 0, 0
+
+
+class RelayVSRFrameStream:
+    """惰性流式超分帧对象：同时兼容 VHS_VideoCombine 与班长「🎥 视频合并」。
+
+    - 对接 VHS_VideoCombine：实现 __len__ / __getitem__(0) / __iter__，边按时间块超分边
+      逐帧产出单帧 float32 Tensor，用完即弃，彻底消除整段 40GB float32 RAM 与 SWAP 抖动。
+    - 对接班长「🎥 视频合并」：实现 解() / 批次(batch) / pull_all() 鸭子类型协议，
+      直接吐 uint8 帧批给 ffmpeg 管道，连单帧 float32 转换也省掉。
+    """
+
+    def __init__(self, 模型, 图像, 放大倍率, 时间块帧数, 空间块数, 总帧数, 源高, 源宽):
+        self._model = 模型
+        self._source = 图像
+        self._scale = int(放大倍率)
+        self._chunk_len = int(时间块帧数)
+        self._grid = int(空间块数)
+        self.帧数 = int(总帧数)
+        self.高 = int(源高) * self._scale
+        self.宽 = int(源宽) * self._scale
+        self._gen = None
+        self._prefetched = []
+        self._first_u8 = None
+
+    def __len__(self):
+        return self.帧数
+
+    def _ensure_gen(self):
+        if self._gen is None:
+            if self._source is None:
+                raise RuntimeError("RelayVSR 帧流已消费完毕，不能重复迭代；请重新运行节点。")
+            engine = self._model.取引擎()
+            reader = open_image_source(self._source, 24.0)
+            self._gen = iter_upscaled_chunks(
+                engine, reader, self._scale, self._chunk_len, _固定种子,
+                _固定时间重叠, self._grid, self._grid, _固定空间重叠,
+                mm.throw_exception_if_processing_interrupted,
+                show_progress=True,
+            )
+
+    def _iter_u8_frames(self):
+        try:
+            self._ensure_gen()
+            if self._prefetched:
+                buf = self._prefetched
+                self._prefetched = []
+                for idx in range(len(buf)):
+                    frame = buf[idx]
+                    buf[idx] = None
+                    yield frame
+            for ready, _ in self._gen:
+                for idx in range(len(ready)):
+                    frame = ready[idx]
+                    ready[idx] = None
+                    yield frame
+        finally:
+            if self._gen is not None:
+                self._gen.close()
+                self._gen = None
+            self._prefetched = []
+            self._source = None
+
+    def __getitem__(self, idx):
+        if idx == 0:
+            if self._first_u8 is None:
+                self._ensure_gen()
+                for ready, _ in self._gen:
+                    if ready:
+                        self._prefetched = ready
+                        self._first_u8 = ready[0]
+                        break
+                if self._first_u8 is None:
+                    raise IndexError("RelayVSR 帧流为空")
+            return torch.from_numpy(self._first_u8).float().div_(255.0)
+        return self.pull_all()[idx]
+
+    def __iter__(self):
+        for frame_u8 in self._iter_u8_frames():
+            yield torch.from_numpy(frame_u8).float().div_(255.0)
+
+    def 解(self):
+        """兼容班长「🎥 视频合并」帧流协议：保持惰性，不整段预解。"""
+        return self
+
+    def 批次(self, batch):
+        """按批产出 uint8 [n, 高, 宽, 3]，直写 ffmpeg 管道。"""
+        batch = max(1, int(batch))
+        buf = []
+        for frame_u8 in self._iter_u8_frames():
+            buf.append(frame_u8)
+            if len(buf) >= batch:
+                yield np.stack(buf, axis=0)
+                buf.clear()
+        if buf:
+            yield np.stack(buf, axis=0)
+            buf.clear()
+
+    def pull_all(self):
+        """兜底给必须整段持有的通路（如动图 GIF/WEBP）：预分配单份 Tensor 就地写入。"""
+        out = None
+        written = 0
+        for frame_u8 in self._iter_u8_frames():
+            if out is None:
+                h, w = frame_u8.shape[0], frame_u8.shape[1]
+                out = torch.empty((max(self.帧数, 1), h, w, 3), dtype=torch.float32)
+            if written >= out.shape[0]:
+                # 兜底防帧数估计偏小
+                extra = torch.empty((out.shape[0] * 2, out.shape[1], out.shape[2], 3), dtype=torch.float32)
+                extra[:written].copy_(out[:written])
+                out = extra
+            out[written].copy_(torch.from_numpy(frame_u8)).div_(255.0)
+            written += 1
+        if out is None:
+            return torch.empty((0, self.高, self.宽, 3), dtype=torch.float32)
+        return out[:written]
+
+    def _comfy_cache_tensors(self):
+        """惰性流不持有整段像素，不占 ComfyUI 内存缓存配额。"""
+        return []
 
 
 def _有下游消费(prompt, node_id):
@@ -399,7 +563,8 @@ class BanZhangRelayVSR:
                                "实测（int8 后端 + KVint8）：1080p 单帧 3×3 约 1.35G。\n"
                                "16G 以上显卡可调到「2×2」或「不分块」换速度。",
                 }),
-            }
+            },
+            "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"},
         }
 
     RETURN_TYPES = ("IMAGE",)
@@ -407,28 +572,48 @@ class BanZhangRelayVSR:
     FUNCTION = "超分"
     CATEGORY = _类别
 
-    def 超分(self, 模型, 图像, 放大倍率, 时间块帧数, 空间分块):
+    def 超分(self, 模型, 图像, 放大倍率, 时间块帧数, 空间分块, prompt=None, unique_id=None):
         _校验倍率(模型, 放大倍率)
-        engine = 模型.取引擎()
-        frames = _图像转帧(图像)
-        check = mm.throw_exception_if_processing_interrupted
         块数 = _空间分块[空间分块]
-        if 块数 > 1:
-            # 与流式节点共用同一套分块调度，不另写一份高度/融合逻辑。
-            height, width = frames[0].shape[-2:]
-            tiles_y = axis_tiles(height, 块数, _固定空间重叠, engine.geometry.wan_stride)
-            tiles_x = axis_tiles(width, 块数, _固定空间重叠, engine.geometry.wan_stride)
-            pixels = upscale_chunk(
-                engine, frames, 放大倍率, 时间块帧数, _固定种子,
-                tiles_y, tiles_x, axis_alphas(tiles_y, 放大倍率), axis_alphas(tiles_x, 放大倍率), check,
+        总帧数, 源高, 源宽 = _探知帧源尺寸(图像)
+        if 总帧数 > 1 and 源高 > 0 and 源宽 > 0 and _下游支持帧流(prompt, unique_id):
+            print(
+                f"🚀 [班长 RelayVSR] 检测到流式视频合并下游 → 自动启用零拷贝惰性帧流"
+                f"（{总帧数} 帧 {源宽 * 放大倍率}×{源高 * 放大倍率}，省去整段 float32 内存）"
             )
-        else:
-            pixels = list(engine.restore(frames, _固定种子, 放大倍率, 时间块帧数, check,
-                                         max_references=reference_count(len(frames), 时间块帧数)))
-        progress = comfy.utils.ProgressBar(len(pixels))
-        outputs = [torch.from_numpy(pixel).float().div(255.0) for pixel in pixels]
-        progress.update(len(outputs))
-        return (torch.stack(outputs),)
+            return (RelayVSRFrameStream(模型, 图像, 放大倍率, 时间块帧数, 块数, 总帧数, 源高, 源宽),)
+
+        # 普通下游或单帧：仍按时间块 + 镜头硬切流式跑（KV 显存砍半），预分配单份 Tensor 就地写入
+        # （避免 pixels + outputs + torch.stack 三份拷贝同时驻留内存）。
+        engine = 模型.取引擎()
+        reader = open_image_source(图像, 24.0)
+        chunks = iter_upscaled_chunks(
+            engine, reader, 放大倍率, 时间块帧数, _固定种子,
+            _固定时间重叠, 块数, 块数, _固定空间重叠,
+            mm.throw_exception_if_processing_interrupted,
+            show_progress=True,
+        )
+        out = None
+        written = 0
+        try:
+            for ready, _ in chunks:
+                for idx in range(len(ready)):
+                    pixel = ready[idx]
+                    ready[idx] = None
+                    if out is None:
+                        h, w = pixel.shape[0], pixel.shape[1]
+                        out = torch.empty((max(总帧数, 1), h, w, 3), dtype=torch.float32)
+                    if written >= out.shape[0]:
+                        extra = torch.empty((out.shape[0] * 2, out.shape[1], out.shape[2], 3), dtype=torch.float32)
+                        extra[:written].copy_(out[:written])
+                        out = extra
+                    out[written].copy_(torch.from_numpy(pixel)).div_(255.0)
+                    written += 1
+        finally:
+            chunks.close()
+        if out is None:
+            return (torch.empty((0, max(1, 源高 * 放大倍率), max(1, 源宽 * 放大倍率), 3), dtype=torch.float32),)
+        return (out[:written],)
 
 
 # 流式节点的固定项：这些参数调了收益极小，集中固定在这里，节点上不再暴露。
@@ -436,7 +621,7 @@ _固定输出宽度 = 0          # 0 = 源宽 × 放大倍率
 _固定时间重叠 = 4          # stream_upscale 里会夹到「时间块帧数 - 1」
 _固定空间重叠 = 64         # 64 是 wan_stride(16) 的整数倍，接缝融合够用
 _固定CRF = 18.0
-_编码预设 = "medium"       # PRESETS 里的「中等」
+_编码预设 = "fast"         # 4K 下较 medium 编码快 1.6~2 倍，避免编码线程反压拖慢 GPU
 _固定种子 = 0              # 只影响参考帧初始噪声；固定值保证同一视频两次输出一致
 
 # 空间分块档位：列 = 行 = 档位。分块是唯一真正降显存的开关，合并成一个下拉。
