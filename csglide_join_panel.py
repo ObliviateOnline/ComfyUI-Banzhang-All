@@ -24,6 +24,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 
 import numpy as np
@@ -340,7 +341,33 @@ def _stream_sig(probe: str, path: str):
         return None
 
 
-def concat_play_films(jobs, out_path: str):
+def _run_join_ffmpeg(cmd, timeout, on_frames):
+    kwargs = {"creationflags": 0x08000000} if os.name == "nt" else {}
+    if on_frames is None:
+        subprocess.run(cmd, check=True, timeout=timeout, **kwargs)
+        return
+    cmd = [cmd[0], "-progress", "pipe:1", "-nostats", *cmd[1:]]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, **kwargs) as proc:
+        def read_progress():
+            for line in proc.stdout:
+                key, _, value = line.strip().partition("=")
+                if key == "frame" and value.strip().isdigit():
+                    on_frames(int(value))
+
+        reader = threading.Thread(target=read_progress, name="h3-ffmpeg-progress")
+        reader.start()
+        try:
+            code = proc.wait(timeout=timeout)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            reader.join()
+        if code:
+            raise subprocess.CalledProcessError(code, cmd)
+
+
+def concat_play_films(jobs, out_path: str, *, on_frames=None):
     """把各段的「本段净长」用 ffmpeg concat **流复制**拼成一条 —— 不重编码。
 
     jobs：``[(src, fps, trim), ...]``，trim = 本段新画面在 src 里的位置
@@ -411,8 +438,7 @@ def concat_play_films(jobs, out_path: str):
         cmd = [exe, "-y", "-hide_banner", "-loglevel", "error",
                "-f", "concat", "-safe", "0", "-i", lst,
                "-c", "copy", "-movflags", "+faststart", "-f", "mp4", tmp]
-        kwargs = {"creationflags": 0x08000000} if os.name == "nt" else {}
-        subprocess.run(cmd, check=True, timeout=900, **kwargs)
+        _run_join_ffmpeg(cmd, 900, on_frames)
         # 目标被播放器 / 缩略图 / 杀毒打开时 os.replace 会 WinError 32 ——
         # 那是"被占用"，不是"写坏了"，退避重试几次，别让整条导出白跑。
         for _i in range(4):
@@ -458,7 +484,8 @@ SEAM_BLEND_FRAMES = 4
 SEAM_BLEND_WEIGHT = 0.6
 
 
-def concat_preview_fast(jobs, out_path: str, seam_frames: int = SEAM_BLEND_FRAMES):
+def concat_preview_fast(jobs, out_path: str, seam_frames: int = SEAM_BLEND_FRAMES,
+                        *, on_frames=None):
     """整片预览 / 保存成片共用的拼接：一条 ffmpeg、filter_complex 逐段 trim +
     concat，全程只重编码一次（替代 N 段各跑一次 x264 + N 次 ffprobe/计数）。
 
@@ -551,9 +578,8 @@ def concat_preview_fast(jobs, out_path: str, seam_frames: int = SEAM_BLEND_FRAME
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "17",
             "-pix_fmt", "yuv420p", "-movflags", "+faststart",
             "-f", "mp4", out_path]
-    kwargs = {"creationflags": 0x08000000} if os.name == "nt" else {}
     try:
-        subprocess.run(cmd, check=True, timeout=300, **kwargs)
+        _run_join_ffmpeg(cmd, 300, on_frames)
     except Exception as exc:
         return {"ok": False, "why": "fast_failed", "detail": repr(exc)}
     frames = _count_frames(out_path)

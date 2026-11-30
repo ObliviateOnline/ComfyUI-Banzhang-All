@@ -27,6 +27,10 @@
 
 import { rackNodeOf, deskNodeOf } from "./bz_rack.js";
 
+// 模块重载时，已有的队列入口和新的批跑循环仍共享渲染锁与提交标记。
+const renderStateKey = Symbol.for("banzhang.projectStore.renderState");
+const renderState = globalThis[renderStateKey] ??= { nodes: new Set(), batchPrompts: new WeakSet() };
+
 const clone = (x) => (x == null ? x : JSON.parse(JSON.stringify(x)));
 
 function emptySlots() {
@@ -82,9 +86,8 @@ class ProjectStore {
     /* 全局渲染锁（1-A）：连续生成期间，画布上**所有**导演台节点的 hydrate /
        self-heal / 热接管一律冻结，不只有 beginRender 传入的那一个节点 ——
        否则画布上还挂着别的导演台，它的 3s 巡检照样用后端旧值回灌、抢主线程。 */
-    this._globalRender = 0;
-    this._renderNodes = new Set();
-    this._batchPrompts = new WeakSet();
+    this._renderNodes = renderState.nodes;
+    this._batchPrompts = renderState.batchPrompts;
     this._deliveryPrompts = new WeakSet();
   }
   phaseOf(castNode) {
@@ -97,26 +100,21 @@ class ProjectStore {
   beginRender(castNode) {
     if (this._renderNodes.has(castNode)) return;
     this._phase.set(castNode, "rendering");
-    this._globalRender += 1;
     this._renderNodes.add(castNode);
   }
   endRender(castNode) {
     this._phase.set(castNode, "editing");
-    if (this._renderNodes.delete(castNode)) {
-      this._globalRender = Math.max(0, this._globalRender - 1);
-    }
+    this._renderNodes.delete(castNode);
   }
   /* 全局渲染锁是否生效（任何节点在渲染 = 全画布冻结自愈回灌）。 */
   isGloballyRendering() {
-    return this._globalRender > 0;
+    return this._renderNodes.size > 0;
   }
   markBatchPrompt(prompt) { this._batchPrompts.add(prompt); }
   markDeliveryPrompt(prompt) { this._deliveryPrompts.add(prompt); }
   takeDeliveryPrompt(prompt) { return this._deliveryPrompts.delete(prompt); }
   takeBatchPrompt(prompt) {
-    const marked = this._batchPrompts.has(prompt);
-    if (marked) this._batchPrompts.delete(prompt);
-    return marked;
+    return this._batchPrompts.delete(prompt);
   }
   /* 是否允许"后端→前端"自动灌入：仅 boot 态。显式重建/切工程走 force=true。 */
   canPullFromBackend(castNode) {

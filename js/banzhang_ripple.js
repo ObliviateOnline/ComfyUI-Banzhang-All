@@ -4,7 +4,7 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import {
-    DURATION_PRESETS, FPS, H3_MIN_FRAMES, MAX_TOTAL_FRAMES, SLOT_GUTTER, THUMB, WAVE_BUCKETS,
+    FPS, H3_MIN_FRAMES, MAX_TOTAL_FRAMES, SLOT_GUTTER, THUMB, WAVE_BUCKETS,
     clampView, cropForAspect, dragCrop, durationFrames, fitWindow, gridFrames, gridIndexAt, hitTest,
     makeLayout, outputGeometry, parseCrop, resizeWindow, seekTime, thumbCountFor, timecode,
     tickStep, viewForZoom, waveBands, zoomFactor,
@@ -44,6 +44,7 @@ const GRID_STEP = 17;                 // H3 网格一格 = 17 帧（17n+5）
 const CROP_LABELS = { Original: "原始比例", "16:9": "16:9", "9:16": "9:16", "1:1": "1:1", Custom: "自定义" };
 const SETTINGS = ["duration", "megapixels", "crop", "allow_upscale", "resize_method", "output_width", "output_height"];
 const SAVED = ["window_start", ...SETTINGS];
+const AUTO_FRAMING = "wn_auto_framing";
 const W_KEY = "wn_width";             // 宽度是唯一记忆的真值，高度永远推导
 const V_KEY = "wn_view";              // 缩放视图 [start, frames]
 const MIN_W = 340;
@@ -106,6 +107,15 @@ function el(tag, attrs = {}, ...children) {
 }
 
 function installRipple(node) {
+    node.properties ??= {};
+    node.properties[AUTO_FRAMING] = true;
+    for (const name of ["uint8_stream", "resize_method"]) {
+        const widget = widgetOf(node, name);
+        if (widget) {
+            hideWidget(widget);
+            widget.serializeValue = () => node.properties[AUTO_FRAMING] ? undefined : widget.value;
+        }
+    }
     const state = {
         info: null, video: "", request: 0, player: null, playing: false, pendingSeek: null,
         thumbs: null, thumbsToken: "", thumbRequest: 0, thumbObjectUrl: "",
@@ -141,12 +151,25 @@ function installRipple(node) {
     // ── 选区：intent（用户要的）与 effective（放得下的）分开，别互相污染 ──
     function base() {
         const available = state.info && !state.info.error ? gridFrames(state.info.duration, state.info.first_time) : 0;
-        const requested = Math.min(MAX_TOTAL_FRAMES, durationFrames(widgetOf(node, "duration")?.value));
-        const intent = Math.max(0, Number(widgetOf(node, "window_start")?.value) || 0);
-        const fitted = available ? fitWindow(available, intent, requested) : { start: intent, length: requested, short: !available };
+        const duration = widgetOf(node, "duration")?.value;
+        const whole = duration === 0;
+        const links = node.outputs?.[1]?.links || [];
+        const slicerOnly = whole && links.length > 0 && !(node.outputs?.[0]?.links?.length)
+            && links.every((id) => {
+                const link = node.graph?.getLink?.(id) ?? node.graph?.links?.[id];
+                return node.graph?.getNodeById?.(link?.target_id)?.comfyClass === "BanZhang_ShotSlicer";
+            });
+        const end = Math.min(MAX_TOTAL_FRAMES, available);
+        const requested = whole
+            ? (slicerOnly ? available : Math.max(H3_MIN_FRAMES, H3_MIN_FRAMES + GRID_STEP * Math.floor((end - H3_MIN_FRAMES) / GRID_STEP)))
+            : Math.min(MAX_TOTAL_FRAMES, durationFrames(duration));
+        const intent = whole ? 0 : Math.max(0, Number(widgetOf(node, "window_start")?.value) || 0);
+        const fitted = slicerOnly && available >= H3_MIN_FRAMES
+            ? { start: 0, length: available, short: false }
+            : available ? fitWindow(available, intent, requested) : { start: intent, length: requested, short: !available };
         const live = state.dragPreview;
         return {
-            available, requested, intent,
+            available, requested, intent, whole,
             start: live ? live.start : fitted.start,
             length: live ? live.length : fitted.length,
             fitted, short: Boolean(fitted.short),
@@ -173,6 +196,7 @@ function installRipple(node) {
     function commitMove(start) {
         const now = base();
         state.dragPreview = null;
+        if (now.whole) { syncPreviewFrame(); requestRender(); return; }
         setValue(node, "window_start", clamp(Math.round(start), 0, Math.max(0, now.available - H3_MIN_FRAMES)));
         remember(node); syncPreviewFrame(); requestRender(); node.setDirtyCanvas?.(true, true);
     }
@@ -195,16 +219,6 @@ function installRipple(node) {
     function scrubTo(frame) {
         state.playhead = Math.max(0, Math.round(frame));
         showFrame(state.playhead);
-    }
-
-    function changeDuration(seconds) {
-        if (!(Number(seconds) > 0)) return;
-        const now = base();
-        const frames = Math.min(MAX_TOTAL_FRAMES, durationFrames(seconds));
-        setValue(node, "duration", frames / FPS);
-        const fitted = now.available ? fitWindow(now.available, now.start, frames) : { start: now.start, length: frames };
-        setValue(node, "window_start", fitted.start);
-        remember(node); requestRender(); node.setDirtyCanvas?.(true, true);
     }
 
     function changeSetting(name, value) {
@@ -740,6 +754,15 @@ function installRipple(node) {
         return el("div", { class: "ripple-summary" },
             el("div", { class: "ripple-summary-time" },
                 el("strong", {}, (now.length / FPS).toFixed(2)), el("span", {}, "秒"),
+                now.available >= H3_MIN_FRAMES ? el("button", {
+                    type: "button", class: "ripple-btn", "data-ripple-focus": "full-range",
+                    onclick: () => {
+                        state.dragPreview = null;
+                        setValue(node, "duration", 0);
+                        setValue(node, "window_start", 0);
+                        remember(node); syncPreviewFrame(); requestRender(); node.setDirtyCanvas?.(true, true);
+                    },
+                }, "全片") : null,
                 shortened ? chip("已自动缩短", " is-warn") : null),
             el("div", { class: "ripple-chips" },
                 chip(`${now.length} 帧`), chip(`${FPS} fps`),
@@ -780,12 +803,15 @@ function installRipple(node) {
 
     function sizingControls(now, canvas) {
         const value = Number(widgetOf(node, "megapixels")?.value) || 0.25;
+        const outputWidth = Number(widgetOf(node, "output_width")?.value) || 0;
+        const outputHeight = Number(widgetOf(node, "output_height")?.value) || 0;
         const srcRect = canvas?.source_rect;
         const srcW = srcRect ? srcRect[2] : (state.info?.width || 0);
         const srcH = srcRect ? srcRect[3] : (state.info?.height || 0);
         const sourceMP = srcW && srcH ? Math.max(0.01, Number(((srcW * srcH) / 1_000_000).toFixed(4))) : 0;
         const isSource = Boolean(sourceMP && Math.abs(value - sourceMP) < 0.002 && ![0.25, 0.5, 1].includes(value));
-        const preset = [0.25, 0.5, 1].includes(value) ? String(value) : (isSource ? "source" : "custom");
+        const preset = outputWidth && outputHeight ? "custom"
+            : [0.25, 0.5, 1].includes(value) ? String(value) : (isSource ? "source" : "custom");
         const size = field("输出分辨率", segmented("size",
             [["0.25", "0.25 MP"], ["0.5", "0.5 MP"], ["1", "1 MP"], ["source", "原始尺寸"], ["custom", "自定义"]],
             state.customMP ? "custom" : preset, (picked) => {
@@ -795,11 +821,33 @@ function installRipple(node) {
                     if (sourceMP > 0) changeSetting("megapixels", sourceMP);
                 } else { state.customMP = false; changeSetting("megapixels", Number(picked)); }
             }, "输出分辨率"));
-        if (state.customMP || preset === "custom") size.append(el("div", { class: "ripple-number" },
-            el("input", { type: "number", min: "0.01", step: "0.05", value,
-                "aria-label": "自定义百万像素", "data-ripple-focus": "megapixels", onchange: (event) => {
-                    const next = Number(event.target.value); if (next > 0) changeSetting("megapixels", next);
-                } }), el("span", { class: "ripple-unit" }, "MP")));
+        if (state.customMP || preset === "custom") {
+            const customSize = el("input", {
+                type: "text", value: outputWidth && outputHeight ? `${outputWidth}×${outputHeight}` : `${value} MP`,
+                "aria-label": "自定义输出尺寸", "data-ripple-focus": "custom-size",
+                placeholder: "0.65 MP 或 640×960",
+                onchange: (event) => {
+                    const raw = event.target.value.trim();
+                    const bounds = /^(\d+)\s*[x×*]\s*(\d+)$/i.exec(raw);
+                    const area = /^((?:\d+(?:\.\d+)?|\.\d+))\s*(?:mp)?$/i.exec(raw);
+                    if (bounds && bounds.slice(1).every((part) => Number(part) > 0 && Number(part) <= 16384)) {
+                        setValue(node, "output_width", Number(bounds[1]));
+                        changeSetting("output_height", Number(bounds[2]));
+                    } else if (area && Number(area[1]) >= 0.001 && Number(area[1]) <= 268.435456) {
+                        changeSetting("megapixels", Number(area[1]));
+                    } else {
+                        event.target.setCustomValidity("填写 0.65 MP 或 640×960 这样的尺寸。");
+                        event.target.reportValidity();
+                    }
+                },
+                oninput: (event) => event.target.setCustomValidity(""),
+            });
+            customSize.addEventListener("keydown", (event) => {
+                event.stopPropagation();
+                if (event.key === "Enter") customSize.blur();
+            });
+            size.append(el("div", { class: "ripple-number" }, customSize));
+        }
         const cropped = Boolean(widgetOf(node, "crop")?.value);
         const framing = field("原片裁剪", segmented("framing", [["original", "原始画面"], ["crop", "手动裁剪"]],
             cropped ? "crop" : "original", (picked) => {
@@ -1524,8 +1572,10 @@ app.registerExtension({
                 return result;
             };
             const onConfigure = nodeType.prototype.onConfigure;
-            nodeType.prototype.onConfigure = function () {
+            nodeType.prototype.onConfigure = function (info) {
                 const result = onConfigure?.apply(this, arguments);
+                this.properties ??= {};
+                this.properties[AUTO_FRAMING] = info?.properties?.[AUTO_FRAMING] === true;
                 restore(this);
                 // 宽度纠正只在 configure() 里走一次 setSize，由 onResize 兜住后续任何
                 // 覆盖（Vue 默认布局 / 折叠 / Alt 复制）—— 不再加 rAF / 超时兜底，
@@ -1533,13 +1583,59 @@ app.registerExtension({
                 setTimeout(() => { restore(this); this.wnRipple?.configure(); this.setDirtyCanvas?.(true, true); }, 0);
                 return result;
             };
-        } else if (nodeData.name === "BZ_RippleApply") {
+        } else if (["BZ_RippleApply", "BanZhang_ShotSlicer", "BanZhang_ShotMerger"].includes(nodeData.name)) {
             const onNodeCreated = nodeType.prototype.onNodeCreated;
             nodeType.prototype.onNodeCreated = function () {
                 const result = onNodeCreated?.apply(this, arguments);
+                if (nodeData.name === "BanZhang_ShotSlicer") {
+                    const mode = widgetOf(this, "✂️ 拆分模式");
+                    const duration = widgetOf(this, "⏱️ 单段上限(秒)");
+                    if (duration) duration.label = "单段时长上限（秒，0 自动）";
+                    if (mode) {
+                        const stored = ["按镜头自动拆分(推荐)", "仅按固定时长拆分"];
+                        const display = ["自动识别镜头", "一镜到底"];
+                        const normalize = () => {
+                            const index = stored.indexOf(mode.value);
+                            if (index >= 0) mode.value = display[index];
+                        };
+                        mode.label = "视频类型";
+                        mode.options.values = display;
+                        mode.serializeValue = () => stored[display.indexOf(mode.value)] ?? mode.value;
+                        const configure = this.onConfigure;
+                        this.onConfigure = function () {
+                            const out = configure?.apply(this, arguments);
+                            normalize();
+                            return out;
+                        };
+                        normalize();
+                    }
+                    for (const w of this.widgets || []) if (w !== mode && w !== duration) hideWidget(w);
+                } else if (nodeData.name === "BanZhang_ShotMerger") {
+                    for (const w of this.widgets || []) hideWidget(w);
+                }
                 installMessages(this);
                 return result;
             };
+            if (nodeData.name === "BanZhang_ShotSlicer") {
+                const extraMenu = nodeType.prototype.getExtraMenuOptions;
+                nodeType.prototype.getExtraMenuOptions = function (_, items) {
+                    const result = extraMenu?.apply(this, arguments);
+                    const index = widgetOf(this, "🎯 当前段落");
+                    if (index) items.push({ content: "指定段落", callback: () => {
+                        const value = Number(window.prompt("输入从 1 开始的段号", index.value));
+                        if (Number.isInteger(value) && value >= 1 && value <= 999) {
+                            setValue(this, index.name, value);
+                            this.setDirtyCanvas?.(true, true);
+                        }
+                    } });
+                    if (index && widgetOf(this, "🏷️ 任务批次名")) items.push({ content: "从第 1 段开启新任务", callback: () => {
+                        setValue(this, index.name, 1);
+                        setValue(this, "🏷️ 任务批次名", crypto.randomUUID());
+                        this.setDirtyCanvas?.(true, true);
+                    } });
+                    return result;
+                };
+            }
         }
     },
 });

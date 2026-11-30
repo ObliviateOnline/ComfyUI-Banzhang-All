@@ -257,6 +257,7 @@ function buildUI(node) {
       /* 内置逐帧预览：热重建 rebuildCastUI 会先 destroy 再 buildUI，
          不注销会重复订阅；Blob URL 也要一并回收。 */
       if (ui.onH3Preview) api.removeEventListener("minimax_h3_preview_override", ui.onH3Preview);
+      if (ui.onH3Stats) api.removeEventListener("minimax_h3_preview_stats", ui.onH3Stats);
       try { ui.clearLive?.(); } catch { /* 已清理 */ }
       /* 渲染浮层 20261013 起挂在 document.body 上，不随节点 DOM 一起消失，
          节点删除/重建时必须在这里显式摘掉，否则会残留一张死遮罩。 */
@@ -290,6 +291,21 @@ function buildUI(node) {
   return ui;
 }
 
+/* configure 用存档端口覆盖节点定义。补回旧工作流没有保存的整片潜空间口；
+   1128 存档里该位置也可能是多存的一份未接线「下游视频」。 */
+function restoreCastWholeLatentOutput(info, nodeData) {
+  const index = 13;
+  const name = "whole_film_latent";
+  const definedName = nodeData.output_name?.[index] ?? nodeData.outputs?.[index]?.name;
+  if (definedName !== name || !Array.isArray(info?.outputs)) return info;
+  const old = info.outputs[index];
+  const unusedDuplicate = old?.name === "下游视频" && old.type === "VIDEO" && !old.links?.length;
+  if (info.outputs.length !== index && !unusedDuplicate) return info;
+  const outputs = [...info.outputs];
+  outputs[index] = { name, type: "LATENT", links: null };
+  return { ...info, outputs };
+}
+
 /* 端口中文标签（模块级，供多个生命周期钩子复用）。
  * 为什么不能只在 onNodeCreated 钉一次：从已存工作流恢复时，configure() 会按
  * 节点定义/存档重建 slot 对象，新对象不带我们钉过的 label，端口就回退成裸
@@ -318,6 +334,7 @@ function pinCastPortLabels(node) {
     else if (key === "帧数") slot.label = "总帧数";
     /* 整片（VIDEO）成品口：直连视频合并节点的「🎬 视频文件」。 */
     else if (key === "整片" || key === "wholefilm" || key === "whole_film") slot.label = "🎬 整片";
+    else if (key === "wholefilmlatent" || key === "整片潜空间") slot.label = "🧬 整片潜空间";
     /* 本段读档口（P1b）：按固定阶段取本段已写好的续拍档，供编排器接下游。 */
     else if (key === "本段一采潜空间") slot.label = "📥 本段一采潜空间";
     else if (key === "本段二采潜空间") slot.label = "📥 本段二采潜空间";
@@ -326,9 +343,9 @@ function pinCastPortLabels(node) {
   };
   for (const inp of node.inputs || []) pin(inp);
   for (const out of node.outputs || []) pin(out);
-  /* 20261118 用户定：隐藏 9–13 号输出口（本段一采/二采潜空间、本段二采视频、
+  /* 20261118 用户定：隐藏下标 8–12 的读档口（本段一采/二采潜空间、本段二采视频、
      下游潜空间/下游视频）——平时悬空、提交时编排器/推送自动接线，留一排空口
-     影响美观。**整片潜空间(7)/整片(8) 保留显示**（用户明确要求）。
+     影响美观。整片（7）和整片潜空间（13）保留显示。
      **只隐藏显示，不删后端 RETURN_TYPES 序号**：CAST_PORT_BASE / 收片判据 /
      编排器 / 模板 / 钉名全都按序号引用，删后端会整组崩。
      根因实测（真机浏览器截图验证）：端口清单来自后端节点定义，但**画在
@@ -341,8 +358,23 @@ function pinCastPortLabels(node) {
      实测 slot 底边），面板紧跟可见口下沿，空白消失；高度仍是推导值、configure
      重算，不手算固定像素补偿。 */
   const slotH = (typeof LiteGraph !== "undefined" && LiteGraph.NODE_SLOT_HEIGHT) || 20;
-  (node.outputs || []).forEach((out, i) => {
-    if (i >= 8 && out) { out.hidden = true; out.draw = function () {}; }
+  const outputs = node.outputs || [];
+  const wholeLatent = outputs[13];
+  outputs.forEach((out, i) => {
+    if (i < 8 || i > 12 || !out) return;
+    out.hidden = true;
+    out.draw = function () {};
+    if (wholeLatent?.type === "LATENT" && !Object.getOwnPropertyDescriptor(out, "pos")?.get) {
+      // 有 pos 的口不进入 LiteGraph 默认行。隐藏口留在可见口下方，免得抢到连线点击。
+      Object.defineProperty(out, "pos", {
+        configurable: true,
+        enumerable: false,
+        get: () => [
+          node.size[0] + 1 - slotH * 0.5,
+          (i + 1 + 0.7) * slotH + (node.constructor.slot_start_y || 0),
+        ],
+      });
+    }
   });
   const visibleRows = Math.max(
     (node.outputs || []).filter((o) => !o.hidden).length,
@@ -372,10 +404,9 @@ function refitCastHeight(node) {
   node.setSize([node.size[0], h]);
 }
 
-/* 按节点 id 注入/更新一段 CSS，隐藏该导演台 7–13 号输出口行。
-   输出口行（或行内圆点）带 data-slot-key="…-out-序号"，直接按后缀匹配隐藏。
-   不用 :has() 往父级藏——怕误伤整列输出口把 0–6 也藏掉。数据层 slot/连线原样
-   保留，自动接线与正常跑图不受影响。 */
+/* 按节点 id 注入/更新一段 CSS，隐藏该导演台下标 8–12 的读档口行。
+   Vue 把 data-slot-key 放在连接点上；按输出行类限定 :has()，收起整个读档口行。
+   有的版本把键直接挂在行上，也按原来的键选择器隐藏。 */
 const _bzHideStyleMap = new Map();
 function hideCastAutoPortsDOM(node) {
   if (typeof document === "undefined") return;
@@ -389,8 +420,10 @@ function hideCastAutoPortsDOM(node) {
     _bzHideStyleMap.set(id, st);
   }
   const sels = [];
+  const root = `[data-node-id="${id}"]`;
   for (let i = 8; i <= 12; i++) {
-    sels.push(`[data-node-id="${id}"] [data-slot-key$="-out-${i}"]`);
+    const slot = `[data-slot-key$="-out-${i}"]`;
+    sels.push(`${root} ${slot}`, `${root} .lg-slot--output:has(${slot})`);
   }
   st.textContent = sels.join(",") + "{display:none!important}";
 }
@@ -431,6 +464,12 @@ app.registerExtension({
     const origSerialize = nodeType.prototype.serialize;
     nodeType.prototype.serialize = function () {
       const d = origSerialize.apply(this, arguments);
+      for (let i = 8; i <= 12; i++) {
+        const slot = this.outputs?.[i];
+        if (slot?.hidden && Object.getOwnPropertyDescriptor(slot, "pos")?.get && d?.outputs?.[i]) {
+          delete d.outputs[i].pos;
+        }
+      }
       const p = d && d.properties && d.properties.gcast_project;
       if (p && Array.isArray(p.shots)) {
         d.properties = {
@@ -606,6 +645,10 @@ app.registerExtension({
       return true;
     };
 
+    const configure = nodeType.prototype.configure;
+    nodeType.prototype.configure = function (info) {
+      return configure.call(this, restoreCastWholeLatentOutput(info, nodeData));
+    };
     const onConfigure = nodeType.prototype.onConfigure;
     nodeType.prototype.onConfigure = function (info) {
       const r = onConfigure?.apply(this, arguments);

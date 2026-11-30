@@ -83,13 +83,16 @@ export const CSS = `
 .gcast-monitor.is-float { min-height: 0; }
 .gcast-monitor .bzfilm { height: 100%; }
 
-/* 采样参数：叠在取景器底部右侧的一行小字，绝对定位、不占布局；未采样时隐藏。 */
+/* 采样数据叠在取景器右下角，窄面板按指标换行。 */
 .gcast-stats { position:absolute; right:10px; bottom:9px; z-index:7;
+  max-width:calc(100% - 20px); box-sizing:border-box;
   padding:3px 8px; border-radius:6px; background:#0000008c;
   color:#e3e3e3; font-family:ui-monospace,Consolas,monospace;
-  font-size:11px; line-height:1.35; white-space:nowrap;
+  font-size:11px; line-height:1.35; gap:2px 10px;
+  flex-wrap:wrap; justify-content:flex-end;
   pointer-events:none; display:none; }
-.gcast-stats.is-on { display:block; }
+.gcast-stats.is-on { display:flex; }
+.gcast-stats > span { white-space:nowrap; }
 
 /* v7 式双栏：监视器在左占满余宽，设置卡（.gcast-row）在右定宽竖排。
    监视器收起/拖出后高度变了，行内按 align-items:stretch 自然对齐。 */
@@ -124,7 +127,8 @@ export const CSS = `
   font-size:11px; color:var(--h3-dim); white-space:nowrap; overflow:hidden; }
 .gcast-lanes-hd .t { color:var(--h3-txt); font-weight:500; flex:none; }
 .gcast-lanes-hd .mono { font-family:ui-monospace,Consolas,monospace; font-size:10.5px; }
-.gcast-lanes-hd .tools { display:flex; gap:4px; flex:0 0 auto; margin-left:auto; }
+.gcast-lanes-hd .tools { display:flex; flex-wrap:wrap; justify-content:flex-end;
+  max-width:100%; gap:4px; flex:0 0 auto; margin-left:auto; }
 /* 触控目标：原来 17×15px 在窄屏上几乎点不准，抬到 24×22（HIG 建议的最小可点
    区域）。缩放/适配这三个按钮此前随工程条一起撤下，入口没了 —— 挂回这条轴上。 */
 .gcast-lanes-hd .tools button { all:unset; pointer-events:auto; cursor:pointer;
@@ -195,6 +199,18 @@ export const CSS = `
 .gcast-lanes-hd .tools .gcast-s3mode-seg button.gcast-s3mode-btn { min-width:66px; }
 .gcast-lanes-hd .tools button.gcast-export-btn {
   display:inline-flex; align-items:center; gap:5px; }
+.gcast-lanes-hd .tools button.gcast-export-btn[data-export-progress] {
+  min-width:66px; justify-content:center; white-space:nowrap; font-variant-numeric:tabular-nums;
+  opacity:1; cursor:wait; color:var(--h3-txt); border-color:var(--h3-accent);
+  background:linear-gradient(to right, var(--h3-accent-dim) var(--gcast-export-progress,0%),
+    var(--h3-well) var(--gcast-export-progress,0%)); }
+.gcast-lanes-hd .tools button.gcast-export-btn[data-export-progress="indeterminate"] {
+  background:linear-gradient(90deg,var(--h3-well) 25%,var(--h3-accent-dim) 50%,var(--h3-well) 75%);
+  background-size:200% 100%; animation:gcast-export-progress 1.4s linear infinite; }
+@keyframes gcast-export-progress { from { background-position:100% 0; } to { background-position:-100% 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .gcast-lanes-hd .tools button.gcast-export-btn[data-export-progress="indeterminate"] { animation:none; }
+}
 /* （导出按钮"未就绪"小黄点徽标样式已于 20261012 应要求移除。） */
 /* （手势提示样式已删，20261010：那行说明框整个撤了。） */
 

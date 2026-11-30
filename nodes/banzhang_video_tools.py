@@ -689,7 +689,7 @@ def _build_encode_candidates(fmt_str, w_ext, h_ext, n_frames, ext, fps=24.0):
 # 在中文 Windows 上给中文，两边特征都要认，否则漏判就退化成跑满五档。
 _不可写错误特征 = (
     "Permission denied", "No space left", "Read-only file system",
-    "Error opening output", "拒绝访问", "磁盘空间不足", "只读",
+    "拒绝访问", "磁盘空间不足", "只读",
 )
 # OSError.errno：无权限 / 不允许 / 无空间 / 只读文件系统（不引 errno 模块）
 _不可写_errno = (1, 13, 28, 30)
@@ -701,8 +701,10 @@ def _帧转u8(frame):
     之前各路径各写一套 `(x*255).astype(uint8)`：超出 0..1 的值回绕成噪点，
     RGBA / 灰度图通道数不是 3 会让 rgb24 管道字节数对不上。
     """
-    x = frame.detach().float().clamp(0, 1).mul(255).round().to(torch.uint8).cpu().numpy()
-    return np.ascontiguousarray(_规整通道np(x))
+    pixels = frame.detach()
+    if pixels.dtype != torch.uint8:
+        pixels = pixels.float().clamp(0, 1).mul(255).round().to(torch.uint8)
+    return np.ascontiguousarray(_规整通道np(pixels.cpu().numpy()))
 
 
 def _规整通道np(x):
@@ -757,6 +759,8 @@ def _ffmpeg_encode_frames(images, n_frames, w_ext, h_ext, fps, out_path, candida
 
     for idx, (label, vargs) in enumerate(candidates):
         proc = None
+        batches = None
+        reading_frames = False
         # 降级到新档位时把进度条归零重爬：否则第一档跑到 60% 失败，
         # 后面几档不更新进度，界面会一直停在 60% 直到突然完成
         if pbar is not None:
@@ -786,19 +790,27 @@ def _ffmpeg_encode_frames(images, n_frames, w_ext, h_ext, fps, out_path, candida
                     except Exception:
                         pass
                 if 帧流 is not None:
-                    # 帧在解码节点里就已解好并存成 uint8，这里只剩写盘 ——
-                    # 所以本节点的耗时回到「纯编码」，且编码档位降级重试可以整段重放，
-                    # 不必重新解码（旧实现是惰性生成器，第二次消费拿不到帧）。
-                    for arr in 帧流.批次(batch):
-                        proc.stdin.write(np.ascontiguousarray(arr[:, :h_ext, :w_ext]).tobytes())
+                    # 每个编码档位独立读取帧流。解码错误直接上报，编码器错误才降级。
+                    reading_frames = True
+                    batches = iter(帧流.批次(batch))
+                    while True:
+                        reading_frames = True
+                        try:
+                            arr = next(batches)
+                        except StopIteration:
+                            break
+                        reading_frames = False
+                        rgb = np.ascontiguousarray(arr[:, :h_ext, :w_ext])
+                        proc.stdin.write(memoryview(rgb).cast("B"))
                         if pbar is not None:
-                            pbar.update(int(arr.shape[0]))
+                            pbar.update(len(arr))
+                    reading_frames = False
                 else:
                     for s in range(0, n_frames, batch):
                         e = min(s + batch, n_frames)
                         chunk = images[s:e, :h_ext, :w_ext]
                         try:
-                            u8 = chunk.mul(255).round_().clamp_(0, 255).to(torch.uint8)
+                            u8 = chunk if chunk.dtype == torch.uint8 else chunk.mul(255).round_().clamp_(0, 255).to(torch.uint8)
                             if chunk.is_cuda:
                                 u8 = u8.cpu().numpy()
                             else:
@@ -839,6 +851,8 @@ def _ffmpeg_encode_frames(images, n_frames, w_ext, h_ext, fps, out_path, candida
                 except Exception:
                     pass
                 proc = None
+            if reading_frames:
+                raise
             tail = ""
             try:
                 with open(err_tmp, "r", encoding="utf-8", errors="replace") as f:
@@ -852,9 +866,13 @@ def _ffmpeg_encode_frames(images, n_frames, w_ext, h_ext, fps, out_path, candida
             if any(k in tail for k in _不可写错误特征) or getattr(e, "errno", None) in _不可写_errno:
                 return False, f"{last_err}（已试 {idx + 1}/{len(candidates)} 档，不可恢复错误，提前停止）", label
         finally:
+            close_batches = getattr(batches, "close", None)
+            if close_batches:
+                close_batches()
             if proc is not None:
                 try:
                     proc.kill()
+                    proc.wait(timeout=5)
                 except Exception:
                     pass
     return False, f"{last_err or '未知错误'}（已试 {len(candidates)} 档）", ""
@@ -2183,20 +2201,25 @@ class banzhangVideoCombine:
         return ret
 
     def _出口帧流(self, ctx):
-        """接了「🎞️ 帧流」：帧已在解码节点里解成 uint8，这里只问尺寸再出片。
+        """接了「🎞️ 帧流」：直接按块解码并送给视频编码器。
 
         动图 GIF/WEBP 与「无 video 支持」的回退路径必须整段持有才能编码，这两条
         直接一次性拼齐，表现与今天一致 —— 紧凑帧包只让 mp4/mov/mkv/webm 受益。
         """
-        st = ctx["帧流"].解()  # 幂等：解码早在上一节点做过，这里立刻返回
+        st = ctx["帧流"]
+        if (not getattr(st, "宽", 0) or not getattr(st, "高", 0)) and hasattr(st, "解"):
+            st = st.解()  # 兼容旧帧包，尺寸在解码后才可用
         ctx.update({"n_frames": st.帧数, "h": st.高, "w": st.宽,
                     "w_ext": (st.宽 // 2) * 2, "h_ext": (st.高 // 2) * 2})
         if ctx["is_anim"] or not _has_ffmpeg():
             ctx["images"] = st.pull_all()
             ctx["帧流"] = None
             return self._出口编码(ctx)
-        print(f"[Banzhang] 帧包出片：{st.帧数} 帧 {st.宽}x{st.高}，"
-              f"写盘即编码（解码已在解码节点完成）")
+        if self._图像透传有下游(ctx.get("prompt"), ctx.get("node_id")):
+            ctx["images"] = ctx["images_out"] = st.pull_all()
+            ctx["帧流"] = None
+        else:
+            print(f"[Banzhang] 帧流出片：{st.帧数} 帧 {st.宽}x{st.高}，按块读取并编码")
         return self._出口编码(ctx)
 
     def _出口编码(self, ctx):
@@ -2335,7 +2358,7 @@ class banzhangVideoCombine:
                 print(f"[Banzhang] 待编码 {ctx['n_frames']} 帧 {ctx['w_ext']}x{ctx['h_ext']}，张量约 {frame_mem_gb:.2f} GB")
             else:
                 print(f"[Banzhang] 待编码 {ctx['n_frames']} 帧 {ctx['w_ext']}x{ctx['h_ext']}，"
-                      f"帧包模式（uint8，已解码）")
+                      f"帧流模式（分批读取 uint8）")
             usage = shutil.disk_usage(ctx["save_dir"])
             # ProRes 码率约为 H264 的 10 倍以上，H265 CRF4 也远高于常规，按格式放大估算
             系数 = 1.2 if "ProRes" in ctx["fmt_str"] else (0.5 if "H265" in ctx["fmt_str"] else 0.35)
@@ -2400,17 +2423,26 @@ class banzhangVideoCombine:
         # 输出时长硬锁 = 帧数/帧率：实测 48 帧 @24fps 精确截到 2.000s、48 帧不丢，
         # 而音频编码器多塞的 padding 被一起裁掉，画面不会定格
         时长上限 = ctx["n_frames"] / ctx["out_fps"] if (ctx["out_fps"] > 0 and ctx["n_frames"] > 0) else None
-        ok, enc_err, ctx["used_label"] = _ffmpeg_encode_frames(
-            ctx["images"], ctx["n_frames"], ctx["w_ext"], ctx["h_ext"], ctx["out_fps"],
-            part_path, candidates, audio_args, err_tmp, ctx["pbar"], out_fmt, 时长上限,
-            帧流=ctx.get("帧流")
-        )
-        for tmp_f in (err_tmp, wav_tmp):
-            if tmp_f and os.path.exists(tmp_f):
-                try:
-                    os.remove(tmp_f)
-                except Exception:
-                    pass
+        try:
+            ok, enc_err, ctx["used_label"] = _ffmpeg_encode_frames(
+                ctx["images"], ctx["n_frames"], ctx["w_ext"], ctx["h_ext"], ctx["out_fps"],
+                part_path, candidates, audio_args, err_tmp, ctx["pbar"], out_fmt, 时长上限,
+                帧流=ctx.get("帧流")
+            )
+        except BaseException:
+            # 解码失败或中断时，半成品不能当作一次正常编码输出。
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
+            raise
+        finally:
+            for tmp_f in (err_tmp, wav_tmp):
+                if tmp_f and os.path.exists(tmp_f):
+                    try:
+                        os.remove(tmp_f)
+                    except OSError:
+                        pass
 
         if not ok:
             part_saved = self._抢救碎片(part_path, ctx, out_fmt)
@@ -2867,103 +2899,111 @@ class BanZhang_LoadLyricsFile:
 _CMP_MODE_LEGACY = {"hstack": "左右拼接", "vstack": "上下拼接", "diff": "差异图"}
 
 
+def _compare_prompt_outputs(request):
+    """按提交的连线记录输出需求，使改线同时改变 ComfyUI 的缓存键。"""
+    from comfy_execution.graph_utils import is_link
+
+    prompt = request.get("prompt")
+    if not isinstance(prompt, dict):
+        return request
+    compares = {
+        node_id: node["inputs"]
+        for node_id, node in prompt.items()
+        if isinstance(node, dict) and node.get("class_type") == "Banzhang_ImageCompare"
+        and isinstance(node.get("inputs"), dict)
+    }
+    if not compares:
+        return request
+    for inputs in compares.values():
+        inputs.pop("keep_image_batch", None)
+        inputs["comparison_outputs"] = 0
+    for node in prompt.values():
+        inputs = node.get("inputs") if isinstance(node, dict) else None
+        if not isinstance(inputs, dict):
+            continue
+        for link in inputs.values():
+            if is_link(link) and link[0] in compares and link[1] in (0, 1):
+                compares[link[0]]["comparison_outputs"] |= 1 << int(link[1])
+    return request
+
+
 class Banzhang_ImageCompare:
 
     DESCRIPTION = (
-        "对比两张图 / 两组帧批次：节点面板提供 A/B 叠图＋可拖分隔滑杆，\n"
-        "帧批次（视频抽帧）另有帧滑条可逐帧对比。\n"
-        "输出端口仍按所选模式给拼接图或差异图，可接下游保存。\n"
-        "尺寸不一致时 B 自动缩放到 A 的尺寸；批次数不一致时单张自动广播、双多张取较短。"
+        "A、B 两侧各接一路 IMAGE 或 VIDEO，支持图像、帧批次与视频混合对比。\n"
+        "两路视频从各自开头按标称帧率对齐到 A 的时间轴，取共同播放时段。\n"
+        "单张图贯穿整段，帧批次按序号对齐。B 缩放到 A 的尺寸。\n"
+        "CUDA 分批比较，支持静音滑杆预览。输出 RGB 图像批次及同模式的硬编码视频。\n"
+        "只生成已接线的输出，空接时只生成预览。图像输入的默认视频帧率为 24 fps。"
     )
 
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "🖼️ 图像A": ("IMAGE", {
-                    "tooltip": "要对比的第一张图（或帧批次），显示在分隔滑杆左侧。"}),
-                "🖼️ 图像B": ("IMAGE", {
-                    "tooltip": "要对比的第二张图（或帧批次），显示在分隔滑杆右侧。\n"
-                               "尺寸与 A 不一致时自动缩放到 A 的尺寸。"}),
                 "🔀 对比模式": (["左右拼接", "上下拼接", "差异图"], {
                     "default": "左右拼接",
                     "tooltip": "输出端口的拼图方式：左右 / 上下拼接，或像素差异图。\n"
                                "不影响面板里的滑杆对比。"}),
             },
-            "hidden": {"unique_id": "UNIQUE_ID"},
+            "optional": {
+                "🖼️ 图像A": ("IMAGE", {
+                    "tooltip": "要对比的第一张图（或帧批次），显示在分隔滑杆左侧。"}),
+                "🖼️ 图像B": ("IMAGE", {
+                    "tooltip": "要对比的第二张图（或帧批次），显示在分隔滑杆右侧。\n"
+                               "尺寸与 A 不一致时自动缩放到 A 的尺寸。"}),
+                "video_a": ("VIDEO", {"tooltip": "接视频对象作为 A，与图像 A 二选一。"}),
+                "video_b": ("VIDEO", {"tooltip": "接视频对象作为 B，与图像 B 二选一。"}),
+            },
+            "hidden": {"comparison_outputs": "BANZHANG_COMPARISON_OUTPUTS"},
         }
 
-    RETURN_TYPES = ("IMAGE",)
-    RETURN_NAMES = ("🖼️ 对比结果",)
+    RETURN_TYPES = ("IMAGE", "VIDEO")
+    RETURN_NAMES = ("🖼️ 对比结果", "comparison_video")
     OUTPUT_NODE = True
     FUNCTION = "compare_images"
     CATEGORY = "👨‍🏫班长/图像处理"
 
     @torch.no_grad()
     def compare_images(self, **kwargs):
-        # 端口名带 emoji 不能做形参，同视频合并走 **kwargs 按键名取
-        图像A = kwargs.get("🖼️ 图像A")
-        图像B = kwargs.get("🖼️ 图像B")
-        对比模式 = kwargs.get("🔀 对比模式", "左右拼接")
-        unique_id = kwargs.get("unique_id")
-        if 图像A is None or 图像B is None:
-            return (None,)
-        对比模式 = _CMP_MODE_LEGACY.get(对比模式, 对比模式)
+        from comfy import model_management
+        if _VideoFromFile is None or not HAS_AV or tuple(map(int, av.__version__.split(".")[:2])) < (18, 1):
+            raise RuntimeError("图像对比器需要原生 VIDEO 支持及 PyAV 18.1 或更新版本。")
+        from ..core.banzhang_compare_gpu import compare_cuda
 
-        if len(图像A.shape) == 3:
-            图像A = 图像A.unsqueeze(0)
-        if len(图像B.shape) == 3:
-            图像B = 图像B.unsqueeze(0)
+        mode = kwargs.get("🔀 对比模式", "左右拼接")
+        mode = _CMP_MODE_LEGACY.get(mode, mode)
+        # 直接调用节点或由其他节点动态展开时，可能没有经过提交钩子。
+        outputs = kwargs.get("comparison_outputs", 3)
+        keep_images = bool(outputs & 1)
+        keep_video = bool(outputs & 2)
+        temp_root = os.path.join(folder_paths.get_temp_directory(), "bz_compare")
+        os.makedirs(temp_root, exist_ok=True)
+        out_dir = tempfile.mkdtemp(dir=temp_root)
+        try:
+            images, count, fps, size, preview_size = compare_cuda(
+                kwargs.get("🖼️ 图像A"), kwargs.get("🖼️ 图像B"),
+                kwargs.get("video_a"), kwargs.get("video_b"), mode, out_dir, keep_images,
+                model_management.get_torch_device(), model_management.intermediate_device(),
+                keep_video=keep_video,
+            )
+            video = _VideoFromFile(os.path.join(out_dir, "result.mp4")) if keep_video else None
+        except Exception:
+            shutil.rmtree(out_dir, ignore_errors=True)
+            raise
 
-        # 批次对齐：单张广播到对方批次数；双多张取较短，避免 torch.cat 直接崩
-        na, nb = 图像A.shape[0], 图像B.shape[0]
-        if na != nb:
-            if na == 1:
-                图像A = 图像A.expand(nb, -1, -1, -1)
-            elif nb == 1:
-                图像B = 图像B.expand(na, -1, -1, -1)
-            else:
-                n = min(na, nb)
-                图像A, 图像B = 图像A[:n], 图像B[:n]
-
-        if 图像A.shape[1:] != 图像B.shape[1:]:
-            图像B = torch.nn.functional.interpolate(
-                图像B.permute(0, 3, 1, 2),
-                size=(图像A.shape[1], 图像A.shape[2]),
-                mode='bilinear',
-                align_corners=False,
-            ).permute(0, 2, 3, 1)
-
-        if 对比模式 == "上下拼接":
-            result = torch.cat([图像A, 图像B], dim=1)
-        elif 对比模式 == "差异图":
-            result = torch.abs(图像A - 图像B)
-        else:
-            result = torch.cat([图像A, 图像B], dim=2)
-
-        # 面板图源：存临时 JPEG（比 PNG 小一个量级），前端只按需加载当前帧那一对。
-        # 目录按节点 id 隔离、文件名按帧序号覆盖，反复运行不堆积垃圾文件。
-        from PIL import Image
-        subfolder = f"bz_compare/{unique_id or 0}"
-        out_dir = os.path.join(folder_paths.get_temp_directory(), subfolder)
-        os.makedirs(out_dir, exist_ok=True)
-
-        def _存帧(t, prefix):
-            names = []
-            arr = (t.clamp(0, 1) * 255).to(torch.uint8).cpu().numpy()
-            for i, frame in enumerate(arr):
-                name = f"{prefix}_{i:05d}.jpg"
-                Image.fromarray(frame).save(os.path.join(out_dir, name), quality=90)
-                names.append(name)
-            return names
-
-        ui = {"bz_compare": {
-            "a": _存帧(图像A, "a"),
-            "b": _存帧(图像B, "b"),
-            "subfolder": subfolder,
+        preview = {
+            "video": "preview.mp4",
+            "subfolder": f"bz_compare/{os.path.basename(out_dir)}",
             "type": "temp",
-        }}
-        return {"ui": ui, "result": (result,)}
+            "width": size[0],
+            "height": size[1],
+            "preview_width": preview_size[0],
+            "preview_height": preview_size[1],
+            "frames": count,
+            "fps": float(fps),
+        }
+        return {"ui": {"bz_compare": [preview]}, "result": (images, video)}
 
 
 # ==========================================
@@ -3045,6 +3085,10 @@ try:
     _bz_server = getattr(_bz_server_cls, "instance", None)
 except Exception:
     _bz_web, _bz_server = None, None
+
+if _bz_server is not None and not getattr(_bz_server, "_bz_compare_prompt", False):
+    _bz_server.add_on_prompt_handler(_compare_prompt_outputs)
+    _bz_server._bz_compare_prompt = True
 
 if _bz_server is not None and not getattr(_bz_server, "_bz_frame_route", False):
 

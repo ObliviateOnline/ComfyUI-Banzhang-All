@@ -132,11 +132,12 @@ def _uint8_to_float32(frames, chunk: int = 64) -> torch.Tensor:
     return out
 
 
-def load_window(path, info: dict, start: int, length: int, geometry: dict, as_uint8: bool = False) -> dict:
+def load_window(path, info: dict, start: int, length: int, geometry: dict, as_uint8: bool = False,
+                align_tail: bool = True) -> dict:
     """重跑同一窗口时不重复解码；as_uint8=True 直接返回 uint8 张量（省 75% 内存）；
     否则大窗口仅常驻 uint8、小窗口直接缓存 float32。"""
     stat = path.stat()
-    key = (str(path), stat.st_size, stat.st_mtime_ns, start, length, json.dumps(geometry, sort_keys=True))
+    key = (str(path), stat.st_size, stat.st_mtime_ns, start, length, json.dumps(geometry, sort_keys=True), align_tail)
     if _window_cache.get("key") == key:
         cached = _window_cache["value"]
         if as_uint8 and cached.get("frames_u8") is not None:
@@ -159,7 +160,7 @@ def load_window(path, info: dict, start: int, length: int, geometry: dict, as_ui
     frames, window_time = vd.decode_grid_window(path, start, length, geometry)
     notes = []
     if len(frames) < length:
-        shorter = 17 * ((len(frames) - 5) // 17) + 5
+        shorter = 17 * ((len(frames) - 5) // 17) + 5 if align_tail else len(frames)
         if shorter < 5:
             raise ValueError(f"第 {start} 帧起只解出 {len(frames)} 帧，H3 至少需要 5 帧。")
         notes.append(f"此处只解出 {len(frames)} 帧，已改用 {shorter} 帧。")

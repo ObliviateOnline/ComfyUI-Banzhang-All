@@ -45,9 +45,9 @@ class BZ_RippleClip:
             "required": {
                 "video": (vd.list_videos(), {"video_upload": True,
                           "tooltip": "放在 ComfyUI/input 里的视频，可在节点上直接上传。"}),
-                "duration": ("FLOAT", {"default": rc.DEFAULT_DURATION, "min": 5 / rc.FPS,
+                "duration": ("FLOAT", {"default": rc.DEFAULT_DURATION, "min": 0.0,
                                        "max": round(rc.MAX_DURATION_SECONDS, 2), "step": 0.01,
-                                       "tooltip": "片段长度（秒，按 24fps 计算），自动对齐到 H3 的 17n+5 帧网格。"
+                                       "tooltip": "时间轴选区长度。0 表示全片。"
                                                   "这里是你要的长度；源片尾部放不下时，实际出片会自动缩短，"
                                                   "缩短多少会写在节点上。"}),
                 "megapixels": ("FLOAT", {"default": rc.DEFAULT_MEGAPIXELS, "min": 0.001,
@@ -65,7 +65,8 @@ class BZ_RippleClip:
                         allow_upscale=False, resize_method="lanczos", output_width=0, output_height=0, **_):
         try:
             vd.video_path(video)
-            rc.duration_frames(duration)
+            if duration != 0:
+                rc.duration_frames(duration)
             rc.geometry(1920, 1080, megapixels, crop, allow_upscale, resize_method,
                         output_width, output_height)
         except (ValueError, IndexError, TypeError) as error:
@@ -73,10 +74,11 @@ class BZ_RippleClip:
         return True
 
     @classmethod
-    def IS_CHANGED(cls, video, **kwargs):
+    def IS_CHANGED(cls, video, prompt=None, unique_id=None, **kwargs):
         stat = vd.video_path(video).stat()
-        filtered = [(k, v) for k, v in kwargs.items() if k not in ("prompt", "unique_id")]
-        return (video, stat.st_size, stat.st_mtime_ns, tuple(sorted(filtered)))
+        connected = cls._connected_outputs(prompt, unique_id)
+        return (video, stat.st_size, stat.st_mtime_ns, tuple(sorted(kwargs.items())),
+                sorted(connected) if connected is not None else None, cls._shot_frames_only(prompt, unique_id))
 
     @staticmethod
     def _connected_outputs(prompt, unique_id) -> set[int] | None:
@@ -99,26 +101,44 @@ class BZ_RippleClip:
                         pass
         return used
 
+    @staticmethod
+    def _shot_frames_only(prompt, unique_id):
+        if not isinstance(prompt, dict) or unique_id is None:
+            return False
+        link = [str(unique_id), 1]
+        consumers = [node["class_type"] for node in prompt.values()
+                     if link in node.get("inputs", {}).values()]
+        return bool(consumers) and all(kind == "BanZhang_ShotSlicer" for kind in consumers)
+
     def select(self, video, duration, megapixels, window_start, crop="", allow_upscale=False,
-               resize_method="lanczos", output_width=0, output_height=0, uint8_stream=False,
+               resize_method=None, output_width=0, output_height=0, uint8_stream=None,
                prompt=None, unique_id=None):
         path = vd.video_path(video)
         info = vd.probe(path)
-        start, frames_n, notes = rc.fit_window(info["grid_frames"], window_start, rc.duration_frames(duration))
-        geometry = rc.geometry(info["width"], info["height"], megapixels, crop, allow_upscale,
-                               resize_method, output_width, output_height)
-        width, height = geometry["width"], geometry["height"]
-        # 解码前先算这窗口要占多少内存：撞 OOM 的代价是整轮白跑，不是慢一点。
-        warning = rc.guard_memory(frames_n, width, height)
-        if warning and not uint8_stream:
-            notes.append(warning)
+        shot_frames_only = self._shot_frames_only(prompt, unique_id)
+        whole_clip = duration == 0
         connected = self._connected_outputs(prompt, unique_id)
         need_video = connected is None or 0 in connected
+        slicer_owns_alignment = whole_clip and shot_frames_only and not need_video
+        if slicer_owns_alignment and info["grid_frames"] >= 5:
+            start, frames_n, notes = 0, info["grid_frames"], []
+        elif whole_clip:
+            end = min(info["grid_frames"], rc.MAX_TOTAL_FRAMES)
+            start, frames_n, notes = rc.fit_window(info["grid_frames"], 0, max(5, 5 + 17 * ((end - 5) // 17)))
+        else:
+            start, frames_n, notes = rc.fit_window(info["grid_frames"], window_start, rc.duration_frames(duration))
+        geometry = rc.geometry(info["width"], info["height"], megapixels, crop, allow_upscale,
+                               "lanczos" if resize_method is None else resize_method, output_width, output_height)
+        if resize_method is None and geometry["content_rect"][2] > geometry["source_rect"][2]:
+            geometry["resize_method"] = "bicubic"
+        width, height = geometry["width"], geometry["height"]
         need_first = connected is None or 3 in connected
         need_last = connected is None or 4 in connected
-        # 若 video 口被连线，ripple 官方视频需要 float32；否则 uint8_stream 直接零转换返回 uint8。
-        use_u8 = bool(uint8_stream) and not need_video
-        loaded = st.load_window(path, info, start, frames_n, geometry, as_uint8=use_u8)
+        # 只在能确认下游支持时自动输出 uint8，保留旧工作流的显式取值。
+        use_u8 = not need_video and (shot_frames_only if uint8_stream is None else uint8_stream)
+        if not use_u8 and (warning := rc.guard_memory(frames_n, width, height)):
+            notes.append(warning)
+        loaded = st.load_window(path, info, start, frames_n, geometry, as_uint8=use_u8, align_tail=not slicer_owns_alignment)
         window, frames_n, audio = loaded["window"], loaded["length"], loaded["audio"]
         notes += loaded.get("notes") or []      # 解码实际比网格少给多少帧，必须让用户看见
         content = vd.trim_content(window, geometry) if (need_video or need_first or need_last) else None

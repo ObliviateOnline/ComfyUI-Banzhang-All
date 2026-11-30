@@ -1384,9 +1384,9 @@ def bind_segment(name, payload):
     # 写好的提示词静默清空（20261015「每段提示词全没了」的根因）。
     if desk_text:
         state["prompt"] = desk_text
-    clip = load_clip(name, cid) or {}
+    clip = load_clip(name, cid)
     clip["state"] = state
-    store.save_clip_state(d, cid, state)
+    save_clip(name, cid, clip)
 
     if action == "insert_after":
         rack_snap = _empty_rack_snapshot()
@@ -3037,13 +3037,20 @@ def _start_export_job(name, at, no_audio=False):
                 return jid, rec
         jid = uuid.uuid4().hex[:12]
         rec = {"key": key, "state": "running", "result": None,
+               "phase": "preparing", "percent": None,
                "ts": time.time()}
         _FILM_JOBS[jid] = rec
 
+    def _report(phase, frames=None, total=None):
+        percent = min(99, max(0, frames * 100 // total)) if total and frames is not None else None
+        with _FILM_JOBS_LOCK:
+            rec.update(phase=phase, percent=percent)
+
     def _run():
         try:
-            res = export_film(name, at)
+            res = export_film(name, at, report=_report)
             if res.get("ok") and no_audio:
+                _report("muting")
                 out_path = res.get("path") or ""
                 strip = (_strip_audio_file(out_path) if out_path else
                          {"ok": False, "message": "导出结果没带成片路径"})
@@ -3216,9 +3223,17 @@ def _span_of(name, cid):
     「第几段」硬推 —— 与 :func:`film_summary` 同一口径，导出裁切才不会跟轴上
     的块宽分叉。
     """
-    at = 0
     tr_map = transitions_of(name) or {}
-    for c in summary(name)["clips"]:
+    for c, start, end, trim in _clip_spans(summary(name)["clips"], tr_map):
+        if c.get("id") == cid:
+            return start, end, trim
+    return 0, 0, 0
+
+
+def _clip_spans(clips, tr_map):
+    """按一次读出的时间轴快照计算各段净长与头部裁切。"""
+    at = 0
+    for c in clips:
         n = int(c.get("frames") or 0)
         cid_c = str(c.get("id") or "")
         # 与 film_summary / export_film 同口径：明确断链（unlink）的段头部不剪头。
@@ -3228,10 +3243,8 @@ def _span_of(name, cid):
             trim = _head_trim_of(c, n)
         net = max(1, n - trim)
         net = max(1, net - min(int(c.get("trim_tail") or 0), max(0, net - 1)))
-        if c.get("id") == cid:
-            return at, at + net, trim
+        yield c, at, at + net, trim
         at += net
-    return 0, 0, 0
 
 
 def _compute_film_head(clip_from, clip_to, film_frames, head_trim=None):
@@ -3514,7 +3527,7 @@ def _replace_retry(src, dst, tries=4):
                        "关掉它再点一次「保存成片」。（%s）" % last)
 
 
-def _join_film(jobs, picks, plan, out_fps):
+def _join_film(jobs, picks, plan, out_fps, report=None):
     """整片一次重编码 + 接缝平滑；走不通再退回流复制。成功返回结果字典，
     都不成就返回 None，交给调用方走 PyAV 逐帧重编码那条路。
 
@@ -3523,6 +3536,7 @@ def _join_film(jobs, picks, plan, out_fps):
     jp = _join_panel()
     if jp is None:
         return None
+    want = int(plan["frames"])
 
     # 优先：与监视器完全同一条拼接。流复制会把单帧突变原样留下（实测交界
     # 帧间差 1.92，重编码后 1.48），"界面顺、导出跳"就是两条路径不一样造成的。
@@ -3531,12 +3545,16 @@ def _join_film(jobs, picks, plan, out_fps):
         tmp = _tmp_out(plan["path"])
         try:
             try:
-                res = fast(jobs, tmp,
-                           seam_frames=getattr(jp, "SEAM_BLEND_FRAMES", 4))
+                opts = {"seam_frames": getattr(jp, "SEAM_BLEND_FRAMES", 4)}
+                if report:
+                    report("encoding")
+                    opts["on_frames"] = lambda n: report("encoding", n, want)
+                res = fast(jobs, tmp, **opts)
+                if report and res.get("ok"):
+                    report("muxing")
             except Exception as exc:
                 res = {"ok": False, "why": "fast_exc", "detail": repr(exc)}
             if res.get("ok"):
-                want = int(plan["frames"])
                 # 帧数三态必须分开读：正整数=数出来了、0=确认是空片、None=数不出来。
                 # 旧写法 int(res.get("frames") or 0) 把后两种压成同一个 0。
                 got = res.get("frames")
@@ -3589,12 +3607,18 @@ def _join_film(jobs, picks, plan, out_fps):
     # 所以先把写盘挪进临时文件，改名只发生在判据通过之后。
     tmp2 = _tmp_out(plan["path"])
     try:
-        res = jp.concat_play_films(jobs, tmp2)
+        if report:
+            report("copying")
+            res = jp.concat_play_films(jobs, tmp2,
+                                       on_frames=lambda n: report("copying", n, want))
+        else:
+            res = jp.concat_play_films(jobs, tmp2)
         if not res.get("ok"):
             print("[H3 档案] 无损拼接没走成（%s），退回重编码：%s"
                   % (res.get("why"), res.get("detail") or ""))
             return None
-        want = int(plan["frames"])
+        if report:
+            report("muxing")
         got = res.get("frames")
         got = None if got is None else int(got)
         if got == 0 or got is None:
@@ -3635,7 +3659,7 @@ def _join_film(jobs, picks, plan, out_fps):
                 pass
 
 
-def export_film(name, at=None):
+def export_film(name, at=None, *, report=None):
     """把时间轴上所有段拼成一条完整成片，写进档案目录，覆盖旧的那份。
 
     拼接口径与时间轴一致：第 k（k>0）段视频开头 trim 帧是上一段末尾的重绘
@@ -3711,7 +3735,7 @@ def export_film(name, at=None):
     # 文件时，先完成的把文件改名成成片、后一个的句柄跟着过去，把成片写坏。
     with _FILM_EXPORT_LOCK:
         try:
-            done = _join_film(jobs, picks, plan, out_fps)
+            done = _join_film(jobs, picks, plan, out_fps, report)
         except RuntimeError as exc:
             # 成片被别的程序占住（替换失败）。当日志 + 人话返回，
             # 不让前端拿到 500 和一堆堆栈 —— 用户看不懂，也不该看到。
@@ -3724,6 +3748,8 @@ def export_film(name, at=None):
     # 音轨：全部段都有、且采样率一致才带声音；否则明说，不出一条音画错位的片子。
     # 这里只**读**音轨并核对采样率，拼接要等画面写完 —— 每段取多少样本取决于
     # 那段实际写出了几帧（见下面的 wrote），不是取决于账面上的净长。
+    if report:
+        report("preparing")
     full_audio = None
     tracks = [_audio_track(r["film"]) for r in picks]
     wavs = [t[0] for t in tracks]
@@ -3740,6 +3766,7 @@ def export_film(name, at=None):
     out_path = plan["path"]
     tmp_path = out_path + ".part"
     W, H = dims[0][0], dims[0][1]
+    want = int(plan["frames"])
     out = None
     with _FILM_EXPORT_LOCK:
         try:
@@ -3767,6 +3794,8 @@ def export_film(name, at=None):
                 # 已远超"听不出差别"的门槛，留足余量，别让音质成为新的疑点。
                 out_as.bit_rate = 256000
             vframe = 0
+            if report:
+                report("encoding")
             wrote = []        # 每段**实际**写出几帧 —— 音频按它取样本，见下
             for r in picks:
                 skip, net = _seg_cut(r)
@@ -3790,8 +3819,12 @@ def export_film(name, at=None):
                         for pkt in vs.encode(nf):
                             out.mux(pkt)
                         vframe += 1
+                        if report and vframe % 12 == 0:
+                            report("encoding", vframe, want)
                         n += 1
                 wrote.append(n)
+            if report:
+                report("muxing")
             for pkt in vs.encode(None):
                 out.mux(pkt)
 
@@ -3870,7 +3903,6 @@ def export_film(name, at=None):
     # 对账：视频帧数必须与时间轴的净长一致、音频秒数必须与视频一致。
     # 这一条就是「音频糊」那次事故的东西 —— 差一点点都会变成声音对不上嘴，
     # 而用户在播放器里只看得到"声音怪"，看不出差在哪。写进日志，一眼能核对。
-    want = int(plan["frames"])
     a_secs = (full_audio[0].shape[0] / float(full_audio[1])) if full_audio else 0.0
     v_secs = (vframe / out_fps) if out_fps else 0.0
     drift = abs(v_secs - a_secs) if full_audio else 0.0
@@ -4502,19 +4534,23 @@ def remove_clip(name, cid, force=False):
     if nxt:
         try:
             nm = load_clip(name, nxt) or {}
+            trim_frames = int(nm.get("trim_frames") or 0)
             if idx == 0:
                 # 原首段被删后 nxt 成了新的第 0 段：清掉其 state.cont.frames 与 trim_frames，
                 # 防止重跑新首段时因「承接帧数 > 0 但轴上没有上一段」直接崩溃。
                 d_cur = chain_dir(name)
+                patch = {"trim_frames": 0} if trim_frames > 0 else {}
                 if store.has_db(d_cur):
-                    st_nxt = store.load_clip_state(d_cur, nxt)
+                    st_nxt = nm.get("state")
                     if isinstance(st_nxt, dict) and isinstance(st_nxt.get("cont"), dict):
                         st_nxt["cont"] = dict(st_nxt["cont"])
                         st_nxt["cont"]["frames"] = 0
-                        store.save_clip_state(d_cur, nxt, st_nxt)
-            if int(nm.get("trim_frames") or 0) > 0:
-                if idx == 0:
-                    update_clip(name, nxt, {"trim_frames": 0})
+                        patch["state"] = st_nxt
+                if patch:
+                    update_clip(name, nxt, patch)
+                    if "state" in patch:
+                        store.sync_segment_binding(d_cur, nxt)
+            if trim_frames > 0:
                 _raise_pending(name, nxt, "redo")
                 note = ("往后紧接着的第 %d 段原来的续接窗口接的就是这一段，"
                         "已标为「要重抽」" % (idx + 1))
@@ -5898,8 +5934,9 @@ try:
                 return _json({"ok": False, "state": "lost",
                               "message": "导出任务已丢失（ComfyUI 重启过或已过期），请重新导出"})
             state, result = rec["state"], rec["result"]
+            phase, percent = rec["phase"], rec["percent"]
         if state == "running":
-            return _json({"ok": True, "state": "running"})
+            return _json({"ok": True, "state": "running", "phase": phase, "percent": percent})
         return _json({"ok": True, "state": "done", "result": result or {}})
 
     @PromptServer.instance.routes.get("/cglide/chain/export_film_file")

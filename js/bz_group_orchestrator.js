@@ -118,11 +118,21 @@ export function planExecution(output, snapshot, options) {
     });
   }
 
+  function archiveIndex(group) {
+    const latents = snapshot.stages.filter((s) => s.kind === "latent");
+    const numbered = latents.filter((s) => Number.isFinite(s.order) && s.order > 0);
+    const stageObj = latents.find((s) => s.id === group?.id);
+    // 优先按阶段真实序号（一采=1→0、二采=2→1）定位存档口，避免「修脸」等无序号 latent 组挤偏下标；
+    // 全都无序号的老工作流回退到数组顺序。
+    return (Number.isFinite(stageObj?.order) && stageObj.order > 0)
+      ? stageObj.order - 1
+      : (numbered.length ? -1 : latents.findIndex((s) => s.id === group?.id));
+  }
+
   /* 潜空间用一/二采明确档口；视频总线兼容口必须先核对其真实档位。
      文件存在性和项目/片段/版本由导演台现有的读档契约校验。 */
   function archive(group, wanted, targetId) {
-    const latents = snapshot.stages.filter((s) => s.kind === "latent");
-    const index = latents.findIndex((s) => s.id === group?.id);
+    const index = archiveIndex(group);
     let port = wanted === "LATENT" ? [8, 9][index] : wanted === "VIDEO" && index === 1 ? 10 : null;
     if (wanted === "VIDEO" && index === 0) {
       const targetGroup = owner.get(targetId);
@@ -140,18 +150,20 @@ export function planExecution(output, snapshot, options) {
     if (port == null || !g[castId]) throw new Error("节点 #" + targetId + " 所需上游的档位与自动管道不一致，无法唯一确定存档，请启用上游或明确接线");
     archives.push({ group:group.id, type:wanted, port }); return [castId, port];
   }
-  function resolve(id, slot, wanted, targetId, visiting = new Set()) {
+  function resolve(id, slot, wanted, targetId, visiting = new Set(), liveOnly = false) {
     const key = id + ":" + slot + ":" + wanted;
     if (visiting.has(key)) throw new Error("旁路后节点连线存在环：#" + id);
     if (!off.has(id)) {
       if (!g[id]) throw new Error("节点 #" + targetId + " 的上游 #" + id + " 被手动静音或没有参与提交");
       if (route(id) && !compatible(outputType(id,slot),wanted)) {
         const selected = edgesInto(id)[0];
-        return selected ? resolve(selected.from,selected.slot,wanted,targetId,new Set([...visiting,key])) : [];
+        return selected ? resolve(selected.from,selected.slot,wanted,targetId,new Set([...visiting,key]),liveOnly) : [];
       }
       return liveOutputs(id, slot, wanted);
     }
     const group = owner.get(id), pending = [id], seen = new Set(), found = new Map(), next = new Set([...visiting, key]);
+    // 找过整条活链后，二采的成片有固定档口，直接读本段二采。
+    if (!liveOnly && wanted === "VIDEO" && archiveIndex(group) === 1) return [archive(group, wanted, targetId)];
     while (pending.length) {
       const current = pending.pop();
       if (seen.has(current)) continue;
@@ -159,9 +171,10 @@ export function planExecution(output, snapshot, options) {
       for (const e of edgesInto(current)) {
         if (!MEDIA.has(e.type) && e.type !== "*") continue;
         if (owner.get(e.from)?.id === group.id) { pending.push(e.from); continue; }
-        for (const link of resolve(e.from, e.slot, wanted, targetId, next)) found.set(link.join(":"), link);
+        for (const link of resolve(e.from, e.slot, wanted, targetId, next, liveOnly)) found.set(link.join(":"), link);
       }
     }
+    if (liveOnly && !found.size) return [];
     if (!found.size && snapshot.stages.some((s) => s.id === group.id)) {
       const link = archive(group, wanted, targetId); found.set(link.join(":"), link);
     }
@@ -172,8 +185,7 @@ export function planExecution(output, snapshot, options) {
 
   /* 原生 bypass 已改好的线保持不动。选路器未选通路不进入依赖图，
      防止后端提前求值无关支线；已选通路缺线必须在入队前报出。 */
-  for (const [id, spec] of Object.entries(g)) {
-    const selected = route(id);
+  function rewire(id, spec, selected) {
     if (selected) for (const name of Object.keys(spec.inputs)) if (/^input_\d+$/.test(name) && name !== selected) delete spec.inputs[name];
     for (const e of edgesInto(id)) {
       if (!off.has(e.from)) continue;
@@ -181,7 +193,8 @@ export function planExecution(output, snapshot, options) {
       if (current != null && (!isLink(current) || String(current[0]) !== e.from || current[1] !== e.slot)) continue;
       const wanted = e.type === "*" ? outputType(e.from, e.slot) : e.type;
       if (!MEDIA.has(wanted)) throw new Error("节点 #" + id + " 输入「" + e.name + "」没有可安全旁路的媒体类型");
-      const [target] = resolve(e.from, e.slot, wanted, id);
+      const live = wanted === "VIDEO" ? resolve(e.from, e.slot, wanted, id, new Set(), true) : [];
+      const [target] = live.length ? live : resolve(e.from, e.slot, wanted, id);
       spec.inputs[e.name] = [...target];
       rewired.push({ node:id, input:e.name, to:target, live:target[0] !== castId,
         ...(target[0] === castId ? { port:target[1] } : {}), injected:current == null });
@@ -197,6 +210,7 @@ export function planExecution(output, snapshot, options) {
     if (!spec) throw new Error("提交图引用了未参与运行的节点 #" + id);
     active.add(id); path.push(id);
     const meta = nodes[id], selected = route(id);
+    rewire(id, spec, selected);
     if (selected && !isLink(spec.inputs[selected])) throw new Error("选路器 #" + id + " 的第 " + selected.slice(6) + " 路没有连线");
     for (const name of meta?.required || []) if (spec.inputs[name] == null) throw new Error("节点 #" + id + " 缺少必需输入「" + name + "」");
     for (const [name,val] of Object.entries(spec.inputs)) {

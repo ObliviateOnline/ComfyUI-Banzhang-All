@@ -1119,6 +1119,14 @@ try:
 except Exception as e:
     print(f"⚠️ [班长全家桶] MoGe 分块法线节点加载失败: {e}")
 
+# 57.5 ✂️ 智能分镜切片 & 🎬 分镜无缝合并（复用人脸修复台切镜原理 + H3 17n+5 网格对齐）
+try:
+    from .nodes import banzhang_shot_slicer
+    NODE_CLASS_MAPPINGS.update(banzhang_shot_slicer.NODE_CLASS_MAPPINGS)
+    NODE_DISPLAY_NAME_MAPPINGS.update(banzhang_shot_slicer.NODE_DISPLAY_NAME_MAPPINGS)
+except Exception as e:
+    print(f"⚠️ [班长全家桶] 智能分镜切片/合并节点加载失败: {e}")
+
 # 58. 🔄 内置热重载引擎（改编自 GPL-3.0 的 ComfyUI-LG_HotReload，修复同路径多 method 路由覆盖 Bug；
 #     与原版共存时自动让位文件监听，避免双引擎冲突，仍提供设置面板配置与手动立即重载）
 try:

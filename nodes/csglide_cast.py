@@ -91,7 +91,7 @@ def _video_from_file(path):
 def _whole_film_latent(cfg, log):
     """「整片潜空间」口：把时间轴上**已归档**的段落 latent 按净长裁头拼接。
 
-    段落枚举、剪头/尾帧数只认 csglide_chain 的 summary/_span_of（帧账唯一
+    段落枚举、剪头/尾帧数只认 csglide_chain 的 summary/_clip_spans（帧账唯一
     真值），这里绝不自算。导演台在采样前执行，所以本口只含**已归档**的段
     —— 首次渲染当前段时不含它；配套用法是「整片重绘」工作流（潜空间口不
     接采样器就不会重复采样）。段画布不一致或一段都没有都返回 None —— 下游
@@ -100,7 +100,7 @@ def _whole_film_latent(cfg, log):
     20261104：**绝不少段**。少一段就会让后面所有段整体前移，二采出来必然
     「顺序乱 + 接缝闪」。所以档案读不出的段、没存档的段、剪裁越界的段一律
     **中止拼接并点名段号**，不再静默 continue。段落来源只有 🎬 H3 VAE 快速解码
-    写的 .cont.safetensors（经 📤 段落调取读取）。
+    写的 .cont.safetensors，与 📤 段落调取共用读档路径。
 
     20261111 阶段 2：**整片跟着时间轴当前选中阶段走**。读哪一份档由
     csglide_chain.current_stage(name) 单点裁决，📤 段落调取按它取 .cont /
@@ -114,7 +114,8 @@ def _whole_film_latent(cfg, log):
     from .banzhang_h3_pin import (_steps_covering, _pixel_frames_of,
                                   FRAME_PER_TOKEN)
     from ..core import csglide_ledger as ledger
-    from .csglide_clip import CSGlideClipLoadCS
+    from safetensors import safe_open
+    from .csglide_clip import _archive_stream_keys
     # 20261111 阶段 2：整片只认「时间轴当前选中阶段」这一个真值。
     # 📤 段落调取按它取 .cont / .s2.cont；这里绝不自己判阶段，只在日志和
     # 报错里点名 —— 否则「存的是 s2、拼的是 s1」根本查不出来。
@@ -140,7 +141,7 @@ def _whole_film_latent(cfg, log):
         # 视频三采没有 latent；全片统一选一档，不能逐段混用不同采样阶段。
         for candidate in ("s3", "s2", "s1"):
             if clips and all(os.path.isfile(chain.clip_cont(name, str(c["id"]),
-                    max(1, int((chain.load_clip(name, str(c["id"])) or {}).get("current_take") or 1)),
+                    max(1, int(c.get("current_take") or 1)),
                     candidate)) for c in clips):
                 stage = candidate
                 break
@@ -156,114 +157,127 @@ def _whole_film_latent(cfg, log):
             "或重复 id（%s）。先把工程档案顺序修好再推送。"
             % "、".join(order_ids))
         return None
-    vs, as_, used, missing = [], [], [], []
-    for c in clips:
-        cid = str(c.get("id") or "")
-        if not cid:
+    plan, used, missing = [], [], []
+    video_shape = audio_shape = None
+    video_dtype = audio_dtype = None
+    t_raw = audio_steps = 0
+    all_have_audio = True
+    audio_shapes_match = True
+    for c, start, end, trim in chain._clip_spans(clips, chain.transitions_of(name) or {}):
+        cid = str(c["id"])
+        net = end - start
+        take = max(1, int(c.get("current_take") or 1))
+        path = chain.clip_cont(name, cid, take, stage)
+        try:
+            stat = os.stat(path)
+        except FileNotFoundError:
+            missing.append("%s(第 %d 版没有「%s」续拍存档 %s)" % (cid, take, stage_label, path))
             continue
-        _frm, _to, trim = chain._span_of(name, cid)
-        net = _to - _frm
-        if net <= 0:
-            missing.append("%s(净长 %d 帧，档案帧账不对)" % (cid, net))
+        # 只读形状和 dtype，空切片不读张量载荷。第二遍才逐段复制到最终缓冲。
+        with safe_open(path, framework="pt", device="cpu") as archive:
+            keys = _archive_stream_keys(getattr(archive, "offset_keys", archive.keys)())
+            v_key, a_key = (keys + [None, None])[:2]
+            if v_key is None:
+                missing.append("%s(续拍存档没有视频张量)" % cid)
+                continue
+            vslice = archive.get_slice(v_key)
+            shape = vslice.get_shape()
+            vdtype = vslice[0:0].dtype
+            del vslice
+            if a_key is not None:
+                aslice = archive.get_slice(a_key)
+                ashape = aslice.get_shape()
+                adtype = aslice[0:0].dtype
+                del aslice
+
+        if len(shape) != 5:
+            missing.append("%s(视频潜空间形状异常 %s)" % (cid, shape))
             continue
-        meta = chain.load_clip(name, cid) or {}
-        take = max(1, int(meta.get("current_take") or 1))
-        ref, _ri = CSGlideClipLoadCS().load(
-            片名=name, 段落=cid, 版本=take,
-            没有档案时="直通（不回填）", 顺序锚=-1, stage=stage)
-        if not ref or ref.get("bz_empty") or ref.get("samples") is None:
-            missing.append("%s(第 %d 版没有「%s」续拍存档 %s)"
-                           % (cid, take, stage_label,
-                              ".s2.cont.safetensors" if stage == "s2"
-                              else ".cont.safetensors"))
-            continue
-        samples = ref["samples"]
-        parts = (list(samples.unbind())
-                 if getattr(samples, "is_nested", False) else [samples])
-        v, a = parts[0], (parts[1] if len(parts) > 1 else None)
-        T = int(v.shape[2])
-        h, _ = _steps_covering(trim, T, from_tail=False)
-        tail = max(0, int(c.get("trim_tail") or 0))
-        t, _ = _steps_covering(tail, T, from_tail=True)
-        if h + t >= T:
-            missing.append("%s(剪头 %d 步 + 剪尾 %d 步 ≥ 本段 %d 步)"
-                           % (cid, h, t, T))
-            continue
-        if vs and (v.shape[1], v.shape[3], v.shape[4]) != (
-                vs[0].shape[1], vs[0].shape[3], vs[0].shape[4]):
+        base = shape[:2] + shape[3:]
+        if video_shape is not None and base != video_shape:
             log("【输出】「整片潜空间」口：段 %s 画布与前面不一致 —— 拼接中止。"
                 "整片潜空间要求全片同一画布。" % cid)
             return None
-        vs.append(v[:, :, h:T - t])
-        if a is not None:
-            at = int(a.shape[-1])
-            # 声音保留区间必须与画面保留区间是**同一段时间**：先把视频步换算成
-            # 画面帧，再走帧账唯一换算口。原先 pin_extent_T 按「声音格 / 画面帧」
-            # 比例 round，每段各 round 一次，误差跨段累积（8 段 ×107 帧漂 66.7ms），
-            # 表现就是接缝一个脉冲 + 越往后音画越不同步（20261123）。
+        T = shape[2]
+        h, _ = _steps_covering(trim, T, from_tail=False)
+        tail = max(0, int(c.get("trim_tail") or 0))
+        t, _ = _steps_covering(tail, T, from_tail=True)
+        v_keep = T - h - t
+        if v_keep <= 0:
+            missing.append("%s(剪头 %d 步 + 剪尾 %d 步 ≥ 本段 %d 步)" % (cid, h, t, T))
+            continue
+        video_shape = base
+        video_dtype = vdtype if video_dtype is None else torch.promote_types(video_dtype, vdtype)
+        t_raw += v_keep
+        ah = a_keep = 0
+        if a_key is None:
+            all_have_audio = False
+        else:
+            if audio_shape is None:
+                audio_shape = ashape[:-1]
+            elif ashape[:-1] != audio_shape:
+                # 任一段缺音频时旧逻辑只拼视频；形状冲突只在实际拼音频时报。
+                audio_shapes_match = False
+            audio_dtype = adtype if audio_dtype is None else torch.promote_types(audio_dtype, adtype)
             f_from = _pixel_frames_of(h)
             f_to = _pixel_frames_of(T - t)
             ah = ledger.audio_latent_t(f_from)
             want = ledger.audio_span(f_from, f_to)
-            a_keep = want
-            if ah + want > at:
-                # 实际编码出来的格数不够：如实少取并点名，绝不补零凑长度 ——
-                # zeros 解码不是静音而是固定低频底噪（见 silence_audio_latent）。
-                a_keep = max(0, at - ah)
+            a_keep = max(0, min(want, ashape[-1] - ah))
+            if a_keep < want:
                 log("【输出】「整片潜空间」口：段 %s 声音流只有 %d 格，"
                     "按画面需从第 %d 格起取 %d 格 —— 实取 %d 格，不补零。"
-                    % (cid, at, ah, want, a_keep))
-            as_.append(a[..., ah:ah + a_keep])
+                    % (cid, ashape[-1], ah, want, a_keep))
+            audio_steps += a_keep
+        plan.append((path, stat, v_key, h, v_keep, a_key, ah, a_keep))
         used.append("%s(%d帧)" % (cid, net))
-    # 少一段 = 后面所有段整体前移，二采出来就是「顺序乱 + 部分片段闪」。
-    # 宁可整口不出，也不出一条看着能跑、其实时间轴错位的残片。
     if missing:
         log("【输出】「整片潜空间」口：拼接中止 —— %d 段不可用（%s）。"
-            "其余 %d 段也不拼残片：少一段就会让后面的段整体前移。"
             "请按 chain['order'] 顺序 %s 逐段补齐续拍存档后重新推送。"
-            % (len(missing), "；".join(missing), len(vs),
-               " → ".join(order_ids)))
+            % (len(missing), "；".join(missing), " → ".join(order_ids)))
         return None
-    if not vs:
-        log("【输出】「整片潜空间」口：按 chain['order'] 顺序 %s 中"
-            "还没有任何已归档段落 —— 先渲染段落。"
-            % " → ".join(order_ids))
+    if not plan:
+        log("【输出】「整片潜空间」口：还没有任何已归档段落 —— 先渲染段落。")
         return None
-    video = torch.cat(vs, dim=2)
-    audio = (torch.cat(as_, dim=-1) if len(as_) == len(vs) else None)
-    # H3 的 VAE 因果组要求 T ≡ 2 (mod 5)。**每段各自合法不代表总长合法** ——
-    # 2n mod 5 随段数变：8 段 ×107 = 856，(856-2)%5 = 4，时间分块解码直接抛错。
-    # 向下对齐而不是向上补：解码器只吐 5+17*((T-2)//5) 帧，852 与 856 都落在
-    # 170 组、帧数完全相同，补到 857 反而凭空多出 7 帧。
-    t_raw = int(video.shape[2])
-    note = ""
     if t_raw < 2:
         log("【输出】「整片潜空间」口：拼出来只有 %d 步，凑不出 17k+5 网格。" % t_raw)
         return None
+
+    # 向下对齐 H3 因果组，在分配前就确定最终长度，不为裁掉的帧占内存。
     off = (t_raw - 2) % 5
+    keep = t_raw - off
+    note = ""
     if off:
-        if t_raw - off < 2:
-            log("【输出】「整片潜空间」口：总长 %d 步裁掉 %d 步后不足 2 步，"
-                "凑不出 17k+5 网格。" % (t_raw, off))
-            return None
-        keep = t_raw - off
         drop_frames = sum(FRAME_PER_TOKEN[i % 5] for i in range(keep, t_raw))
-        video = video[:, :, :keep]
-        if audio is not None:
-            # 按**保留下来的画面帧数**直接算声音该留几格，不再算「裁掉几格」：
-            # 后者要先拿总格数当基数，而总格数自己就是取整值，减一次再减一次
-            # 会二次失真（20261123 与上面的段内裁切同一个病）。
-            _want = ledger.audio_latent_t(_pixel_frames_of(keep))
-            _at_T = int(audio.shape[-1])
-            if _want < _at_T:
-                audio = audio[..., :_want]
+        audio_steps = min(audio_steps, ledger.audio_latent_t(_pixel_frames_of(keep)))
         note = ("；总长 %d 步不在 17k+5 网格上，末 %d 步（%d 帧）已裁 → %d 步"
                 % (t_raw, off, drop_frames, keep))
+    video = torch.empty((*video_shape[:2], keep, *video_shape[2:]), dtype=video_dtype, device="cpu")
+    if all_have_audio and not audio_shapes_match:
+        raise ValueError("「整片潜空间」各段的音频潜空间形状不一致。")
+    audio = (torch.empty((*audio_shape, audio_steps), dtype=audio_dtype, device="cpu")
+             if all_have_audio else None)
+    vp = ap = 0
+    for path, stat, v_key, h, v_keep, a_key, ah, a_keep in plan:
+        comfy.model_management.throw_exception_if_processing_interrupted()
+        with safe_open(path, framework="pt", device="cpu") as archive:
+            current = os.stat(path)
+            if (current.st_ino, current.st_size, current.st_mtime_ns) != (stat.st_ino, stat.st_size, stat.st_mtime_ns):
+                raise RuntimeError("拼接期间续拍存档发生变化，请重新推送：%s" % path)
+            n = min(v_keep, keep - vp)
+            if n:
+                video[:, :, vp:vp + n].copy_(archive.get_tensor(v_key)[:, :, h:h + n])
+                vp += n
+            if audio is not None:
+                n = min(a_keep, audio_steps - ap)
+                if n:
+                    audio[..., ap:ap + n].copy_(archive.get_tensor(a_key)[..., ah:ah + n])
+                    ap += n
     out = (comfy.nested_tensor.NestedTensor([video, audio])
            if audio is not None else video)
     log("【输出】「整片潜空间」口：按 chain['order'] 顺序 %s 拼接 %s —— "
         "共 %d 段 / %d 步%s，无缺段。"
-        % (" → ".join(order_ids), "、".join(used), len(vs),
+        % (" → ".join(order_ids), "、".join(used), len(plan),
            int(video.shape[2]), note))
     return {"samples": out}
 
@@ -2333,11 +2347,7 @@ class CSGlideCast:
     # 在末尾（前几个端口不再变动，旧工程即零影响）。
     # 「放大重绘」（正面条件·二采三采）只有一份条件——二采与三采共用
     # （同一级重绘、同一套参考口径），两个端口除了让用户多接一根线之外不带来差异。
-    # 第 7 口原「引导帧」（IMAGE，64×64 占位）→「整片潜空间」（LATENT，20261031）：
-    # 把时间轴上已归档段落按净长裁头拼接成整条 latent，专供下游 H3终极放大的
-    # 时间分块共享轨迹重绘 —— 段间接缝只有进同一条 latent 才落得进窗口重叠区。
-    # 端口序号不变（其余 7 根线零影响），但**类型变了**：老工作流里接到本口的
-    # 线会类型不匹配，需重连（模板/前端核查过 0 处引用）。
+    # 恢复「整片潜空间」时追加在现有输出末尾，保留当前工作流的所有输出编号。
     # 第 8 口「整片」（VIDEO，20261013）：把时间轴上当前整片（最后一段在磁盘上
     # 的累积成片）作为成品视频输出，直连视频合并节点的「🎬 视频文件」口，由它
     # 直接采用、不重新编码。按铁律追加在末尾，旧工作流已有的 7 根线零影响。
@@ -2355,11 +2365,11 @@ class CSGlideCast:
     # 按铁律追加在末尾，旧 10 根线零影响。
     RETURN_TYPES = ("MODEL", "CONDITIONING", "CONDITIONING", "LATENT", "INT",
                     "FLOAT", "INT", "VIDEO", "LATENT", "LATENT", "VIDEO",
-                    "LATENT", "VIDEO")
+                    "LATENT", "VIDEO", "LATENT")
     RETURN_NAMES = ("模型", "正面条件", "正面条件·二采三采", "潜空间", "总帧数",
                     "秒数", "重叠帧", "整片",
                     "本段一采潜空间", "本段二采潜空间", "本段二采视频",
-                    "下游潜空间", "下游视频")
+                    "下游潜空间", "下游视频", "whole_film_latent")
     FUNCTION = "build"
     CATEGORY = "👨‍🏫班长/视频处理"
     DESCRIPTION = "MiniMax H3 导演节点——首/末关键帧或全参考，自动标注参考帧。"
@@ -4139,12 +4149,11 @@ class CSGlideCast:
                     log("【输出】「整片」口（完整全片）：%s" % whole_path)
                 else:
                     log("【输出】「整片」口：当前还没有成片（先渲染 / 导出过整片）")
-            # 「整片潜空间」口：开关关（默认）时连读档案都不做 —— 面板上手动
-            # 打开才拼（20261101 用户定：段全备齐再发，不要每次渲染都白拼一次）。
+            # 「整片潜空间」只在本次提交显式请求时读档拼接。
             if not cfg.get("push_film_latent"):
                 film_latent = None
                 log("【输出】「整片潜空间」口：开关关着 —— 本次不拼整条 latent。"
-                    "要发就先在面板「高级区 → 整片潜空间」打勾，再跑整片重绘工作流。")
+                    "要发请点导演台的「推送整片潜空间」。")
             else:
                 film_latent = _whole_film_latent(cfg, log)
             out_latent = self._attach_pin(
@@ -4177,7 +4186,7 @@ class CSGlideCast:
                         if _bus_fs else None)
             return (cond, hd_cond, out_latent, frame_count, seconds, overlap,
                     whole_film, seg_s1_latent, seg_s2_latent, seg_s2_film,
-                    bus_latent, bus_film)
+                    bus_latent, bus_film, film_latent)
 
         width = max(CANVAS_MULTIPLE, (cfg["width"] // CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
         height = max(CANVAS_MULTIPLE, (cfg["height"] // CANVAS_MULTIPLE) * CANVAS_MULTIPLE)

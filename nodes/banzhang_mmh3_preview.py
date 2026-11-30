@@ -391,7 +391,7 @@ class _H3PreviewOverrideWrapper:
 
         sigmas_list = sigmas.detach().cpu().tolist() if sigmas is not None else []
 
-        # Pre-seed so step 1 has a measurable Δ (model's first transformation noise -> x0).
+        # 启动帧显示初始噪声；潜空间变化量从两个实际采样步骤之间开始算。
         initial_video_cpu = None
         try:
             if sigmas is not None and len(sigmas) > 0:
@@ -403,9 +403,12 @@ class _H3PreviewOverrideWrapper:
 
         state = {"last_video_gpu": None, "last_time": None, "step_ms_window": []}
         total_steps_init = max(0, len(sigmas_list) - 1)
+        server = PromptServer.instance if node_id is not None and PromptServer is not None else None
+        client_id = server.client_id if server is not None else None
+        send_live_stats = server is not None and self.lite_animation
 
         # Boundary-0 message: sigma schedule (required by JS) plus optional noise preview.
-        if node_id is not None and PromptServer is not None:
+        if server is not None:
             init_payload = {
                 "node_id": node_id,
                 "step": 0,
@@ -432,7 +435,7 @@ class _H3PreviewOverrideWrapper:
                     init_payload["h"] = pil_init.height
             except Exception as e:
                 logging.warning(f"Initial noise preview failed (sigmas still sent): {e}")
-            PromptServer.instance.send_sync("minimax_h3_preview_override", init_payload, PromptServer.instance.client_id)
+            server.send_sync("minimax_h3_preview_override", init_payload, client_id)
 
         encoder = _AsyncPreviewEncoder()
         animate_video = self.preview_frames > 1 or self.lite_animation
@@ -440,12 +443,52 @@ class _H3PreviewOverrideWrapper:
         anim_fps = self.preview_fps
 
         def new_callback(step, x0, x, total_steps_):
-            if previewer is not None or fallback_previewer is not None:
+            # 采样数据先发，异步编码来不及、预览解码失败时也能逐步刷新。
+            now = time.perf_counter()
+            step_ms = (now - state["last_time"]) * 1000.0
+            window = state["step_ms_window"]
+            window.append(step_ms)
+            if len(window) > 8:
+                window.pop(0)
+            avg_step_ms = sum(window) / len(window)
+            sent_step = step + 1
+            sigma_val = sigmas_list[step] if 0 <= step < len(sigmas_list) else None
+
+            video = None
+            delta_v = None
+            if send_live_stats or previewer is not None or fallback_previewer is not None:
                 try:
                     video = _video_part(x0, latent_shapes)
                     if not isinstance(video, torch.Tensor):
                         raise TypeError(f"unexpected x0 type: {type(video).__name__}")
+                except Exception as e:
+                    video = None
+                    logging.warning(f"[MiniMax H3 PreviewOverride] step preview latent unavailable: {e}")
 
+            if server is not None and video is not None:
+                # 在 GPU 上计算两步画面潜空间的均方根差，避免整份潜空间拷到 CPU。
+                try:
+                    video_cur = video.detach()
+                    prev = state["last_video_gpu"]
+                    if prev is not None and prev.shape == video_cur.shape:
+                        diff = video_cur.float().sub(prev.float())
+                        delta_v = (diff.norm() / max(1, diff.numel()) ** 0.5).item()
+                    state["last_video_gpu"] = video_cur
+                except Exception as e:
+                    state["last_video_gpu"] = None
+                    logging.warning(f"[MiniMax H3 PreviewOverride] latent delta failed: {e}")
+            elif send_live_stats:
+                state["last_video_gpu"] = None
+
+            if send_live_stats:
+                server.send_sync("minimax_h3_preview_stats", {
+                    "node_id": node_id, "phase": "progress", "step": sent_step,
+                    "total": total_steps_, "sigma": sigma_val, "delta": delta_v,
+                    "step_ms": step_ms,
+                }, client_id)
+
+            if video is not None and (previewer is not None or fallback_previewer is not None):
+                try:
                     pil_frames = []
                     if self._tiny_vae and video.ndim == 5:
                         # 源节点那套 tiny VAE 真解码：16 倍上采样出 576x320 真 RGB，
@@ -484,6 +527,7 @@ class _H3PreviewOverrideWrapper:
                     if not pil_frames:
                         if original_callback is not None:
                             original_callback(step, x0, x, total_steps_)
+                        state["last_time"] = time.perf_counter()
                         return
 
                     pil_first = pil_frames[0]
@@ -493,33 +537,7 @@ class _H3PreviewOverrideWrapper:
                     # Kept so a second run could reuse captured frames if needed.
                     self.frames.append(pil_first)
 
-                    if node_id is not None and PromptServer is not None:
-                        # Δ over the video stream only; computed on GPU to avoid a per-step
-                        # full-latent CPU copy (keeps one latent in VRAM instead).
-                        delta_v = None
-                        try:
-                            video_cur = video.detach()
-                            prev = state["last_video_gpu"]
-                            if prev is not None and prev.shape == video_cur.shape:
-                                diff = video_cur.float().sub(prev.float())
-                                delta_v = (diff.norm() / max(1, diff.numel()) ** 0.5).item()
-                            state["last_video_gpu"] = video_cur
-                        except Exception as e:
-                            logging.warning(f"[MiniMax H3 PreviewOverride] Δ failed: {e}")
-
-                        now = time.perf_counter()
-                        step_ms = None
-                        if state["last_time"] is not None:
-                            step_ms = (now - state["last_time"]) * 1000.0
-                            w = state["step_ms_window"]
-                            w.append(step_ms)
-                            if len(w) > 8:
-                                w.pop(0)
-                        state["last_time"] = now
-                        avg_step_ms = (sum(state["step_ms_window"]) / len(state["step_ms_window"])) if state["step_ms_window"] else None
-                        sigma_val = sigmas_list[step] if 0 <= step < len(sigmas_list) else None
-                        sent_step = step + 1
-
+                    if server is not None:
                         def _encode_and_send(
                             pil_frames=pil_frames, step_ms=step_ms, avg_step_ms=avg_step_ms,
                             sigma_val=sigma_val, sent_step=sent_step, total_steps_=total_steps_,
@@ -562,7 +580,7 @@ class _H3PreviewOverrideWrapper:
                             if not b64:
                                 return
 
-                            PromptServer.instance.send_sync(
+                            server.send_sync(
                                 "minimax_h3_preview_override",
                                 {
                                     "node_id": node_id,
@@ -582,7 +600,7 @@ class _H3PreviewOverrideWrapper:
                                     # = 片段时长 / 段真实秒数，保证 1:1 回放。
                                     "rate": play_rate,
                                 },
-                                PromptServer.instance.client_id,
+                                client_id,
                             )
 
                         encoder.submit(_encode_and_send)
@@ -590,6 +608,7 @@ class _H3PreviewOverrideWrapper:
                     logging.warning(f"[MiniMax H3 PreviewOverride] step preview failed: {e}")
             if original_callback is not None:
                 original_callback(step, x0, x, total_steps_)
+            state["last_time"] = time.perf_counter()
 
         # Suppress every concrete decode_latent_to_preview_image so only this node's
         # preview updates while sampling (progress bar still advances).
@@ -606,6 +625,11 @@ class _H3PreviewOverrideWrapper:
                     prev_methods.append((cls, cls.__dict__["decode_latent_to_preview_image"]))
                     cls.decode_latent_to_preview_image = _suppressed_preview_image
         try:
+            if send_live_stats:
+                server.send_sync("minimax_h3_preview_stats", {
+                    "node_id": node_id, "phase": "start", "step": 0,
+                    "total": total_steps_init, "sigma": sigmas_list[0] if sigmas_list else None,
+                }, client_id)
             state["last_time"] = time.perf_counter()
             return executor(noise, latent_image, sampler, sigmas, denoise_mask, new_callback,
                             disable_pbar, seed, latent_shapes=latent_shapes)
@@ -615,6 +639,10 @@ class _H3PreviewOverrideWrapper:
                 cls.decode_latent_to_preview_image = prev
             # Don't keep the last sampled latent pinned on GPU after the run.
             state["last_video_gpu"] = None
+            if send_live_stats:
+                server.send_sync("minimax_h3_preview_stats", {
+                    "node_id": node_id, "phase": "end",
+                }, client_id)
 
 
 class MiniMaxH3PreviewOverride(io.ComfyNode):
@@ -718,6 +746,7 @@ def apply_h3_preview_override(model, node_id, *, max_resolution=960, jpeg_qualit
 
     事件名 / payload 与本节点完全一致，js/csglide_cast_monitor.js 直接订阅
     "minimax_h3_preview_override" 即可，不必在画布上再串独立节点。
+    导演台右下角的数据另走 "minimax_h3_preview_stats"，与动画编码进度无关。
     与节点默认值的两点差异（内置场景更安全）：
       · suppress_default_preview=False：不全局 patch LatentPreviewer 子类，
         避免影响同进程内其它并发采样；

@@ -18,11 +18,15 @@ import { bzStore, STORE_FILM_EVENT } from "./bz_store.js";
  * 顺序与原来在 buildUI 里的先后一致 —— 搬出去之后，谁先声明谁后声明没变。
  * ============================================================ */
 
-/* 采样参数：叠在取景器底部右侧的一行小字，绝对定位不占布局。不依赖 image
-   字段，逐帧图没到也能看数；未采样时整行隐藏，画面保持干净。 */
-function buildLiveStats(host) {
+/* 采样数据独立于预览图更新，叠在取景器右下方。 */
+function buildLiveStats(ui, getHost) {
   const bar = el("div", "gcast-stats");
-  host.append(bar);
+  const progress = el("span");
+  const noise = el("span");
+  const delta = el("span");
+  const duration = el("span");
+  bar.append(progress, noise, delta, duration);
+  getHost().append(bar);
 
   const num = (v, digits) => {
     const n = v == null ? NaN : Number(v);
@@ -33,20 +37,27 @@ function buildLiveStats(host) {
     if (!Number.isFinite(n)) return "—";
     return n >= 1000 ? (n / 1000).toFixed(2) + " s" : Math.round(n) + " ms";
   };
-  api.addEventListener("minimax_h3_preview_override", (e) => {
+  const clear = () => bar.classList.remove("is-on");
+  const update = (e) => {
     const d = e && e.detail;
     if (!d || d.node_id == null) return;
-    // boundary-0 带完整 sigma 调度，是新一轮起点：收起上一轮数字，等第一步。
-    if (Array.isArray(d.sigmas) && d.sigmas.length > 1) {
-      bar.classList.remove("is-on");
+    const nodeId = String(d.node_id);
+    if (nodeId !== String(ui.node?.id) && nodeId !== "cast") return;
+    if (d.phase === "end") {
+      clear();
       return;
     }
-    if (d.sigma == null && d.delta == null && d.step_ms == null) return;
-    bar.textContent = "σ " + num(d.sigma, 3) + " · Δ " + num(d.delta, 4)
-      + " · " + ms(d.step_ms);
+    if (d.phase !== "start" && d.phase !== "progress") return;
+    const host = getHost();
+    if (bar.parentNode !== host) host.append(bar);
+    progress.textContent = `采样进度 ${d.step} / ${d.total} 步`;
+    noise.textContent = `噪声强度 ${num(d.sigma, 3)}`;
+    delta.textContent = `潜空间变化量 ${num(d.delta, 4)}`;
+    duration.textContent = `单步耗时 ${ms(d.step_ms)}`;
     bar.classList.add("is-on");
-  });
-  return bar;
+  };
+  api.addEventListener("minimax_h3_preview_stats", update);
+  return { update, clear };
 }
 
 export function installMonitor(ui) {
@@ -646,9 +657,9 @@ export function installMonitor(ui) {
   liveVideo.preload = "auto";
   liveVideo.setAttribute("muted", "");
   liveVideo.setAttribute("playsinline", "");
-  const liveView = monitor.root.querySelector(".bzf-view");
-  (liveView || monWrap).append(liveImg, liveVideo);
-  const statsBar = buildLiveStats(liveView || monWrap);
+  const getLiveView = () => monitor.root.querySelector(".bzf-view") || monWrap;
+  getLiveView().append(liveImg, liveVideo);
+  const liveStats = buildLiveStats(ui, getLiveView);
   let liveUrl = null;
   const stopLiveVideo = () => {
     try { liveVideo.pause(); } catch { /* 尚未加载 */ }
@@ -656,6 +667,7 @@ export function installMonitor(ui) {
     try { liveVideo.load(); } catch { /* 空源时部分内核会抛 */ }
   };
   const clearLive = () => {
+    liveStats.clear();
     liveImg.classList.remove("is-on");
     liveImg.removeAttribute("src");
     liveVideo.classList.remove("is-on");
@@ -672,9 +684,8 @@ export function installMonitor(ui) {
   const onH3Preview = (e) => {
     const d = e && e.detail;
     if (!d || !d.image) return;
-    /* 逐步动画事件名是共用的（人脸修复台也装同一个 wrapper）：不按 node_id
-       过滤，修脸时每一步都会盖到导演台取景器上。"cast" 是导演台后端拿不到
-       unique_id 时的兜底值，一并放行。 */
+    /* 预览事件是共用的，按 node_id 归属到当前导演台。"cast" 是后端
+       拿不到 unique_id 时的兜底值。 */
     const nid = d.node_id == null ? null : String(d.node_id);
     if (nid !== null && nid !== String(ui.node && ui.node.id) && nid !== "cast") return;
     /* 三条产物都接：MP4（NVENC 动画，走 <video> + playbackRate）、
@@ -691,7 +702,7 @@ export function installMonitor(ui) {
     try {
       /* refresh 重建 DOM 时可能把独立预览层摘掉：每帧自愈重挂，
          这样时间轴正常刷新与逐帧预览可以共存，互不牺牲。 */
-      const host = monitor.root.querySelector(".bzf-view") || monWrap;
+      const host = getLiveView();
       const layer = isMp4 ? liveVideo : liveImg;
       const other = isMp4 ? liveImg : liveVideo;
       if (!layer.isConnected) host.appendChild(layer);
@@ -724,7 +735,7 @@ export function installMonitor(ui) {
     }
   };
   api.addEventListener("minimax_h3_preview_override", onH3Preview);
-  Object.assign(ui, { onH3Preview, clearLive });
+  Object.assign(ui, { onH3Preview, onH3Stats: liveStats.update, clearLive });
   /* 监视器在左、设置卡在右（v7 式双栏）。monWrap 在此处声明完成之后才挂进
      studioRow —— 之前会撞 TDZ。 */
   /* 顶部行：监视器（左）+ 参数卡（右），两栏顶对齐。参数卡内容多（首尾帧卡
@@ -1037,6 +1048,14 @@ export function installMonitor(ui) {
   };
   lanesTools.append(btnPushFilm);
 
+  const btnPushFilmLatent = el("button", "gcast-btn gcast-export-btn", "🧬 推送整片潜空间");
+  btnPushFilmLatent.type = "button";
+  btnPushFilmLatent.onclick = (e) => {
+    e.stopPropagation();
+    void ui.pushFilmLatent(btnPushFilmLatent);
+  };
+  lanesTools.append(btnPushFilmLatent);
+
   /* 历史旧工程切换（20261013 用户定）：点开档案目录里的旧工程，一键切回；
      不是操作记录，是 output/h3_chain 下的工程档案。菜单见 csglide_cast_history.js。 */
   const btnHistory = el("button", "gcast-btn", "🕘 历史 ▾");
@@ -1096,6 +1115,9 @@ export function installMonitor(ui) {
     btnPushFilm.title = !n ? "请先添加一些分段"
       : "不重跑渲染，把时间轴上的整片直接送到「整片」口连的视频合并节点"
         + "（只加载模型、不采样；视频合并直接采用，不重新编码）";
+    btnPushFilmLatent.disabled = !n || busy || btnPushFilmLatent.dataset.busy === "1";
+    btnPushFilmLatent.title = !n ? "请先添加一些分段"
+      : "读取各段已存档的潜空间，拼成整片后送给下游重绘";
     /* 裁切剃刀：没段 / 渲染中都禁用（跟其它编辑按钮一致）。 */
     btnCut.disabled = !n || busy;
     /* 20261107：取消接续按钮的 disabled 也依赖 busy，但通用重绘入口不一定

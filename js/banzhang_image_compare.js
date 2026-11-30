@@ -1,10 +1,18 @@
-// 🔍 图像对比器面板 — A/B 叠图 + 可拖分隔滑杆 + 帧批次帧滑条
-// 尺寸挂载照 js/music_player_node.js 的真机验证模式：
-// 面板高度双通道锁死（min=max=实测内容高）+ addDOMWidget 传 get*Height +
-// 自然高测量 + 多轮重算。maxHeight 放开会被 v2 容器循环拉伸成无限长（2026-11-19 事故）。
+// 🔍 图像对比器面板：A/B 成对换帧、分隔滑杆和视频时间轴。
+// 画面高度随宽度推导，DOM 高度同时声明给经典画布和 Vue。
 // 宽度真值双写 properties 并在 onResize 纠正（Alt 复制 / Vue 覆盖都从这过）。
 const { app } = window.comfyAPI.app;
 const { api } = window.comfyAPI.api;
+
+// 新版 Vue 的角柄用 DOM 指针捕获，不写 canvas.resizing_node。
+// 只把当前角柄所属节点的尺寸变化当成用户拖动。
+let vueResizeHandle = null;
+document.addEventListener("gotpointercapture", ({ target }) => {
+    if (target.matches?.('[role="button"][data-corner]')) vueResizeHandle = target;
+}, true);
+document.addEventListener("lostpointercapture", ({ target }) => {
+    if (target === vueResizeHandle) vueResizeHandle = null;
+}, true);
 
 const STYLE_ID = "bz-image-compare-stylesheet";
 function ensureStyles() {
@@ -18,6 +26,8 @@ function ensureStyles() {
   overflow:hidden; cursor:ew-resize; touch-action:none; }
 .bz-cmp-img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain;
   display:block; pointer-events:none; }
+.bz-cmp-pair { position:absolute; inset:0; pointer-events:none; }
+.bz-cmp-media { position:absolute; inset:0; width:1px; height:1px; opacity:0; pointer-events:none; }
 .bz-cmp-placeholder { position:absolute; inset:0; display:flex; align-items:center;
   justify-content:center; color:#707070; font:12px sans-serif; pointer-events:none; }
 .bz-cmp-divider { position:absolute; top:0; bottom:0; width:2px; margin-left:-1px;
@@ -32,35 +42,13 @@ function ensureStyles() {
 .bz-cmp-framebar { flex:0 0 auto; display:flex; align-items:center; gap:8px;
   padding:5px 10px; background:#202020; border-top:1px solid #2a2a2a; }
 .bz-cmp-framebar input[type=range] { flex:1 1 auto; min-width:0; accent-color:#e67e22; }
+.bz-cmp-framebar button { flex:0 0 auto; color:#eee; background:#333; border:1px solid #4a4a4a;
+  border-radius:4px; padding:2px 7px; cursor:pointer; font:11px sans-serif; }
+.bz-cmp-framebar button:hover { background:#4a3930; border-color:#e67e22; }
 .bz-cmp-framelabel { flex:0 0 auto; color:#b0b0b0; font:11px monospace; white-space:nowrap; }
 `;
     document.head.appendChild(style);
 }
-
-// 子图链 id（如 "12:7:5"）定位节点，与 minimax_h3_preview.js 同款
-function findNodeByQualifiedId(rootGraph, qid) {
-    if (!rootGraph || !qid) return null;
-    const parts = String(qid).split(":");
-    let graph = rootGraph;
-    for (let i = 0; i < parts.length - 1; i++) {
-        const parentId = parseInt(parts[i], 10);
-        if (!Number.isFinite(parentId)) return null;
-        const parentNode = graph?.getNodeById?.(parentId);
-        if (!parentNode?.subgraph) return null;
-        graph = parentNode.subgraph;
-    }
-    const leafId = parseInt(parts[parts.length - 1], 10);
-    if (!Number.isFinite(leafId)) return null;
-    return graph?.getNodeById?.(leafId) || null;
-}
-
-api.addEventListener("executed", (e) => {
-    const d = e.detail;
-    const out = d?.output?.bz_compare;
-    if (!out || d.node == null) return;
-    const node = findNodeByQualifiedId(app.graph, d.node);
-    if (node?._bzCmpApply) node._bzCmpApply(out);
-});
 
 function chainCallback(target, name, fn) {
     const prev = target[name];
@@ -78,9 +66,7 @@ function el(tag, className, parent) {
     return e;
 }
 
-// ── 尺寸挂载常量与工具，逐行对齐 music_player_node.js ──
 const PANEL_MARGIN = 4;
-const BOTTOM_PAD = 8;
 const PANEL_MINW = 330;
 const AREA_MIN_H = 140;
 const AREA_MAX_H = 700;   // 竖图按宽高比推导会冲上千像素，封顶防「无限长」
@@ -108,12 +94,26 @@ app.registerExtension({
             ensureStyles();
             const node = this;
             node.properties = node.properties || {};
+            function pinLabels() {
+                for (const slot of node.inputs || []) {
+                    if (slot.name === "video_a") slot.label = "🎬 视频 A";
+                    if (slot.name === "video_b") slot.label = "🎬 视频 B";
+                }
+                for (const slot of node.outputs || []) {
+                    if (slot.name === "comparison_video") slot.label = "🎬 对比视频";
+                }
+            }
+            pinLabels();
 
             const root = el("div", "bz-cmp-root");
             const area = el("div", "bz-cmp-area", root);
-            const imgA = el("img", "bz-cmp-img", area);
-            const imgB = el("img", "bz-cmp-img", area);
-            imgA.draggable = imgB.draggable = false;
+            const media = el("video", "bz-cmp-media", area);
+            media.muted = true;
+            media.playsInline = true;
+            media.preload = "auto";
+            const surface = el("canvas", "bz-cmp-img", area);
+            surface.style.display = "none";
+            const painter = surface.getContext("2d", { alpha: false });
             const placeholder = el("div", "bz-cmp-placeholder", area);
             placeholder.textContent = "运行一次后在此对比 A / B";
             const tagA = el("div", "bz-cmp-tag bz-cmp-tag-a", area);
@@ -126,8 +126,12 @@ app.registerExtension({
             tagA.style.display = tagB.style.display = divider.style.display = "none";
 
             const frameBar = el("div", "bz-cmp-framebar", root);
+            const playButton = el("button", "", frameBar);
+            playButton.type = "button";
+            playButton.textContent = "播放";
             const frameSlider = el("input", "", frameBar);
             frameSlider.type = "range";
+            frameSlider.setAttribute("aria-label", "对比帧");
             frameSlider.min = "0";
             frameSlider.max = "0";
             frameSlider.value = "0";
@@ -140,9 +144,20 @@ app.registerExtension({
             root.addEventListener("keydown", (e) => e.stopPropagation());
 
             let data = null;
-            let aspect = 16 / 9;   // 未出图前默认画幅，出图后按 A 的真实宽高比
+            let aspect = 16 / 9;
             let frame = 0;
+            let shownFrame = -1;
             let pos = 0.5;
+            let pair = null;
+            let loading = false;
+            let removed = false;
+            let resizeRaf = 0;
+            let playRaf = 0;
+            let videoFrameId = 0;
+            let playStarted = 0;
+            let playFrom = 0;
+            let playing = false;
+            let widgetValue = {};
             node._bzCmpH = 300;
 
             const panelWidget = node.addDOMWidget("bz_compare_panel", "bz_compare", root, {
@@ -152,155 +167,353 @@ app.registerExtension({
                 getMinHeight: () => node._bzCmpH,
                 getMaxHeight: () => node._bzCmpH,
                 getHeight: () => node._bzCmpH,
+                getValue: () => widgetValue,
+                setValue: (value) => { widgetValue = value; },
             });
 
-            function declareHeight() {
-                const pad = 2 * (panelWidget.margin ?? PANEL_MARGIN) - 4;
-                panelWidget.computeSize = () => [node.size[0], node._bzCmpH + pad];
-                panelWidget.computeLayoutSize = () => ({
-                    minHeight: node._bzCmpH + pad,
-                    maxHeight: node._bzCmpH + pad,
-                    minWidth: 0,
-                });
-            }
+            const pad = 2 * (panelWidget.margin ?? PANEL_MARGIN) - 4;
+            panelWidget.computeSize = () => [node.size[0], node._bzCmpH + pad];
+            panelWidget.computeLayoutSize = () => ({
+                minHeight: node._bzCmpH + pad,
+                maxHeight: node._bzCmpH + pad,
+                minWidth: 0,
+            });
 
             function fit() {
-                // 画面区高度 = 宽/画幅，上下封顶；竖图 letterbox 显示，A/B 一致不影响对比
-                const w = node.size?.[0] || PANEL_MINW;
+                if (removed || node.flags?.collapsed || node._bzCmpFitting) return;
+                const w = Math.max(PANEL_MINW, node.size[0]);
                 const areaH = Math.max(AREA_MIN_H, Math.min(AREA_MAX_H, Math.round(w / aspect)));
                 area.style.height = areaH + "px";
-                const h = naturalPanelHeight(root) || (areaH + (frameBar.style.display === "none" ? 0 : 30));
-                if (h) node._bzCmpH = h;
-                declareHeight();
-                let cs = [0, 0];
-                try { cs = node.computeSize() || [0, 0]; } catch (e) { }
-                const m = panelWidget.margin ?? PANEL_MARGIN;
-                const byDom = (panelWidget.y || 0) + m + node._bzCmpH + m + BOTTOM_PAD;
-                const needH = Math.ceil(Math.max(cs[1] || 0, byDom));
-                const needW = Math.max(cs[0] || 0, node.size?.[0] || 0, PANEL_MINW);
-                if (Math.abs((node.size?.[1] || 0) - needH) > 2 || needW > (node.size?.[0] || 0)) {
-                    node.setSize([needW, needH]);
-                    node.setDirtyCanvas?.(true, true);
+                node._bzCmpH = naturalPanelHeight(root) || areaH;
+                setPos(pos);
+                const [minW, height] = node.computeSize();
+                const needW = Math.max(minW, w);
+                if (Math.abs(node.size[1] - height) > 1 || needW > node.size[0]) {
+                    node._bzCmpFitting = true;
+                    try {
+                        node.setSize([needW, height]);
+                        node.setDirtyCanvas?.(true, true);
+                    } finally {
+                        node._bzCmpFitting = false;
+                    }
                 }
             }
             function scheduleFit() {
-                fit();
-                requestAnimationFrame(() => fit());
-                setTimeout(() => fit(), 60);
-                setTimeout(() => fit(), 300);
-            }
-            node._bzCmpFit = scheduleFit;
-
-            function viewURL(name) {
-                const q = new URLSearchParams({
-                    filename: name, subfolder: data.subfolder, type: data.type,
+                if (resizeRaf || removed) return;
+                resizeRaf = requestAnimationFrame(() => {
+                    resizeRaf = 0;
+                    fit();
                 });
-                return "/view?" + q.toString();
+            }
+
+            function viewURL(source, name) {
+                const q = new URLSearchParams({
+                    filename: name, subfolder: source.subfolder, type: source.type,
+                });
+                return api.apiURL("/view?" + q.toString());
+            }
+
+            function imageSpan() {
+                const width = area.clientWidth;
+                const fraction = width && area.clientHeight ? Math.min(1, area.clientHeight * aspect / width) : 1;
+                return [(1 - fraction) / 2, fraction];
             }
 
             function setPos(p) {
                 pos = Math.max(0, Math.min(1, p));
-                // clip-path 走合成层，拖动不触发重排；B 显示在分隔线右侧
-                imgB.style.clipPath = `inset(0 0 0 ${pos * 100}%)`;
-                divider.style.left = (pos * 100) + "%";
+                const [left, width] = imageSpan();
+                const pct = (left + pos * width) * 100 + "%";
+                if (pair) pair.lastElementChild.style.clipPath = `inset(0 0 0 ${pct})`;
+                divider.style.left = pct;
+                if (data?.video && shownFrame >= 0) drawVideo();
             }
-            setPos(pos);
 
-            function loadFrame(i) {
-                if (!data || !data.a.length) return;
-                frame = Math.max(0, Math.min(data.a.length - 1, i));
+            function persist() {
+                node.properties.bz_cmp_data = data;
+                node.properties.bz_cmp_frame = frame;
+                node.properties.bz_cmp_pos = pos;
+                panelWidget.value = { data, frame, pos };
+            }
+
+            function selectFrame(index) {
+                frame = Math.max(0, Math.min((data.frames ?? data.a.length) - 1, index));
                 frameSlider.value = String(frame);
-                frameLabel.textContent = `帧 ${frame + 1} / ${data.a.length}`;
-                imgA.src = viewURL(data.a[frame]);
-                imgB.src = viewURL(data.b[Math.min(frame, data.b.length - 1)]);
+                if (data.video) {
+                    const target = (frame + 0.01) / data.fps;
+                    if (media.readyState && Math.abs(media.currentTime - target) > 0.000001) {
+                        media.currentTime = target;
+                    }
+                } else {
+                    void loadFrame();
+                }
             }
 
-            imgA.addEventListener("load", () => {
-                if (imgA.naturalWidth > 0 && imgA.naturalHeight > 0) {
-                    aspect = imgA.naturalWidth / imgA.naturalHeight;
-                    fit();
+            async function loadFrame() {
+                if (loading || removed || !data || data.video || shownFrame === frame) return;
+                loading = true;
+                const source = data;
+                const index = frame;
+                const next = el("div", "bz-cmp-pair");
+                const a = el("img", "bz-cmp-img", next);
+                const b = el("img", "bz-cmp-img", next);
+                a.alt = b.alt = "";
+                a.src = viewURL(source, source.a[index]);
+                b.src = viewURL(source, source.b[Math.min(index, source.b.length - 1)]);
+                try {
+                    await Promise.all([a.decode(), b.decode()]);
+                    if (removed || source !== data || (index !== frame && !playing)) return;
+                    aspect = a.naturalWidth / a.naturalHeight;
+                    pair?.remove();
+                    pair = next;
+                    area.prepend(pair);
+                    setPos(pos);
+                    shownFrame = index;
+                    const time = data.fps ? ` · ${(index / data.fps).toFixed(2)} 秒` : "";
+                    frameLabel.textContent = `帧 ${index + 1} / ${data.a.length}${time}`;
+                    placeholder.style.display = "none";
+                    tagA.style.display = tagB.style.display = divider.style.display = "";
+                    scheduleFit();
+                } catch {
+                    if (removed || source !== data || (index !== frame && !playing)) return;
+                    stopPlayback();
+                    frame = index;
+                    frameSlider.value = String(index);
+                    pair?.remove();
+                    pair = null;
+                    shownFrame = -1;
+                    tagA.style.display = tagB.style.display = divider.style.display = "none";
+                    frameLabel.textContent = `帧 ${index + 1} / ${data.a.length}`;
+                    placeholder.textContent = "预览帧读取失败，请重新运行";
+                    placeholder.style.display = "";
+                } finally {
+                    loading = false;
+                    if (source !== data || index !== frame) void loadFrame();
                 }
-            });
+            }
 
-            function applyData(d) {
-                data = d;
-                // 面板状态双写：properties 供刷新 / Alt 复制后恢复
-                node.properties.bz_cmp_data = d;
+            function drawVideo() {
+                if (media.readyState < 2) return;
+                const w = surface.width, h = surface.height;
+                const split = Math.round(w * pos);
+                if (split > 0) painter.drawImage(media, 0, 0, split, h, 0, 0, split, h);
+                if (split < w) painter.drawImage(media, w + split, 0, w - split, h, split, 0, w - split, h);
+            }
+
+            function presentVideo(time) {
+                if (removed || !data?.video || media.readyState < 2) return;
+                shownFrame = Math.max(0, Math.min(data.frames - 1, Math.floor(time * data.fps + 0.02)));
+                frameLabel.textContent = `帧 ${shownFrame + 1} / ${data.frames} · ${(shownFrame / data.fps).toFixed(2)} 秒`;
+                if (playing || media.ended) {
+                    frame = shownFrame;
+                    frameSlider.value = String(frame);
+                }
+                drawVideo();
+                surface.style.display = "";
                 placeholder.style.display = "none";
                 tagA.style.display = tagB.style.display = divider.style.display = "";
-                const n = d.a.length;
+            }
+
+            function watchVideoFrame() {
+                if (!playing || !data?.video) return;
+                if (media.requestVideoFrameCallback) {
+                    videoFrameId = media.requestVideoFrameCallback((_now, metadata) => {
+                        presentVideo(metadata.mediaTime);
+                        watchVideoFrame();
+                    });
+                } else {
+                    playRaf = requestAnimationFrame(() => {
+                        presentVideo(media.currentTime);
+                        watchVideoFrame();
+                    });
+                }
+            }
+
+            media.addEventListener("loadeddata", () => {
+                if (!data?.video) return;
+                if (frame === 0) presentVideo(0);
+                else selectFrame(frame);
+            });
+            media.addEventListener("seeked", () => presentVideo(media.currentTime));
+            media.addEventListener("ended", () => {
+                presentVideo(media.currentTime);
+                stopPlayback();
+                persist();
+            });
+            media.addEventListener("error", () => {
+                if (!data?.video) return;
+                stopPlayback();
+                shownFrame = -1;
+                surface.style.display = "none";
+                tagA.style.display = tagB.style.display = divider.style.display = "none";
+                placeholder.textContent = "预览视频读取失败，请重新运行";
+                placeholder.style.display = "";
+            });
+
+            function stopPlayback() {
+                playing = false;
+                cancelAnimationFrame(playRaf);
+                playRaf = 0;
+                if (videoFrameId) media.cancelVideoFrameCallback(videoFrameId);
+                videoFrameId = 0;
+                media.pause();
+                playButton.textContent = "播放";
+            }
+
+            function tick(now) {
+                const last = data.a.length - 1;
+                selectFrame(Math.min(last, playFrom + Math.floor((now - playStarted) * data.fps / 1000)));
+                if (shownFrame === last && frame === last) {
+                    stopPlayback();
+                    persist();
+                } else if (playing) {
+                    playRaf = requestAnimationFrame(tick);
+                }
+            }
+
+            playButton.addEventListener("click", () => {
+                if (playing) {
+                    stopPlayback();
+                    persist();
+                    return;
+                }
+                if (data?.video) {
+                    if (data.frames < 2 || media.readyState < 2) return;
+                    if (media.ended || frame === data.frames - 1) selectFrame(0);
+                    const source = data;
+                    playing = true;
+                    playButton.textContent = "暂停";
+                    media.play().then(() => {
+                        if (source === data && playing) watchVideoFrame();
+                    }).catch(() => {
+                        if (source === data) stopPlayback();
+                    });
+                    return;
+                }
+                if (!data?.fps || data.a.length < 2) return;
+                playFrom = frame === data.a.length - 1 ? 0 : frame;
+                playStarted = performance.now();
+                playing = true;
+                playButton.textContent = "暂停";
+                playRaf = requestAnimationFrame(tick);
+            });
+
+            function applyData(d, index = 0) {
+                stopPlayback();
+                data = d;
+                shownFrame = -1;
+                pair?.remove();
+                pair = null;
+                surface.style.display = "none";
+                tagA.style.display = tagB.style.display = divider.style.display = "none";
+                placeholder.style.display = "";
+                placeholder.textContent = d ? "读取对比画面…" : "运行一次后在此对比 A / B";
+                aspect = d?.width > 0 && d?.height > 0 ? d.width / d.height : 16 / 9;
+                const n = d?.frames ?? d?.a?.length ?? 0;
+                playButton.style.display = d?.fps && n > 1 ? "" : "none";
                 frameBar.style.display = n > 1 ? "" : "none";
                 frameSlider.max = String(Math.max(0, n - 1));
-                loadFrame(0);
+                frameLabel.textContent = "";
+                if (d?.video) {
+                    frame = Math.max(0, Math.min(n - 1, index));
+                    frameSlider.value = String(frame);
+                    surface.width = d.preview_width;
+                    surface.height = d.preview_height;
+                    media.src = viewURL(d, d.video);
+                } else {
+                    if (media.hasAttribute("src")) {
+                        media.removeAttribute("src");
+                        media.load();
+                    }
+                    if (d) selectFrame(index);
+                    else frame = 0;
+                }
+                persist();
                 scheduleFit();
-                node.graph?.change?.();
             }
-            node._bzCmpApply = applyData;
+
+            chainCallback(node, "onExecuted", function (output) {
+                const value = output?.bz_compare;
+                const d = Array.isArray(value) ? value[value.length - 1] : value;
+                if (!d?.video && (!d?.a?.length || !d?.b?.length)) return;
+                applyData(d);
+                node.graph?.change?.();
+            });
 
             // 分隔滑杆：用户直接操作，永远实时
             area.addEventListener("pointerdown", (e) => {
-                if (e.button !== 0 || !data) return;
+                if (e.button !== 0 || shownFrame < 0) return;
                 e.preventDefault();
                 e.stopPropagation();
                 area.setPointerCapture(e.pointerId);
                 const move = (ev) => {
                     const rect = area.getBoundingClientRect();
-                    if (rect.width > 0) setPos((ev.clientX - rect.left) / rect.width);
+                    const [left, width] = imageSpan();
+                    if (rect.width > 0) setPos(((ev.clientX - rect.left) / rect.width - left) / width);
                 };
                 move(e);
                 const up = () => {
                     area.removeEventListener("pointermove", move);
-                    area.removeEventListener("pointerup", up);
-                    area.removeEventListener("pointercancel", up);
+                    area.removeEventListener("lostpointercapture", up);
+                    persist();
+                    node.graph?.change?.();
                 };
                 area.addEventListener("pointermove", move);
-                area.addEventListener("pointerup", up);
-                area.addEventListener("pointercancel", up);
+                area.addEventListener("lostpointercapture", up);
             });
 
-            frameSlider.addEventListener("input", () => loadFrame(parseInt(frameSlider.value, 10) || 0));
+            frameSlider.addEventListener("input", () => {
+                stopPlayback();
+                selectFrame(Number(frameSlider.value));
+                persist();
+            });
+            frameSlider.addEventListener("change", () => node.graph?.change?.());
 
             // 宽度真值双写 + onResize 纠正：onResize 是尺寸唯一写入口，
             // 用户亲手拖边角记真值；Vue 覆盖 / Alt 副本 / configure 一律拉回。
             chainCallback(node, "onResize", function (size) {
-                if (node._bzCmpFixingW) return;
-                const truth = node.properties.bz_cmp_w;
-                if (app.canvas?.resizing_node === node) {
-                    node.properties.bz_cmp_w = size[0];
-                } else if (typeof truth === "number" && Math.abs(size[0] - truth) > 1) {
+                if (node._bzCmpFixingW || node._bzCmpFitting) return;
+                const savedW = node.properties.bz_cmp_w;
+                const truth = Number.isFinite(savedW) ? Math.max(PANEL_MINW, savedW) : null;
+                const vueNode = vueResizeHandle?.closest("[data-node-id]");
+                const userResize = app.canvas?.resizing_node === node ||
+                    (vueNode && vueNode === root.closest("[data-node-id]"));
+                if (userResize) {
+                    node.properties.bz_cmp_w = Math.max(PANEL_MINW, size[0]);
+                } else if (truth !== null && Math.abs(size[0] - truth) > 1) {
                     node._bzCmpFixingW = true;
-                    node.setSize([truth, size[1]]);
-                    node._bzCmpFixingW = false;
-                    return;
-                } else if (typeof truth !== "number") {
-                    node.properties.bz_cmp_w = size[0];
+                    try {
+                        node.setSize([truth, size[1]]);
+                    } finally {
+                        node._bzCmpFixingW = false;
+                    }
+                    node.setDirtyCanvas?.(true, true);
+                } else if (truth === null) {
+                    node.properties.bz_cmp_w = Math.max(PANEL_MINW, size[0]);
                 }
                 fit();
             });
 
-            if (typeof ResizeObserver !== "undefined") {
-                node._bzCmpRO = new ResizeObserver(() => fit());
-                node._bzCmpRO.observe(root);
-            }
+            const observer = new ResizeObserver(scheduleFit);
+            observer.observe(root);
             chainCallback(node, "onRemoved", function () {
-                node._bzCmpRO?.disconnect();
-                node._bzCmpRO = null;
+                removed = true;
+                stopPlayback();
+                media.removeAttribute("src");
+                media.load();
+                observer.disconnect();
+                cancelAnimationFrame(resizeRaf);
             });
-
-            node.size[0] = Math.max(node.size?.[0] ?? 0, PANEL_MINW);
-            declareHeight();
             scheduleFit();
 
             chainCallback(node, "onConfigure", function () {
-                const savedW = this.properties?.bz_cmp_w;
-                if (typeof savedW === "number" && savedW >= 240 && Math.abs(node.size[0] - savedW) > 1) {
-                    node._bzCmpFixingW = true;
-                    node.setSize([savedW, node.size[1]]);
-                    node._bzCmpFixingW = false;
-                }
-                const saved = this.properties?.bz_cmp_data;
-                if (saved && saved.a?.length) applyData(saved);
-                scheduleFit();
+                pinLabels();
+                const saved = node.properties.bz_cmp_data ?? panelWidget.value?.data;
+                const savedPos = node.properties.bz_cmp_pos ?? panelWidget.value?.pos;
+                const savedFrame = node.properties.bz_cmp_frame ?? panelWidget.value?.frame;
+                setPos(Number.isFinite(savedPos) ? savedPos : 0.5);
+                applyData(saved?.video || (saved?.a?.length && saved?.b?.length) ? saved : null,
+                          Number.isInteger(savedFrame) ? savedFrame : 0);
+                node.onResize(node.size);
             });
         });
     },

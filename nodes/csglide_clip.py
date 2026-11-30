@@ -39,6 +39,11 @@ except Exception:                     # pragma: no cover —— 单独跑自检�
 _META = {"format": "h3_motion_context_av_v1"}
 
 
+def _archive_stream_keys(keys):
+    return [k for k in ("video", "audio") if k in keys] + [
+        k for k in keys if k not in ("video", "audio")]
+
+
 def _streams(samples):
     if samples is None:
         return []
@@ -164,8 +169,7 @@ class CSGlideClipLoadCS(_NameMixin):
                          % (take, label, path))
 
         data = _st_load(path)
-        order = [k for k in ("video", "audio") if k in data]
-        order += [k for k in data.keys() if k not in order]
+        order = _archive_stream_keys(data)
         streams = [data[k] for k in order]
         if NestedTensor is None or len(streams) < 2:
             samples = streams[0]

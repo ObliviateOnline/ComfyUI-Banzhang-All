@@ -200,10 +200,28 @@ export function installReview(ui) {
        所以只能把创建动作推迟到产物确认之后，而不是在失败路径上补救。
        环境不支持（Firefox / 非 localhost）照旧降级为浏览器下载。 */
     const oldText = btn ? btn.textContent : "";
+    function paintProgress(label, percent) {
+      if (!btn) return;
+      const known = Number.isFinite(percent);
+      const value = known ? Math.max(0, Math.min(100, Math.floor(percent))) : null;
+      const mode = known ? "determinate" : "indeterminate";
+      const text = known ? `${label} ${value}%` : `${label}…`;
+      if (btn.dataset.exportProgress === mode && btn.textContent === text) return;
+      btn.dataset.exportProgress = mode;
+      btn.textContent = text;
+      btn.setAttribute("role", "progressbar");
+      btn.setAttribute("aria-label", label);
+      if (known) {
+        btn.style.setProperty("--gcast-export-progress", `${value}%`);
+        btn.setAttribute("aria-valuenow", String(value));
+      } else {
+        btn.removeAttribute("aria-valuenow");
+      }
+    }
     if (btn) {
       btn.dataset.busy = "1";
       btn.disabled = true;
-      btn.textContent = "拼片中…";
+      paintProgress("准备导出");
     }
     let merged = null;      // 拼接结果；非空 = 档案副本已生成
     try {
@@ -239,12 +257,15 @@ export function installReview(ui) {
           throw new Error(st.message || "导出任务已丢失，请重新导出");
         }
         if (st.state === "done") { data = st.result || {}; break; }
-        if (btn) btn.textContent = `拼片中…（${tick + 1} 秒）`;
+        const label = { preparing: "准备导出", encoding: "拼片", copying: "无损拼接",
+          muxing: "封装成片", muting: "去除音轨" }[st.phase] || "拼片中";
+        paintProgress(label, st.percent);
       }
       if (!data) throw new Error("导出超过 10 分钟仍未完成，请查看终端日志");
       if (data.ok === false) throw new Error(data.message || "拼接失败");
       merged = data;
       const secs = (data.seconds || 0).toFixed(1);
+      paintProgress("成片就绪", 100);
 
       /* 到这里后端已经拼完、档案副本已确认存在，才轮到用户选位置。
          顺序反过来就会在失败时留下 0 字节的空片子，见函数开头。 */
@@ -267,6 +288,7 @@ export function installReview(ui) {
       }
       let where;
       if (handle) {
+        paintProgress("写入文件");
         const fileRes = await api.fetchApi("/cglide/chain/export_film_file?name="
           + encodeURIComponent(name));
         if (fileRes.status === 404) {
@@ -275,7 +297,19 @@ export function installReview(ui) {
         if (!fileRes.ok) throw new Error("读回成片失败（HTTP " + fileRes.status + "）");
         const w = await handle.createWritable();
         try {
-          await fileRes.body.pipeTo(w);      // 流式写盘：不整块占内存
+          const size = Number(fileRes.headers.get("Content-Length"));
+          let body = fileRes.body;
+          if (size > 0) {
+            let received = 0;
+            body = body.pipeThrough(new TransformStream({
+              transform(chunk, controller) {
+                received += chunk.byteLength;
+                paintProgress("写入", Math.min(99, received * 100 / size));
+                controller.enqueue(chunk);
+              },
+            }));
+          }
+          await body.pipeTo(w);      // 流式写盘：不整块占内存
         } catch (e) {
           try { await w.abort(); } catch (_) {}   // 写一半失败：解锁文件别占着
           throw e;
@@ -302,6 +336,11 @@ export function installReview(ui) {
     } finally {
       if (btn) {
         btn.dataset.busy = "";
+        delete btn.dataset.exportProgress;
+        btn.style.removeProperty("--gcast-export-progress");
+        btn.removeAttribute("role");
+        btn.removeAttribute("aria-label");
+        btn.removeAttribute("aria-valuenow");
         btn.textContent = oldText || "⬇ 导出成片";
         ui.paintSegTools();
       }
@@ -643,7 +682,7 @@ export function installReview(ui) {
        序号就漂，名字才是唯一稳定契约。 */
     const normSlot = (o) =>
       (o.name || "").toLowerCase().replace(/[\s_]+/g, "");
-    const slotIdx = outputs.findIndex((o) => normSlot(o) === "整片潜空间");
+    const slotIdx = outputs.findIndex((o) => ["wholefilmlatent", "整片潜空间"].includes(normSlot(o)));
     const firstStageSlot = outputs.findIndex((o) => normSlot(o) === "潜空间");
     if (slotIdx < 0) {
       ui.lanesFlash("节点上没有「整片潜空间」口 —— 重启 ComfyUI 让后端节点定义刷新后再试");

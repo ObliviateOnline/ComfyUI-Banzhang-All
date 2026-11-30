@@ -40,7 +40,7 @@ import { enabledStages, disabledPostGroups } from "./bz_stage_flow.js";
 import { flushSegWrites } from "./bz_seg.js";
 
 const CAST = "CSGlideCastCS";
-let patched = false;
+const queueAlignKey = Symbol.for("banzhang.queueAlign.installed");
 
 /** 画布上的导演台节点（面板状态挂在 node.h3ui.st 上，与「全部渲染」同一份）。 */
 function castNodeOf() {
@@ -231,7 +231,9 @@ function snapshotsOf(workflow) {
 }
 
 function install() {
-  if (patched || !api || typeof api.queuePrompt !== "function") return false;
+  if (!api || typeof api.queuePrompt !== "function") return false;
+  // 记在 API 上，模块重载或外层还有其他扩展的包装时也只装一次。
+  if (api[queueAlignKey]) return true;
   const send = api.queuePrompt.bind(api);
   const orig = (number, submission, ...rest) => {
     if (submission?.workflow?.nodes && Object.values(submission.output || {}).some(
@@ -508,7 +510,7 @@ function install() {
     }
   };
 
-  patched = true;
+  api[queueAlignKey] = true;
   console.log("[班长] 画布运行对齐已安装");
   return true;
 }
