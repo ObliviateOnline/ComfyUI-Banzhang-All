@@ -64,6 +64,13 @@ Note: model weights carry their own license — the MiniMax H3 Community License
 
 ## Changelog
 
+### 2026-11-30
+
+- New: **smart shot slicer & seamless merge** — single-frame shot-cut detection, segments aligned to the MiniMax-H3 17n+5 frame grid, chunked downscaling to avoid memory spikes.
+- Improved: **video tools** — streaming batch decode/encode with uint8 output, async preview refresh, GPU-side latent diff; legacy workflows keep their old behavior.
+- Updated: Director Studio, ripple clip, video clip and related nodes.
+- Added: GPU comparison helper in core.
+
 ### 2026-11-28
 
 - New: **Plato's Key** text-encoder projection — projects a small native CLIP into H3's 5120-dim space; the result plugs straight into H3's CLIP input.
@@ -195,6 +202,13 @@ Please open a GitHub Issue and include your ComfyUI version plus the last lines 
 注意：模型权重有独立许可，MiniMax H3 Community License 含地域与营收门槛等限制，商用前请自行确认；`NOTICE.md` 所列第三方组件（尤其 `_h3mc/`，GPLv3）也不在可授权范围内，仍须遵守各自许可。
 
 ## 更新日志
+
+### 2026-11-30
+
+- 新增：**智能分镜切片 & 分镜无缝合并** —— 单帧级精准切镜检测、分段对齐 MiniMax-H3 的 17n+5 帧网格、分块缩放防内存暴涨。
+- 改进：**视频工具**流式分块解码/编码、uint8 批输出、异步预览刷新、GPU 侧计算潜空间变化量；旧工作流行为保持不变。
+- 更新：导演台、涟漪切片、视频剪辑等相关节点。
+- 新增：core 里的 GPU 对比辅助模块。
 
 ### 2026-11-28
 
