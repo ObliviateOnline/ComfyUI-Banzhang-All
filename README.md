@@ -77,6 +77,12 @@ Three ready-to-use workflows live in [`workflows/`](workflows/) — download a J
 
 ## Changelog
 
+### 2026-12-13
+
+- New: **smart H3 VRAM planning** — budgets by the actual sequence length of the current forward pass, with a live VRAM status panel; the legacy fixed-tier mode stays available.
+- Updated: **Tela engine** adds quantization options (int8 / bf16 / w4a8 / w4a4 / nvfp4), upscaler choices, window blending modes and reference-token / reference-cache controls.
+- Improved: SelfLift and SLA memory handling, queue alignment and painter-video front-end.
+
 ### 2026-12-12
 
 - New: **Tela three-pass engine** (config + execution nodes) with LoRA compatibility and an H3 weight-stream / prefetch policy for faster loading.
@@ -263,6 +269,12 @@ Please open a GitHub Issue and include your ComfyUI version plus the last lines 
 [`workflows/`](workflows/) 目录提供三个成品工作流，下载 JSON 直接拖进 ComfyUI 即可使用：标准三采、Tela 三采引擎、ACE Music 一键流。
 
 ## 更新日志
+
+### 2026-12-13
+
+- 新增：**H3 智能显存规划** —— 按当前前向的真实序列长度分配显存预算，配实时显存状态面板；旧版固定档模式保留。
+- 更新：**Tela 引擎**新增量化选项（int8／bf16／w4a8／w4a4／nvfp4）、超分选择、窗口混合模式、参考 token／参考缓存控制。
+- 优化：SelfLift 与 SLA 显存处理、队列对齐、painter-video 前端。
 
 ### 2026-12-12
 
