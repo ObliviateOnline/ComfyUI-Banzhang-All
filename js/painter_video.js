@@ -847,43 +847,12 @@ let _bakeWatch = null;
 app.registerExtension({
     name: "banzhang.VideoCombine",
     async setup() {
-        // 节点开始执行时清位：本次运行尚未产出视频，防止失败/空跑的耗时覆盖上次真实值
-        api.addEventListener("executing", ({detail}) => {
-            // 兼容新版 ComfyUI: executing payload 为 {node, display_node, prompt_id} 字典
-            const nodeId = (detail && typeof detail === "object") ? detail.node : detail;
-            if (!nodeId) return;
-            const node = app.graph.getNodeById(nodeId);
-            if (!node || node.type !== "banzhangVideoCombine") return;
-            node._bz_run_has_output = false;
-        });
-
         // 调色导出进度：后端每批广播一次已处理帧数，这里只更新缓存值，
         // 显示由「应用并导出」按钮的定时器统一读，避免事件回调直接改 DOM
         api.addEventListener("banzhang.bake.progress", ({ detail }) => {
             if (!_bakeWatch || !detail || detail.src !== _bakeWatch.src) return;
             _bakeWatch.done = detail.done;
             _bakeWatch.total = detail.total;
-        });
-
-        // 监听累计执行时间事件：只更新缓存值，渲染统一由 updateInfoPanel 完成
-        api.addEventListener("Banzhang-DevUtils.ExecutionTime.executed", ({detail}) => {
-            if (!detail.formatted_cumulative_time) return;
-            const node = app.graph.getNodeById(detail.node);
-            if (!node || node.type !== "banzhangVideoCombine") return;
-
-            // 本次运行未产出视频（如输入断开导致报错）时不覆盖上次累计耗时
-            if (node._bz_run_has_output !== true) return;
-
-            node.bz_et_formatted_cumulative_time = detail.formatted_cumulative_time;
-
-            // 累计耗时来自运行时事件，不随工作流序列化；这里同步缓存到 properties，
-            // 以便刷新/重启后 onConfigure 恢复常显
-            if (node.properties) node.properties["bz_et_cumulative_time"] = detail.formatted_cumulative_time;
-
-            // 已渲染过详情面板则整体重渲染（保证高度与累计行一致）
-            if (node._painter_last_detail && node._bzUpdateInfoPanel) {
-                node._bzUpdateInfoPanel(node._painter_last_detail);
-            }
         });
     },
     async beforeRegisterNodeDef(nodeType, nodeData) {
@@ -1144,17 +1113,14 @@ app.registerExtension({
         nodeType.prototype.onExecuted = function (message) {
             const data = message?.painter_output?.[0];
             if (data?.filename) {
-                // 本次运行产出了视频：更新预览与详情，并允许累计耗时事件更新缓存
-                this._bz_run_has_output = true;
-                this.properties["painter_output_cache"] = data;
+                this.properties.painter_output_cache = data;
+                // 旧工作流单独保存耗时。新片缺少计时时也不能沿用上一条记录。
+                delete this.properties.bz_et_cumulative_time;
                 updateVideoPreview(this, data);
                 if (message?.detail_info?.[0]) {
                     this.properties["detail_info_cache"] = message.detail_info[0];
                     updateInfoPanel(this, message.detail_info[0]);
                 }
-            } else {
-                // 本次未产出视频（失败/空跑/无输入）：预览与详情面板保持原状不动
-                this._bz_run_has_output = false;
             }
             this.setDirtyCanvas(true, true);
         };
@@ -1186,10 +1152,6 @@ app.registerExtension({
             const pn = Number(node.properties?.["bz_painter_frames"]);
             if (pf > 0) node._painter_fps = pf;
             if (pn > 0) node._painter_frames = pn;
-            // 先恢复累计耗时（运行态数据），否则渲染详情时会因实例属性为空而跳过该行
-            if (node.properties?.["bz_et_cumulative_time"]) {
-                node.bz_et_formatted_cumulative_time = node.properties["bz_et_cumulative_time"];
-            }
             // 画面高度不再从存档恢复：bz_preview_h 是「拖多高＝画面多高」时代的像素快照，
             // 与现代节点宽度、当前视频比例都对不上，恢复它等于把黑边请回来。
             // 现在读档后的第一帧用默认高度占位，拿到视频宽高比后 fitHeight 按真值重排。
@@ -1297,11 +1259,6 @@ app.registerExtension({
             } catch (_) {}
         };
 
-        // 暴露给 setup 事件监听，用于累计耗时事件到达后整体重渲染
-        nodeType.prototype._bzUpdateInfoPanel = function (infoText) {
-            updateInfoPanel(this, infoText);
-        };
-
         // ────────────────────────────────────────────
         // 解析详情文本 → 结构化字段
         // 后端格式: "📂 文件名称 : value" → 在第一个冒号处切分
@@ -1382,16 +1339,11 @@ app.registerExtension({
             let panel = container.querySelector(".painter-info-panel");
 
             const fields = parseDetailText(infoText);
-            node._painter_last_detail = infoText;
 
-            // 帧率与帧数由后端随 painter_output 直给（见 updateVideoPreview）。
-            // 早先从详情面板文本里正则抠「帧率」，抠不到就默认 24，各片段真实
-            // 帧率不一致时同步基准整体错位。
-
-            // 注入累计执行时间（从工作流开始到本节点完成）
-            if (node.bz_et_formatted_cumulative_time) {
-                fields.splice(0, 0, { label: "⏱️ 累计耗时", value: node.bz_et_formatted_cumulative_time });
-            }
+            // 通用计时事件可能晚到，面板与复制内容只读取当前预览绑定的值。
+            const elapsed = node.properties.painter_output_cache?.bz_et_cumulative_time
+                || node.properties.bz_et_cumulative_time || "未记录";
+            fields.unshift({ label: "⏱️ 累计耗时", value: elapsed });
 
             const { html, pathValue, fieldCount } = buildInfoPanelHTML(fields);
             // 面板高度的推算依据：DOM 未挂载时也能算，折叠/展开复用。
@@ -1559,11 +1511,7 @@ app.registerExtension({
             const copyAllBtn = panel.querySelector("[data-action='copy-all']");
             copyAllBtn.addEventListener("click", (e) => {
                 e.stopPropagation();
-                // 累计耗时是运行态数据（渲染时注入，不在 infoText 中），复制时补上
-                let copyText = infoText;
-                if (node.bz_et_formatted_cumulative_time) {
-                    copyText = `⏱️ 累计耗时 : ${node.bz_et_formatted_cumulative_time}\n` + infoText;
-                }
+                const copyText = `⏱️ 累计耗时 : ${elapsed}\n` + infoText;
                 navigator.clipboard.writeText(copyText).then(() => showToast(panel));
             });
 

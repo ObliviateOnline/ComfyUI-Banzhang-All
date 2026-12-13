@@ -25,7 +25,8 @@ from ..core.h3_fast_encode import align_h3_frames, compress_ref_video_frames
 from ..core.tela_runtime import media_env, resolve_executable
 from ..core.tela_lora_compat import stage_compatible_lora
 from .csglide_cast import (
-    MIN_REF_FRAMES, REF_IMAGE_SHORT_EDGE, _filter_refs_by_prompt, _fit_long, _load_video_frames,
+    MIN_REF_FRAMES, REF_IMAGE_SHORT_EDGE, _archive_state_stamp, _audio_driver_stamp,
+    _filter_refs_by_prompt, _fit_long, _load_video_frames, _load_video_tail,
     _merge_db_authority, _ref_target_long, _resolve_wired_content, _round_canvas, _seg_dir_of,
     alias_table, build_tag_map, expand_aliases, normalize_refs, parse_h3_data,
 )
@@ -40,12 +41,41 @@ SAMPLERS = ("euler", "lcm", "piflow", "euler_ancestral", "res_multistep",
             "dpmpp_2m", "dpmpp_2m_sde", "er_sde", "dpmpp_3m_sde")
 SCHEDULERS = ("12/3", "6/3", "3/3", "1/1")
 VRAM_BUDGETS = (AUTO, "6gb", "8gb", "12gb", "16gb", "24gb", "32gb")
+UPSCALERS = (OFF, "relayvsr", "seedvr2", "seedvr2-7b")
+QUANT_DITS = (AUTO, "int8", "bf16", "w4a8", "w4a4", "nvfp4", "nvfp4a8")
+WINDOW_BLENDS = ("auto", "warmup", "pin", "average")
+REF_TOKENS = ("full", "codec", "pcrg")
+REF_CACHES = ("auto", "off", "dna")
 MAX_LORAS = 10
 
 
 def _choices(category):
     return sorted(name for name in folder_paths.get_filename_list(category)
                   if name.lower().endswith(".safetensors"))
+
+
+def _plato_dir():
+    return Path(folder_paths.models_dir).resolve() / "plato_keys"
+
+
+def _plato_choices():
+    root = _plato_dir()
+    if not root.is_dir():
+        return []
+    return sorted(
+        str(p.relative_to(root)) for p in root.rglob("*.safetensors") if p.is_file()
+    )
+
+
+def _plato_path(name):
+    root = _plato_dir()
+    rel = Path(name)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError(f"Tela Plato Key 路径无效：{name}")
+    full = (root / rel).resolve()
+    if not full.is_relative_to(root) or not full.is_file():
+        raise ValueError(f"Tela 找不到所选 Plato Key：{name}")
+    return full
 
 
 def _config_inputs():
@@ -80,6 +110,16 @@ def _sampling_inputs():
         "spark_topk": ("FLOAT", {"default": 0.2, "min": 0.05, "max": 0.95, "step": 0.05}),
         "spark_warmup": ("FLOAT", {"default": 0.2, "min": 0.0, "max": 1.0, "step": 0.05}),
         "vram_budget": (list(VRAM_BUDGETS),),
+        "steps_2": ("INT", {"default": 0, "min": 0, "max": 80}),
+        "steps_3": ("INT", {"default": 0, "min": 0, "max": 80}),
+        "upscaler": (list(UPSCALERS),),
+        "plato_key": ([NONE, *_plato_choices()],),
+        "quant_dit": (list(QUANT_DITS),),
+        "window_frames": ("INT", {"default": 0, "min": 0, "max": 600}),
+        "window_overlap": ("INT", {"default": 22, "min": 0, "max": 120}),
+        "window_blend": (list(WINDOW_BLENDS),),
+        "ref_tokens": (list(REF_TOKENS),),
+        "ref_cache": (list(REF_CACHES),),
     }
 
 
@@ -524,6 +564,53 @@ def _vram_options(settings):
     return args, {"vram_budget": budget}
 
 
+def _extra_options(settings):
+    upscaler = settings.get("upscaler", OFF)
+    if upscaler not in UPSCALERS:
+        raise ValueError("Tela 内置超分选项无效。")
+    quant_dit = settings.get("quant_dit", AUTO)
+    if quant_dit not in QUANT_DITS:
+        raise ValueError("Tela DiT 量化精度选项无效。")
+    window_frames = int(settings.get("window_frames", 0) or 0)
+    window_overlap = int(settings.get("window_overlap", 22) or 0)
+    window_blend = settings.get("window_blend", "auto")
+    if window_frames < 0 or window_overlap < 0 or window_blend not in WINDOW_BLENDS:
+        raise ValueError("Tela 长视频窗口参数无效。")
+    ref_tokens = settings.get("ref_tokens", "full")
+    ref_cache = settings.get("ref_cache", "auto")
+    if ref_tokens not in REF_TOKENS or ref_cache not in REF_CACHES:
+        raise ValueError("Tela 参考压缩或缓存选项无效。")
+    plato_key = settings.get("plato_key", NONE)
+    args = []
+    if quant_dit != AUTO:
+        args += ["--quant", f"dit={quant_dit}"]
+    if plato_key not in (None, "", NONE):
+        args += ["--plato-key", str(_plato_path(plato_key))]
+    if window_frames > 0:
+        args += ["--window-frames", str(window_frames),
+                 "--window-overlap", str(window_overlap),
+                 "--window-blend", window_blend]
+    if ref_tokens != "full":
+        args += ["--ref-tokens", ref_tokens]
+    if ref_cache != "auto":
+        args += ["--ref-cache", ref_cache]
+    record = {
+        "upscaler": upscaler, "plato_key": plato_key or NONE, "quant_dit": quant_dit,
+        "window_frames": window_frames, "window_overlap": window_overlap,
+        "window_blend": window_blend, "ref_tokens": ref_tokens, "ref_cache": ref_cache,
+    }
+    return args, upscaler, record
+
+
+def _stage_steps(settings, stage, base_steps, base_sigmas):
+    if stage == 1:
+        return base_steps, base_sigmas
+    override = int(settings.get(f"steps_{stage}", 0) or 0)
+    if override > 0:
+        return override, []
+    return base_steps, base_sigmas
+
+
 def _file_stamp(path):
     try:
         info = os.stat(path)
@@ -594,7 +681,155 @@ def _eta_load():
     return history
 
 
-def _render_stages(settings, cfg, work, exe, log_dir, run, first_frame, last_frame):
+def _driver_audio_path(name, cid, work):
+    """读取导演台音频轴为当前段切好的驱动音频（meta['bzsa.driver'][cid]），转 WAV 供 --audio 使用。"""
+    if not name or not cid:
+        return None
+    try:
+        directory = csglide_store.chain_dir(name)
+        if not directory or not csglide_store.has_db(directory):
+            return None
+        conn = csglide_store._connect(directory, create=False)
+        if conn is None:
+            return None
+        info = (csglide_store._meta_get(conn, "bzsa.driver", {}) or {}).get(cid)
+    except Exception as exc:
+        _console_line("音频轴", f"读取驱动音频档案失败，回退自由生成音轨：{exc}")
+        return None
+    if not isinstance(info, dict) or int(info.get("v") or 0) != 1 or not info.get("file"):
+        return None
+    source = resolve_asset(str(info["file"]))
+    if source is None:
+        _console_line("音频轴", f"找不到驱动音频文件 {info['file']}，回退自由生成音轨。")
+        return None
+    wav = work / "driver.wav"
+    _convert_media(["-i", str(source), "-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", str(wav)], "音频轴驱动")
+    _console_line("音频轴", f"已接入时间轴驱动音频：{Path(source).name}")
+    return wav
+
+
+def _cont_first_frame(cfg, name, cid, work, has_first_frame):
+    """多段续接桥接：将上一段成片尾帧抽为本段首帧（Tela 走视觉续接，非潜空间续拍）。"""
+    cont = cfg.get("cont") or {}
+    cont_file = str(cont.get("file") or "").strip()
+    wants_cont = bool(cont_file or cont.get("latent_file"))
+    if not wants_cont:
+        return []
+    if has_first_frame:
+        _console_line("续接", "本段已显式指定首帧，保留用户首帧。")
+        return []
+    if not cont_file and name and cid:
+        try:
+            from .. import csglide_chain as chain
+            rows = (chain.film_summary(name).get("clips") or [])
+            idx = next((i for i, r in enumerate(rows) if str(r.get("id") or "") == str(cid)), -1)
+            if idx > 0:
+                prev = rows[idx - 1]
+                cont_file = str(prev.get("file") or prev.get("path") or "").strip()
+        except Exception:
+            cont_file = ""
+    if not cont_file:
+        raise ValueError("Tela 多段续接找不到上一段成片视频，请先生成上一段或关闭续拍。")
+    tail = _load_video_tail(cont_file, 1, float(cont.get("start") or 0.0))
+    if tail is None or len(tail) == 0:
+        raise ValueError(f"Tela 无法读取上一段成片尾帧：{cont_file}")
+    path = _save_frame(tail[-1:], work / "cont_first.png")
+    _console_line("续接", "已取上一段成片尾帧作为本段首帧进行视觉续接（Tela 不使用潜空间续拍）。")
+    return ["--first-frame", str(path)]
+
+
+def _board_pin_args(name, cid, frames, existing_flags, work):
+    """图片轴桥接：把落在当前段 [clip_from, clip_to) 内的图片锚映射为首/尾帧或 --ref + --pins。"""
+    if not name or not cid:
+        return []
+    try:
+        from .. import csglide_chain as chain
+        entries = chain.board_of(name)
+        if not entries:
+            return []
+        rows = (chain.film_summary(name).get("clips") or [])
+        row = next((r for r in rows if str(r.get("id") or "") == str(cid)), None)
+        if row is None:
+            return []
+        cf = int(row.get("clip_from") or 0)
+        ct = int(row.get("clip_to") or cf)
+    except Exception as exc:
+        _console_line("图片轴", f"读取分镜轨失败，本次不挂图片锚：{exc}")
+        return []
+    has_first = "--first-frame" in existing_flags
+    has_last = "--last-frame" in existing_flags
+    used = set()
+    if has_first:
+        used.add(0)
+    if has_last:
+        used.add(frames - 1)
+    # 统计已有 --ref 的图片槽位数（--pins 与每个 --ref 图片按位置一一对应）
+    existing_ref_imgs = 0
+    for i, tok in enumerate(existing_flags):
+        if tok == "--ref" and i + 1 < len(existing_flags):
+            ref_val = existing_flags[i + 1].split(":")[0].lower()
+            if ref_val.endswith((".png", ".jpg", ".jpeg", ".webp")):
+                existing_ref_imgs += 1
+    extra_flags = []
+    pin_refs = []
+    pin_indices = []
+    for idx, ent in enumerate(entries, 1):
+        at = int(ent.get("at") or 0)
+        if not (cf <= at < ct):
+            continue
+        local = max(0, min(frames - 1, at - cf))
+        if local in used:
+            orig = local
+            while local in used and local < frames:
+                local += 1
+            if local >= frames:
+                local = orig - 1
+                while local in used and local >= 0:
+                    local -= 1
+            if local < 0 or local >= frames:
+                continue
+        img_file = ent.get("file")
+        if not img_file:
+            continue
+        try:
+            frame = load_image(img_file)
+            saved = _save_frame(frame, work / f"board-{idx}.png")
+        except Exception as exc:
+            _console_line("图片轴", f"跳过无法读取的分镜图 {img_file}：{exc}")
+            continue
+        used.add(local)
+        if local == 0 and not has_first:
+            extra_flags.extend(("--first-frame", str(saved)))
+            has_first = True
+        elif local == frames - 1 and not has_last:
+            extra_flags.extend(("--last-frame", str(saved)))
+            has_last = True
+        else:
+            pin_refs.extend(("--ref", str(saved)))
+            pin_indices.append(str(local))
+    if pin_indices:
+        pins = ["none"] * existing_ref_imgs + pin_indices
+        extra_flags.extend(pin_refs)
+        extra_flags.extend(("--pins", ",".join(pins)))
+    if extra_flags:
+        total = (1 if (has_first and "--first-frame" in extra_flags) else 0) + (
+            1 if (has_last and "--last-frame" in extra_flags) else 0) + len(pin_indices)
+        _console_line("图片轴", f"已接入 {total} 张分镜关键帧锚点。")
+    return extra_flags
+
+
+def _lora_apply_mode(settings):
+    """官方限制：预量化 INT4/NVFP4 底模与 w4a8/nvfp4 量化模式需使用 :branch，INT8/BF16 用 :fold。"""
+    quant = settings.get("quant_dit", AUTO)
+    if quant in ("w4a8", "w4a4", "nvfp4", "nvfp4a8"):
+        return "branch"
+    if re.search(r"[-_](?:int4|nvfp4)\b", str(settings.get("model") or ""), re.I):
+        return "branch"
+    return "fold"
+
+
+def _render_stages(settings, cfg, work, exe, log_dir, run, first_frame, last_frame,
+                   name="", cid=""):
     sampler, scheduler, steps, sigmas = _sampling_options(settings)
     model, loras, lora_notes = _stage_options(settings, work)
     for note in lora_notes:
@@ -602,18 +837,25 @@ def _render_stages(settings, cfg, work, exe, log_dir, run, first_frame, last_fra
         run.emit("preparing", note, force=True)
     spark_args, spark_record = _spark_options(settings)
     vram_args, vram_record = _vram_options(settings)
+    extra_args, upscaler, extra_record = _extra_options(settings)
     asset_args = _asset_args(settings)
     keyframes = _keyframe_args(cfg, first_frame, last_frame, work) if cfg["mode"] == "fl2va" else []
     ref_args, prompt = _reference_args(cfg, work, keyframes)
-    prompt_path = work / "prompt.txt"
-    prompt_path.write_text(prompt or "A continuous cinematic shot.", encoding="utf-8")
-    env = media_env()
     width = max(32, int(cfg["width"]) // 32 * 32)
     height = max(32, int(cfg["height"]) // 32 * 32)
     frames = int(cfg["length"])
     if frames < 5 or (frames - 5) % 17:
         raise ValueError("Tela 三采要求导演台帧数符合 17n+5，请检查段落时长。")
+    # 导演台三大能力桥接：多段尾帧续接 / 图片轴关键帧 / 音频轴驱动
+    ref_args = list(ref_args)
+    ref_args += _cont_first_frame(cfg, name, cid, work, "--first-frame" in ref_args)
+    ref_args += _board_pin_args(name, cid, frames, ref_args, work)
+    driver_wav = _driver_audio_path(name, cid, work)
+    prompt_path = work / "prompt.txt"
+    prompt_path.write_text(prompt or "A continuous cinematic shot.", encoding="utf-8")
+    env = media_env()
     seed = settings["noise_seed_value"]
+    lora_mode = _lora_apply_mode(settings)
     mm.unload_all_models()
     mm.soft_empty_cache()
     progress = ProgressBar(run.total)
@@ -626,10 +868,12 @@ def _render_stages(settings, cfg, work, exe, log_dir, run, first_frame, last_fra
               "audio_vae": settings.get("audio_vae", AUTO),
               **spark_record,
               **vram_record,
+              **extra_record,
               "loras": [{"file": name, "strength": strength} for name, strength, _ in loras],
               **({"lora_compat": lora_notes} if lora_notes else {}),
               "director_mode": cfg["mode"], "requested_ref_encode_mode": cfg["ref_encode_mode"],
-              "requested_ref_scale_hd": cfg["ref_scale_hd"], "stages": []}
+              "requested_ref_scale_hd": cfg["ref_scale_hd"],
+              "driver_audio": bool(driver_wav), "stages": []}
     run.history = _eta_load()
     est_w, est_h = width, height
     for stage in range(1, run.total + 1):
@@ -638,43 +882,57 @@ def _render_stages(settings, cfg, work, exe, log_dir, run, first_frame, last_fra
             est_w = max(est_w, round(est_w * scale / 32) * 32)
             est_h = max(est_h, round(est_h * scale / 32) * 32)
         denoise = 1.0 if stage == 1 else settings[f"denoise_{stage}"]
-        key = _eta_key(frames, steps, est_w, est_h, sampler, scheduler, cfg["mode"],
+        st_steps, _ = _stage_steps(settings, stage, steps, sigmas)
+        key = _eta_key(frames, st_steps, est_w, est_h, sampler, scheduler, cfg["mode"],
                        spark_record["spark"], vram_record["vram_budget"], denoise, stage)
         run.set_estimate(stage, key, run.history.get(key))
     for stage in range(1, run.total + 1):
         output = work / f"s{stage}.mp4"
+        is_final = stage == run.total
+        st_steps, st_sigmas = _stage_steps(settings, stage, steps, sigmas)
+        # 中间阶段用无损 4:4:4 接力，消除多次 --canvas 重编码造成的色度与细节损失；最终成片保持通用 yuv420p。
+        codec_args = ["--crf", "10"] if is_final else ["--crf", "0", "--pix-fmt", "yuv444p"]
         cmd = [str(exe), "render", "--checkpoint", str(model), "--lora", "none",
                "--prompt", "@" + str(prompt_path), "--frames", str(frames), "--seed", str(seed),
                "--cfg", "1", "--shift", scheduler, "--sampler", sampler, "--preview", "off",
-               "--steps", str(steps), *spark_args, *vram_args, "--crf", "10", *asset_args]
-        if sigmas:
-            cmd += ["--knots", ",".join(str(value) for value in sigmas)]
+               "--steps", str(st_steps), *spark_args, *vram_args, *extra_args,
+               *codec_args, *asset_args]
+        if st_sigmas:
+            cmd += ["--knots", ",".join(str(value) for value in st_sigmas)]
         for _, strength, path in loras:
-            cmd += ["--lora", f"{path}:{strength}:fold"]
+            cmd += ["--lora", f"{path}:{strength}:{lora_mode}"]
         if stage == 1:
-            cmd += ["--audio", "generate", *ref_args]
+            audio_arg = str(driver_wav) if driver_wav else "generate"
+            cmd += ["--audio", audio_arg, *ref_args]
         else:
             scale = settings[f"scale_{stage}"]
             width = max(width, round(width * scale / 32) * 32)
             height = max(height, round(height * scale / 32) * 32)
-            cmd += ["--canvas", str(outputs[-1]), "--audio", str(outputs[0]),
+            audio_arg = str(driver_wav) if driver_wav else str(outputs[0])
+            cmd += ["--canvas", str(outputs[-1]), "--audio", audio_arg,
                     "--denoise", str(settings[f"denoise_{stage}"])]
+        verify_w, verify_h = width, height
+        if is_final and upscaler != OFF:
+            cmd += ["--upscaler", upscaler]
+            verify_w, verify_h = width * 2, height * 2
         label = ("一采", "二采", "三采")[stage - 1]
         denoise = 1.0 if stage == 1 else settings[f"denoise_{stage}"]
         record["stages"].append({
-            "stage": label, "width": width, "height": height, "frames": frames,
-            "requested_steps": steps, "denoise": denoise,
+            "stage": label, "width": verify_w, "height": verify_h, "frames": frames,
+            "requested_steps": st_steps, "denoise": denoise,
+            **({"upscaler": upscaler} if is_final and upscaler != OFF else {}),
         })
         log_path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-        detail = (f"{width}×{height} / {frames} 帧 / {sampler} / "
-                  f"基础 {steps} 步 / 重绘强度 {denoise:g}")
+        up_note = f" + {upscaler} 2×" if is_final and upscaler != OFF else ""
+        detail = (f"{width}×{height}{up_note} / {frames} 帧 / {sampler} / "
+                  f"基础 {st_steps} 步 / 重绘强度 {denoise:g}")
         _console_line(label, detail)
         run.begin_stage(stage, detail)
         try:
             _run([*cmd, "--size", f"{width}x{height}", "-o", str(output)], work, env,
                  log_dir / f"s{stage}.log", label, lambda line: run.emit("running", line),
                  heartbeat=run.tick)
-            _verify_clip(output, width, height, frames)
+            _verify_clip(output, verify_w, verify_h, frames)
         except Exception as exc:
             raise RuntimeError(f"Tela {label}失败：{exc}") from exc
         elapsed = run.finish_stage()
@@ -726,6 +984,19 @@ class H3TelaRender(H3TelaEngine):
             names = []
         for name in names:
             stamps.append(_file_stamp(folder_paths.get_full_path("loras", name)))
+        plato = settings.get("plato_key")
+        if plato not in (None, "", NONE):
+            try:
+                stamps.append(_file_stamp(_plato_path(plato)))
+            except ValueError:
+                stamps.append("missing")
+        director_raw = settings.get("director")
+        if isinstance(director_raw, str) and director_raw:
+            try:
+                stamps.append(_audio_driver_stamp(director_raw))
+                stamps.append(_archive_state_stamp(director_raw))
+            except Exception:
+                pass
         return json.dumps(settings, sort_keys=True, ensure_ascii=False) + "|" + "|".join(stamps)
 
     def render(self, director, prompt_text=None, refs=None, stage_count=3,
@@ -784,14 +1055,9 @@ class H3TelaRender(H3TelaEngine):
         cid = resolve_clip_id(name, identity.get("clip") or "", shot, chain.film_summary)
         if not cid:
             raise ValueError("找不到导演台当前段的档案，请先刷新时间轴。")
-        cont = cfg.get("cont") or {}
-        if cont.get("file") or cont.get("latent_file"):
-            raise ValueError("Tela 当前只支持独立段。请关闭续拍后再运行。")
         route = cfg.get("chain") or identity
         if route.get("pin_head") or route.get("pin_tail"):
-            raise ValueError("Tela 首版要求独立重拍，请将头尾保留帧数设为 0。")
-        if run.total > 1 and cfg["mode"] == "fl2va":
-            raise ValueError("Tela 首尾帧模式目前支持一采。请将「出片到」设为一采。")
+            _console_line("准备", "Tela 不支持潜空间头尾保留重拍，将按正常整段生成。")
         if cfg["mode"] == "ref2va" and (first_frame is not None or last_frame is not None
                                        or cfg.get("first") or cfg.get("last")):
             _console_line("准备", "当前导演台为多参考模式，首尾帧约束在「首/尾帧」模式下生效。")
@@ -810,7 +1076,7 @@ class H3TelaRender(H3TelaEngine):
         temp_root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="tela-job-", dir=temp_root) as directory:
             clips = _render_stages(settings, cfg, Path(directory), exe, log_dir, run,
-                                   first_frame, last_frame)
+                                   first_frame, last_frame, name=name, cid=cid)
             for file in clips:
                 shutil.move(file, dest / file.name)
         return {"ui": {"videos": [

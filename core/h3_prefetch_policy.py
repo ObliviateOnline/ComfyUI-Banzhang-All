@@ -274,7 +274,7 @@ class _Budget:
         self.headroom = headroom * MIB
         self.shares = {}
 
-    def apply(self, model):
+    def apply(self, model, *, adaptive=False):
         arenas = {}
         for block in model.blocks:
             for module in block.modules():
@@ -282,11 +282,16 @@ class _Budget:
                 if region is not None:
                     arenas[region[0]] = None
         if not arenas:
+            if adaptive:
+                LOG.warning("当前模型没有可管理的动态权重页，保留原生权重管理。")
             return
         free, _ = torch.cuda.mem_get_info(self.device)
         loaded = sum(a.loaded_size() for a in arenas)
         # 预算与整卡峰值分开：权重最多占「可用＋已驻留－激活/工作区/搬运余量」
         budget = min(self.limit, max(0, free + loaded - self.headroom))
+        if adaptive and budget < PAGE * len(arenas):
+            LOG.warning("预计计算空间不足，权重降至每区一页，仍可能需要缩短视频或降低分辨率。")
+            budget = PAGE * len(arenas)
         if budget < PAGE:
             LOG.info("可用显存 %.0f MiB，预留 %.0f MiB 后不足一页，跳过权重驻留预算。",
                      free / MIB, self.headroom / MIB)

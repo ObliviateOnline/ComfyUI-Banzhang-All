@@ -1,6 +1,7 @@
 """Tela 安装、已有引擎扫描和版本选择。"""
 
 import asyncio
+import ctypes
 import hashlib
 import ipaddress
 import json
@@ -161,20 +162,58 @@ def _run(command, *, env=None, cwd=None):
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
+def _cuda_version_from_nvcuda():
+    """直接向驱动 DLL 询问最高 CUDA 版本，不受 nvidia-smi 文本表头变更或 PATH 缺失影响。"""
+    try:
+        dll = ctypes.WinDLL("nvcuda.dll")
+        version = ctypes.c_int(0)
+        if dll.cuDriverGetVersion(ctypes.byref(version)) != 0 or version.value <= 0:
+            return None
+        return version.value // 1000, (version.value % 1000) // 10
+    except (OSError, AttributeError):
+        return None
+
+
+def _parse_smi_cuda(text):
+    # 兼容旧表头「CUDA Version:」与 621.x 新表头「CUDA UMD Version:」及后续同类变体。
+    found = re.search(r"CUDA(?:\s+[A-Za-z0-9_-]+)?\s+Version:\s*(\d+)\.(\d+)", text or "")
+    return (int(found[1]), int(found[2])) if found else None
+
+
 def _variant():
     if platform.system() != "Windows" or platform.machine().lower() not in ("amd64", "x86_64"):
         raise ValueError("节点安装目前支持 Windows x64。")
     smi = shutil.which("nvidia-smi") or str(Path(os.environ.get("ProgramFiles", "C:/Program Files"))
                                            / "NVIDIA Corporation" / "NVSMI" / "nvidia-smi.exe")
+    version = None
+    smi_missing = False
+    smi_fail = None
     try:
-        info = _run([smi]).stdout
-    except OSError as exc:
-        raise ValueError("未检测到 NVIDIA 驱动。请安装或更新驱动后重试。") from exc
-    # 新驱动（如 621.x）把表头 CUDA Version 改名 CUDA UMD Version，两者同义，都要认。
-    found = re.search(r"CUDA(?:\s+UMD)?\s+Version:\s*(\d+)\.(\d+)", info)
-    if not found or tuple(map(int, found.groups())) < (12, 8):
-        raise ValueError("当前 NVIDIA 驱动需要支持 CUDA 12.8 或更高版本。")
-    return "cu134" if int(found[1]) >= 13 else "cu128"
+        result = _run([smi])
+    except OSError:
+        smi_missing = True
+    else:
+        if result.returncode == 0:
+            version = _parse_smi_cuda(result.stdout)
+        else:
+            brief = ((result.stderr or result.stdout or "").strip().splitlines() or [""])[0][:120]
+            smi_fail = (result.returncode, brief)
+    if version is None:
+        version = _cuda_version_from_nvcuda()
+    if version is None:
+        if smi_missing:
+            raise ValueError("未检测到 NVIDIA 驱动。请安装或更新驱动后重试。")
+        if smi_fail is not None:
+            code, brief = smi_fail
+            detail = f"：{brief}" if brief else ""
+            raise ValueError(f"无法读取 NVIDIA 驱动 CUDA 版本（nvidia-smi 退出码 {code}{detail}），请检查显卡驱动状态。")
+        raise ValueError("未能从 NVIDIA 驱动识别 CUDA 版本，请检查显卡驱动或改用「使用已有引擎」。")
+    if version < (12, 8):
+        raise ValueError(
+            f"当前 NVIDIA 驱动支持的最高 CUDA 为 {version[0]}.{version[1]}，"
+            "需要支持 CUDA 12.8 或更高版本（请升级显卡驱动）。"
+        )
+    return "cu134" if version[0] >= 13 else "cu128"
 
 
 def _official_open(url, *, timeout=20, headers=None, method="GET"):

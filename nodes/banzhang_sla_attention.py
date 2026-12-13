@@ -20,6 +20,9 @@ MiniMax-H3 走的是官方那条「块级替换」路子：QKV 每 4096 个 toke
 """
 
 import logging
+import math
+import weakref
+from collections import OrderedDict
 
 log = logging.getLogger("BanzhangSLA")
 
@@ -56,6 +59,228 @@ H3_ACCEL_TOOLTIP = (
 )
 
 
+# 原生 Spark 最小序列是 12288 行，门槛以上仍须比较实际计算成本。
+_PROBES = (8, 25, 41)
+_DENSE = (None, None, None)
+_TIMINGS = OrderedDict()
+
+
+def _strategy(mode, rows, projection, step, count):
+    if mode in ("显存优先", "画质优先"):
+        return None, mode
+    if projection:
+        return None, "保留分组投影"
+    if step is None or count <= 2:
+        return None, "精修保护"
+    if mode == "速度优先":
+        if step == 1 or rows < 27776:
+            return None, "首步或短序列保护"
+        return "sla", None
+    if rows < 12288:
+        return None, "短序列"
+    return "auto", None
+
+
+def _choose(samples):
+    # 用同一层完整输出作参照。5% 是局部相对误差上限，不代表成片质量分。
+    # 不足两成的预计注意力收益难以抵消调度和搬运波动，保留完整计算。
+    if set(samples) != set(_PROBES):
+        return _DENSE
+    result, baseline, cost = [], 0., 0.
+    for i in _PROBES:
+        full, candidates = samples[i]
+        if not math.isfinite(full) or full <= 0:
+            return _DENSE
+        valid = [(ms, err, kind) for kind, (ms, err) in candidates.items()
+                 if 0 < ms <= full * 0.8 and 0 <= err <= 0.05]
+        ms, _, kind = min(valid, default=(full, 0, None))
+        result.append(kind)
+        baseline += full
+        cost += ms
+    return tuple(result) if cost <= baseline * 0.8 else _DENSE
+
+
+def _timed(fn, h, rope, opts):
+    import torch
+    stream = torch.cuda.current_stream(h.device)
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record(stream)
+    y = fn(h, rope_freqs=rope, transformer_options=opts)
+    end.record(stream)
+    end.synchronize()
+    return y, start.elapsed_time(end)
+
+
+def _monitor(index, samples, candidates, observed, reserve):
+    def wrap(original):
+        def attention(h, rope_freqs=None, transformer_options=None):
+            import torch
+            import comfy.model_management as mm
+            import comfy.model_prefetch as prefetch
+            ref, ms = _timed(original, h, rope_freqs, transformer_options)
+            if candidates is None:
+                observed.setdefault(index, []).append(ms)
+                return ref
+            # 仅在参考输出仍驻留时余量充足才额外测量，不重试整层或采样步骤。
+            if mm.get_free_memory(h.device) < reserve:
+                return ref
+            scores = {}
+            with prefetch.pause_malloc_graph():
+                norm = torch.linalg.vector_norm(ref, dtype=torch.float32)
+                for name, funcs in candidates.items():
+                    if funcs is None:
+                        continue
+                    try:
+                        y, duration = _timed(funcs[index], h, rope_freqs, transformer_options)
+                        delta = torch.linalg.vector_norm(y.sub_(ref), dtype=torch.float32)
+                        scores[name] = (duration, float(delta / norm))
+                        del y
+                    except torch.cuda.OutOfMemoryError:
+                        # 仅可选的试算可放弃。已经算好的完整输出可直接用，正式计算的异常照常传递。
+                        log.warning("H3 第 %d 层试算余量不足，停止本次测量，保留完整输出。", index)
+                        candidates.clear()
+                        return ref
+            samples[index] = (ms, scores)
+            return ref
+        return attention
+    return wrap
+
+
+def _remember(key, samples, observed, uses):
+    # 仅在采样正常结束后更新。连续两次实测无优势的分段不再加速。
+    for index, times in observed.items():
+        full, candidates = samples[index]
+        if len(times) >= 2 and min(times[-2:]) > full * 0.8:
+            samples[index] = (full, {})
+    if set(samples) == set(_PROBES):
+        _TIMINGS[key] = (samples, uses + 1)
+        _TIMINGS.move_to_end(key)
+        if len(_TIMINGS) > 32:
+            _TIMINGS.popitem(last=False)
+        names = {None: "完整计算", "spark": "Spark", "sla": "SLA"}
+        log.info("[H3 智能自动] 序列 %d，已记录 %d 次，前中后段 %s",
+                 key[4], uses + 1, " / ".join(names[k] for k in _choose(samples)))
+
+
+def _adaptive(state, model, h, opts, step, count, patch):
+    from ..selflift import h3_mem
+    # 不缓存张量、提示词、图像或模型强引用。每个任务最多标定一种形状。
+    layout = opts["minimax_h3_layout"]
+    key = (weakref.ref(model), state["weights"], h.device, h.dtype, h.shape[0],
+           tuple(tuple(x) for x in layout.segments), count, state["dynamic"],
+           id(opts.get("optimized_attention_override")))
+    if state.get("measure_key", key) != key:
+        return _DENSE, "任务形状变化"
+    if "measure_key" not in state:
+        samples, uses = _TIMINGS.get(key, ({}, 0))
+        if uses >= 8:
+            samples, uses = {}, 0
+        samples = samples.copy()
+        observed = {}
+        state.update(measure_key=key, samples=samples, observed=observed)
+        state["save_timing"] = lambda: _remember(key, samples, observed, uses)
+    samples = state["samples"]
+    reserve = state["last"].reserve * 1024 ** 2
+    if step == 1:
+        if not samples and not state.get("probed") and h3_mem.mm.get_free_memory(h.device) >= reserve:
+            state["probed"] = True
+            candidates = {name: _auto_routes(model.blocks, (name,) * 3, patch, lambda _: None)
+                          for name in ("sla", "spark")}
+            opts["bz_h3_measure"] = {i: _monitor(i, samples, candidates, None, reserve) for i in _PROBES}
+        return _DENSE, "首步保护"
+    selection = _choose(samples)
+    if selection == _DENSE:
+        return selection, "实测优先完整计算" if len(samples) == 3 else "测量不足"
+    opts["bz_h3_measure"] = {
+        i: _monitor(i, samples, None, state["observed"], reserve)
+        for i, name in zip(_PROBES, selection) if name
+    }
+    return selection, None
+
+
+def _auto_routes(blocks, selection, patch, record):
+    # 每次采样独立持有量化统计，不把两套覆盖补丁同时挂到同一层。
+    spark = None
+    if 'spark' in selection:
+        try:
+            from comfy_extras import nodes_sparse_attention as native
+        except ImportError:
+            return None
+        cls = getattr(native, "SparseAttnPatch", None)
+        if (not cls or not hasattr(native, "h3_sparse_attention")
+                or "spark_attn" not in cls.__init__.__code__.co_varnames):
+            return None
+        spark = cls(tau=1.3, topk_ratio=0.20, vsa=False, spark_attn=True,
+                    sigma_start=float("inf"), sigma_end=0.0, min_tokens=12288,
+                    dense_blocks=set(), sink_conditioning="exact_kv_and_rows",
+                    extra_tokens=0, verbose=False)
+    stats = patch._new_state()
+    tau = patch._tau_for(0.85)
+
+    def bind(i, attn):
+        choice = selection[min(range(3), key=lambda j: abs(i - _PROBES[j]))]
+        if choice is None:
+            return None
+
+        def attention(h, rope_freqs=None, transformer_options=None):
+            if choice == 'spark':
+                y = native.h3_sparse_attention(attn, h, rope_freqs, transformer_options, spark, i)
+                record("spark")
+            else:
+                y = patch._h3_producer_attention(attn, h, rope_freqs, transformer_options,
+                                                  stats, i, tau, 0.15, patch._SOL_TOKEN_AUG,
+                                                  2, 64, fixed_topk=True)
+                record("sla")
+            return y
+        return attention
+
+    return tuple(bind(i, block.attn) for i, block in enumerate(blocks))
+
+
+def select_attention(state, model, h, opts, mode, protect):
+    from ..core.h3_memory_status import record
+    from ..sla import patch
+    import torch
+
+    rows = h.shape[0]
+    step, count, _ = patch._resolve_sigma_step(opts) if (
+        mode in ("智能自动", "速度优先") and rows >= 12288 and not protect
+    ) else (None, 0, None)
+    route, reason = _strategy(mode, rows, protect, step, count)
+    if not route:
+        record("dense", reason)
+        return
+    if (opts.get("patches_replace", {}).get("dit")
+            or any("forward" in vars(b.attn) for b in model.blocks)):
+        record("dense", "沿用上游注意力")
+        return
+    if (not patch._H3_BLOCK_OK or not isinstance(model, patch.MiniMaxH3Model)
+            or len(model.blocks) != 50 or h.dtype != torch.bfloat16
+            or model.blocks[0].attn.head_dim != patch._H3_HEAD_DIM
+            or getattr(opts.get("minimax_h3_layout"), "seq_len", None) != rows
+            or not hasattr(patch.ck, "sol_attn_chunked")
+            or not patch.ck.sol_attn_is_available(h.device)):
+        record("dense", "模型或显卡暂不支持加速")
+        return
+    if route == "auto":
+        route, reason = _adaptive(state, model, h, opts, step, count, patch)
+        if route == _DENSE:
+            record("dense", reason)
+            return
+    else:
+        route = ("sla",) * 3
+    # 分块、条件或形状变化时丢弃上一组统计，避免串用和随瓦片数量增长。
+    key = (route, h.device, rows, tuple(opts.get("uuids", ())), opts.get("banzhang_tile_offset"))
+    if state.get("route_key") != key:
+        state["routes"] = _auto_routes(model.blocks, route, patch, record)
+        state["route_key"] = key
+    if state["routes"]:
+        opts["bz_h3_attention"] = state["routes"]
+    else:
+        record("dense", "当前版本缺少混合加速接口")
+
+
 def apply_h3_accel_preset(model, preset_name):
     """由现有下拉框选择一种加速方式，兼容保存过的 SLA 档位。"""
     if preset_name in _SPARK_PRESETS:
@@ -66,6 +291,7 @@ def apply_h3_accel_preset(model, preset_name):
 
 
 def _apply_spark_preset(model, preset_name):
+    from ..core.h3_memory_status import record
     try:
         from comfy_extras import nodes_sparse_attention as native
         from comfy.patcher_extension import CallbacksMP, WrappersMP
@@ -83,10 +309,19 @@ def _apply_spark_preset(model, preset_name):
     key = "banzhang_h3_spark"
 
     class SparkPatch(native.SparseAttnPatch):
+        def sol_attn_chunked(self, *args, **kwargs):
+            result = super().sol_attn_chunked(*args, **kwargs)
+            record("spark")
+            return result
+
         def dense_reason(self, transformer_options, tokens, block_index):
             if transformer_options.get(key, True):
+                record("dense", "保护步骤")
                 return "班长 Spark 档保留完整注意力"
-            return super().dense_reason(transformer_options, tokens, block_index)
+            reason = super().dense_reason(transformer_options, tokens, block_index)
+            if reason:
+                record("dense", "序列较短" if tokens < self.min_tokens else "原生完整计算")
+            return reason
 
     def protect_steps(executor, x, timestep, context, transformer_options=None, **kwargs):
         options = (transformer_options or {}).copy()

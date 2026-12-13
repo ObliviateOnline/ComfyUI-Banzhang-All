@@ -25,6 +25,12 @@ import torch
 import comfy.model_management
 from comfy.model_management import InterruptProcessingException
 
+if __package__ and "." in __package__:
+    from ..core.h3_memory_status import record as _report_memory
+else:
+    def _report_memory(*args):
+        pass  # 独立 SLA 测试没有节点面板。
+
 # 自带 Triton 内核是最后一档兜底：只有官方 comfy-kitchen 内核不可用时才走到这里。
 # 必须可选导入 —— Windows 上装 triton 要 pytorch-triton-windows 且版本严格对齐
 # torch，绝大多数用户不会装；而顶层无条件导入会让缺 triton 的机器把整个 SLA 包
@@ -357,6 +363,7 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
         def dense(why):
             """按具体原因记一笔，再走原来的完整计算（优先链式透传上游后端如 ModelAttentionBackend）。"""
             state["dense"] += 1
+            _report_memory("dense", why)
             state["why"][why] = state["why"].get(why, 0) + 1
             lo, hi = state["why_len"].get(why, (s_now, s_now))
             state["why_len"][why] = (min(lo, s_now), max(hi, s_now))
@@ -497,6 +504,7 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
                     f"自带 Triton 内核（每步保留 {topk}/{state['blocks']} 块）")
 
             state["calls"] += 1
+            _report_memory("sla")
             state["seq"] = S
 
             # [1, S, H, D] -> what the caller expects
@@ -928,6 +936,7 @@ def _make_h3_block_patch(block, block_index, state, tau, topk_ratio, token_aug,
 
         def dense(why):
             state["dense"] += 1
+            _report_memory("dense", why)
             state["why"][why] = state["why"].get(why, 0) + 1
             lo, hi = state["why_len"].get(why, (n, n))
             state["why_len"][why] = (min(lo, n), max(hi, n))
@@ -958,6 +967,7 @@ def _make_h3_block_patch(block, block_index, state, tau, topk_ratio, token_aug,
         try:
             out = extra["original_block"](args)
             state["calls"] += 1
+            _report_memory("sla")
             state["seq"] = int(x.shape[0])
             _fixed = _sol_topk_arg(topk_ratio, fixed_topk=fixed_topk)
             if _fixed > 0:

@@ -140,18 +140,24 @@ _批跑新片 = OrderedDict()
 _批跑新片锁 = threading.Lock()
 
 
-def _记录批跑新片(result, node_id):
-    """成品写盘后立即登记，供还在执行后续阶段的导演台读取。"""
+def _登记视频结果(result, node_id):
+    """先把耗时绑定到成片，再由实时预览和执行历史共用同一份结果。"""
     output = result.get("ui") or {}
     media = next(iter(output.get("painter_output") or ()), None)
-    if not media or not media.get("filename") or not media.get("bz_name") or not media.get("bz_cid"):
+    if not media or not media.get("filename"):
         return
     try:
         from comfy_execution.utils import current_prompt_id
     except ImportError:
         return
     prompt_id = current_prompt_id.get()
-    if not prompt_id or node_id is None:
+    if not prompt_id:
+        return
+    from .banzhang_dev_utils import video_elapsed_text
+    elapsed = video_elapsed_text(prompt_id)
+    if elapsed:
+        media["bz_et_cumulative_time"] = elapsed
+    if node_id is None or not media.get("bz_name") or not media.get("bz_cid"):
         return
     preview = {"painter_output": [dict(media)]}
     if output.get("detail_info"):
@@ -1944,15 +1950,15 @@ class banzhangVideoCombine:
             return {"ui": {}, "result": (None, None, None)}
         try:
             ret = self._combine_impl(**kwargs)
-            _记录批跑新片(ret, kwargs.get("unique_id"))
             # 先缩小未接线的图像输出，避免整段帧经结果再次进入缓存。
             ret = self._按需透传(ret, kwargs)
             self._回收已消费帧(kwargs.get("prompt"), kwargs.get("unique_id"),
                                kwargs.get("🖼️ 图像"))
-            return ret
         finally:
             if kwargs.get("🧹 出片后自动净化", True):
                 self._出片后净化()
+        _登记视频结果(ret, kwargs.get("unique_id"))
+        return ret
 
     # ---------- 空节点识别：OUTPUT_NODE 标志不看连线，得自己判 ----------
     @staticmethod

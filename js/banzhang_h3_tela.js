@@ -17,9 +17,26 @@ const fields = {
   vram_budget: "显存预算",
   spark_topk: "稀疏保留比例", spark_warmup: "稀疏热身比例",
   custom_sigmas: "自定义 Sigma",
-  scale_2: "倍率", denoise_2: "重绘强度",
-  scale_3: "倍率", denoise_3: "重绘强度",
+  scale_2: "倍率", denoise_2: "重绘强度", steps_2: "步数",
+  scale_3: "倍率", denoise_3: "重绘强度", steps_3: "步数",
 };
+const ADV_FIELDS = {
+  upscaler: "内置超分（终采 2×）",
+  quant_dit: "DiT 量化精度",
+  window_frames: "长视频窗口帧数",
+  window_overlap: "窗口重叠帧",
+  window_blend: "窗口接缝融合",
+  ref_tokens: "参考编码压缩",
+  ref_cache: "参考特征缓存",
+};
+const SIGMA_PRESETS = [
+  ["", "自定义 / 留空自动"],
+  ["1.000, 0.890, 0.699, 0.392, 0.0", "4步 · 常用电影高清"],
+  ["1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0", "6步 · Pika H3 Flex"],
+  ["1.0, 0.968944, 0.905660, 0.705882, 0.0", "4步 · AnyFlow 2.0 Ref2VA"],
+  ["1.0, 0.967742, 0.900000, 0.666667, 0.0", "4步 · AnyFlow 2.0 T2VA"],
+  ["1.0, 0.990476, 0.965243, 0.923077, 0.8, 0.631579, 0.0", "6步 · Viggle Remake"],
+];
 const ASSETS = [
   ["text_encoder", "文本编码器（CLIP）", "text_encoders"],
   ["video_vae", "视频 VAE", "vae"],
@@ -198,8 +215,16 @@ function fieldControl(name, widget) {
     if (Number.isFinite(widget.options?.[key])) input[key] = widget.options[key];
   }
   const step = widget.options?.step2;
-  input.step = name === "steps" || name === "noise_seed_value" ? "1" :
-    Number.isFinite(step) && step > 0 ? String(step) : "any";
+  const isInt = name === "steps" || name === "steps_2" || name === "steps_3"
+    || name === "noise_seed_value" || name === "window_frames" || name === "window_overlap";
+  input.step = isInt ? "1" : Number.isFinite(step) && step > 0 ? String(step) : "any";
+  if (name === "steps_2" || name === "steps_3") {
+    input.placeholder = "0=跟随";
+    input.title = "0 表示跟随一采步数与 Sigma 曲线；填正整数则本采按该步数独立运行。";
+  } else if (name === "window_frames") {
+    input.placeholder = "0=自动";
+    input.title = "0 表示由引擎自动决定；长视频可填窗口帧数（如 124）以平稳显存生成。";
+  }
   return input;
 }
 
@@ -632,7 +657,7 @@ function runtimePanel(node, isEnabled, onState) {
     etaLine.textContent = state === "success" ? "已完成 · 本规格耗时已记入估算库"
       : Number.isFinite(eta) ? `预计剩余 ${shortTime(eta)}（按历史耗时估算）`
       : "剩余时间未知：该规格首次运行，完成后即可估算";
-    log.textContent = data?.message || "提交入口：导演台 · 运行当前段";
+    log.textContent = data?.message || "提交入口：导演台 · 运行当前段 / 全部渲染";
     log.title = log.textContent;
     onState?.(data);
   }
@@ -687,11 +712,18 @@ function runtimePanel(node, isEnabled, onState) {
 function attachPanel(node) {
   if (node._bzTelaPanel || typeof node.addDOMWidget !== "function") return;
   installStyle();
-  const names = new Set([...Object.keys(fields), "enabled", "stage_count", "model", "lora", "strength", "lora_stack",
-    "text_encoder", "video_vae", "audio_vae", "spark"]);
+  const coreNames = new Set([
+    "sampler", "scheduler", "steps", "noise_seed_value", "vram_budget",
+    "spark_topk", "spark_warmup", "custom_sigmas",
+    "scale_2", "denoise_2", "scale_3", "denoise_3",
+    "enabled", "stage_count", "model", "lora", "strength", "lora_stack",
+    "text_encoder", "video_vae", "audio_vae", "spark",
+  ]);
+  const optionalNames = new Set(["steps_2", "steps_3", "plato_key", ...Object.keys(ADV_FIELDS)]);
+  const names = new Set([...coreNames, ...optionalNames]);
   const widgets = new Map(node.widgets.filter(w => names.has(w.name))
     .map(w => [w.name, w]));
-  if (widgets.size !== names.size) return;
+  if ([...coreNames].some(k => !widgets.has(k))) return;
 
   const defaults = Object.fromEntries([...widgets].map(([key, w]) => [key, w.value]));
   for (const widget of widgets.values()) {
@@ -797,6 +829,31 @@ function attachPanel(node) {
   commonHead.append(element("span", "bz-tela-ui-sec-t", "采样"));
   const grid = element("div", "bz-tela-ui-grid");
   common.append(commonHead, grid);
+
+  const advToggle = element("button", "bz-tela-ui-disclose");
+  advToggle.type = "button";
+  advToggle.setAttribute("aria-expanded", "false");
+  const advLabel = element("span", "", "高级引擎选项 · 自动");
+  const advCaret = element("span", "", "展开 ▾");
+  advToggle.append(advLabel, advCaret);
+  const advBody = element("div", "bz-tela-ui-assets-body");
+  advBody.hidden = true;
+  const advGrid = element("div", "bz-tela-ui-grid");
+  const platoPicker = widgets.has("plato_key")
+    ? modelPicker(widgets.get("plato_key"), value => write("plato_key", value), {
+      label: "Plato Key（轻量编码投影）", folder: "plato_keys",
+      emptyValue: "无", emptyLabel: "无（使用默认编码器）",
+    }) : null;
+  if (platoPicker) advBody.append(platoPicker.view);
+  advBody.append(advGrid);
+  advToggle.onclick = () => {
+    advBody.hidden = !advBody.hidden;
+    advToggle.setAttribute("aria-expanded", String(!advBody.hidden));
+    advCaret.textContent = advBody.hidden ? "展开 ▾" : "收起 ▴";
+  };
+  const hasAdv = Boolean(platoPicker) || Object.keys(ADV_FIELDS).some(k => widgets.has(k));
+  if (hasAdv) common.append(advToggle, advBody);
+
   wrap.append(header, manager.view, targetLine, monitor.view, weights, common);
   const controls = new Map();
 
@@ -831,9 +888,21 @@ function attachPanel(node) {
     groups[3].hidden = !selected || cut < 3;
     assetsLabel.textContent = ASSETS.some(([key]) => widgets.get(key).value !== "自动")
       ? "编码器 / VAE · 已自定义" : "编码器 / VAE · 自动";
+    const advCustom = (widgets.has("plato_key") && widgets.get("plato_key").value !== "无")
+      || (widgets.has("upscaler") && widgets.get("upscaler").value !== "关闭")
+      || (widgets.has("quant_dit") && widgets.get("quant_dit").value !== "自动")
+      || (widgets.has("window_frames") && Number(widgets.get("window_frames").value) > 0)
+      || (widgets.has("ref_tokens") && widgets.get("ref_tokens").value !== "full")
+      || (widgets.has("ref_cache") && widgets.get("ref_cache").value !== "auto");
+    advLabel.textContent = advCustom ? "高级引擎选项 · 已自定义" : "高级引擎选项 · 自动";
+    if (fieldRows.has("window_overlap") && fieldRows.has("window_blend")) {
+      const winOn = widgets.has("window_frames") && Number(widgets.get("window_frames").value) > 0;
+      fieldRows.get("window_overlap").hidden = fieldRows.get("window_blend").hidden = !winOn;
+    }
     monitor.paint();
     model.paint();
     for (const asset of assets) asset.paint();
+    platoPicker?.paint();
     const sparkOn = widgets.get("spark").value === true;
     for (const [i, button] of attentionButtons.entries()) {
       button.setAttribute("aria-pressed", String(Boolean(i) === sparkOn));
@@ -842,6 +911,7 @@ function attachPanel(node) {
     if (!selected) {
       model.close();
       for (const asset of assets) asset.close();
+      platoPicker?.close();
       loras.close();
     }
     loras.paint();
@@ -850,6 +920,11 @@ function attachPanel(node) {
       if (key !== "custom_sigmas") control.title = control.value;
     }
     const custom = widgets.get("custom_sigmas").value.trim();
+    const normSig = s => s.split(/[\s,，]+/).filter(Boolean).map(Number).join(",");
+    const matchedPreset = custom
+      ? SIGMA_PRESETS.find(([v]) => v && normSig(v) === normSig(custom))?.[0] || ""
+      : "";
+    presetSelect.value = matchedPreset;
     const steps = controls.get("steps");
     steps.disabled = Boolean(custom);
     if (custom) {
@@ -887,10 +962,20 @@ function attachPanel(node) {
     return button;
   });
   attentionRow.append(element("span", "", "注意力"), attention);
+  const presetRow = element("label", "bz-tela-ui-fld bz-tela-ui-full");
+  const presetSelect = element("select");
+  for (const [val, label] of SIGMA_PRESETS) {
+    const opt = element("option", "", label);
+    opt.value = val;
+    presetSelect.append(opt);
+  }
+  presetSelect.onchange = () => write("custom_sigmas", presetSelect.value);
+  presetRow.append(element("span", "", "Sigma 预设"), presetSelect);
+
   const fieldRows = new Map();
-  for (const [key, label] of Object.entries(fields)) {
-    const stage = key.match(/_([23])$/)?.[1];
-    const row = element("label", stage ? "bz-tela-ui-row" : "bz-tela-ui-fld");
+  function addField(key, label, targetGroup, rowClass) {
+    if (!widgets.has(key)) return;
+    const row = element("label", rowClass);
     if (key === "custom_sigmas") row.classList.add("bz-tela-ui-full");
     const widget = widgets.get(key);
     const control = fieldControl(key, widget);
@@ -911,10 +996,17 @@ function attachPanel(node) {
       };
     }
     row.append(element("span", "", label), control);
-    const group = groups[stage] || grid;
-    if (key === "spark_topk") group.append(attentionRow);
+    if (key === "spark_topk") targetGroup.append(attentionRow);
+    if (key === "custom_sigmas") targetGroup.append(presetRow);
     fieldRows.set(key, row);
-    group.append(row);
+    targetGroup.append(row);
+  }
+  for (const [key, label] of Object.entries(fields)) {
+    const stage = key.match(/_([23])$/)?.[1];
+    addField(key, label, groups[stage] || grid, stage ? "bz-tela-ui-row" : "bz-tela-ui-fld");
+  }
+  for (const [key, label] of Object.entries(ADV_FIELDS)) {
+    addField(key, label, advGrid, "bz-tela-ui-fld");
   }
 
   const W_KEY = "bzTelaWidth";
@@ -1006,6 +1098,7 @@ function attachPanel(node) {
     manager.dispose();
     model.close();
     for (const asset of assets) asset.close();
+    platoPicker?.close();
     loras.close();
     previousRemoved?.apply(this, args);
   };

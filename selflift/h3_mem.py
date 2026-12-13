@@ -26,6 +26,7 @@
 import dataclasses
 import logging
 import types
+from contextlib import contextmanager
 from contextvars import ContextVar
 
 import torch
@@ -40,6 +41,12 @@ from comfy.quant_ops import QuantizedTensor
 
 log = logging.getLogger("BanzhangSelfLift")
 
+if __package__ and "." in __package__:
+    from ..core.h3_memory_status import record
+else:
+    def record(*args):
+        pass  # 单独加载本模块的离线测试没有节点面板。
+
 _GP_KEY = "banzhang_h3_grouped_proj"
 _gp_task = ContextVar(_GP_KEY, default=None)
 
@@ -52,7 +59,9 @@ def _make_mlp_chunked_forward(num_chunks, seq_threshold):
         if x.shape[0] > seq_threshold and num_chunks > 1:
             out = torch.empty_like(x)
             offset = 0
-            for c in torch.chunk(x, num_chunks, dim=0):
+            parts = torch.chunk(x, num_chunks, dim=0)
+            record("chunks", len(parts))
+            for c in parts:
                 out[offset:offset + c.shape[0]] = comfy.ops.linear_input_act(
                     self.fc2, self.fc1(c), "swiglu")
                 offset += c.shape[0]
@@ -71,10 +80,37 @@ def _row_slice(t, a, b):
     if a % 16 != 0 or (b - a) % 16 != 0:
         raise ValueError(f"行区间 [{a}:{b}] 不满足 16 对齐")
     p = t._params
+    if t._layout_cls == "TensorWiseINT8Layout":
+        scale = p.scale if p.scale.numel() == 1 else p.scale[a:b]
+        params = dataclasses.replace(p, scale=scale, orig_shape=(b - a, p.orig_shape[1]))
+        return QuantizedTensor(t._qdata[a:b], t._layout_cls, params)
     corr = p.correction[:, a:b] if p.correction is not None else None
     np = dataclasses.replace(p, scale=p.scale[a:b], s_channel=p.s_channel[a:b],
                              correction=corr, orig_shape=(b - a, p.orig_shape[1]))
     return QuantizedTensor(t._qdata[a:b], t._layout_cls, np)
+
+
+def _slice_supported(w, dtype, extended):
+    if not isinstance(w, QuantizedTensor):
+        return (extended and type(w) in (torch.Tensor, torch.nn.Parameter)
+                and w.dtype == dtype and dtype in (torch.float16, torch.bfloat16)
+                and w.ndim == 2 and w.is_contiguous())
+    p = w._params
+    if getattr(p, "transposed", False):
+        return False
+    if extended and w._layout_cls == "TensorWiseINT8Layout":
+        return (getattr(p, "is_weight", False) and not getattr(p, "tiled", True)
+                and not getattr(p, "convrot", True) and tuple(w._qdata.shape) == tuple(p.orig_shape)
+                and (p.scale.numel() == 1 or p.scale.shape in ((p.orig_shape[0],), (p.orig_shape[0], 1))))
+    return (w._layout_cls == "AsymW4A8Int8Layout" and not p.mma_packed
+            and p.correction is None and p.codebook is None)
+
+
+def _project_rows(x, w, bias, start, end):
+    part_bias = None if bias is None else bias[start:end]
+    if isinstance(w, QuantizedTensor):
+        return _row_slice(w, start, end).linear_input_act(x, part_bias)
+    return torch.nn.functional.linear(x, w[start:end], part_bias)
 
 
 def _grouped_proj_out(self, x, s, device, dtype, rope_freqs, n, attn_kw):
@@ -85,25 +121,32 @@ def _grouped_proj_out(self, x, s, device, dtype, rope_freqs, n, attn_kw):
     state = _gp_task.get()
 
     def miss(reason):
+        record("miss")
+        record("reason", reason)
         if state is not None:
             state["miss"][reason] = state["miss"].get(reason, 0) + 1
         return None
 
     qkv_mod = self.qkv_proj
+    extended = attn_kw["transformer_options"].get("bz_h3_smart_memory", False)
+    if not hasattr(qkv_mod, "weight_function") or not hasattr(qkv_mod, "bias_function"):
+        return miss("非宿主线性层")
+    if extended and isinstance(qkv_mod.weight, QuantizedTensor) and qkv_mod.weight._layout_cls not in (
+            "AsymW4A8Int8Layout", "TensorWiseINT8Layout"):
+        return miss("保留原生量化投影")
+    if extended and (getattr(qkv_mod, "pre_quant_scale", None) is not None
+                     or "forward" in vars(qkv_mod) or getattr(qkv_mod, "_forward_hooks", None)
+                     or getattr(qkv_mod, "_forward_pre_hooks", None)):
+        return miss("保留投影层自定义处理")
     if (mm.in_training or getattr(qkv_mod, "comfy_force_forward", False)
             or getattr(qkv_mod, "_full_precision_mm", False) or self.head_dim % 16 != 0):
         return miss("训练/全精度强制/头维非16对齐")
     inner = self.heads * self.head_dim
     with comfy.ops.CastBiasWeightContext(qkv_mod, x, offloadable=True,
                                          compute_dtype=dtype, want_requant=True) as (w, b):
-        if not isinstance(w, QuantizedTensor):
-            # 静态 LoRA 反量化、预算档超预算流式搬运都会走到这里
-            return miss("权重非驻留量化形态")
-        p = w._params
-        if (w._layout_cls != "AsymW4A8Int8Layout" or p.mma_packed
-                or getattr(p, "transposed", False)
-                or p.correction is not None or p.codebook is not None):
-            return miss("量化布局不可安全切片")
+        if (isinstance(qkv_mod.weight, QuantizedTensor) and not isinstance(w, QuantizedTensor)
+                or not _slice_supported(w, dtype, extended)):
+            return miss("当前权重布局不可安全切片")
         out = torch.empty((s, inner), dtype=dtype, device=device)
         qw = kw = None
         rot = 0
@@ -117,11 +160,9 @@ def _grouped_proj_out(self, x, s, device, dtype, rope_freqs, n, attn_kw):
             he = hs + size
             r0, r1 = hs * self.head_dim, he * self.head_dim
             comfy.ops.run_every_op()
-            q = _row_slice(w, r0, r1).linear_input_act(x, None if b is None else b[r0:r1])
-            k = _row_slice(w, inner + r0, inner + r1).linear_input_act(
-                x, None if b is None else b[inner + r0:inner + r1])
-            v = _row_slice(w, 2 * inner + r0, 2 * inner + r1).linear_input_act(
-                x, None if b is None else b[2 * inner + r0:2 * inner + r1])
+            q = _project_rows(x, w, b, r0, r1)
+            k = _project_rows(x, w, b, inner + r0, inner + r1)
+            v = _project_rows(x, w, b, 2 * inner + r0, 2 * inner + r1)
             if q is NotImplemented or k is NotImplemented or v is NotImplemented:
                 return miss("量化内核拒绝分片")
             v = v.view(s, size, self.head_dim)
@@ -143,6 +184,7 @@ def _grouped_proj_out(self, x, s, device, dtype, rope_freqs, n, attn_kw):
             hs = he
         if state is not None:
             state["hit"] += 1
+        record("hit")
         return out
 
 
@@ -174,6 +216,7 @@ def _attn_lowmem_forward(self, x, rope_freqs=None, transformer_options={}):
     device = x.device
     dtype = x.dtype
     n = min(transformer_options.get("minimax_head_chunks", 1), self.heads) if isinstance(transformer_options, dict) else 1
+    record("groups", n)
     attn_kw = {"mask": None, "skip_reshape": True, "transformer_options": transformer_options}
     pref_attn = getattr(self, "comfy_attention", None)
     if pref_attn is not None:
@@ -227,6 +270,39 @@ def _attn_lowmem_forward(self, x, rope_freqs=None, transformer_options={}):
 _attn_lowmem_forward._uses_optimized_attention = True
 
 
+@contextmanager
+def _shared_mlp_weights(mlp, device, spare):
+    """只在本层的分块循环中共用宿主搬运缓冲，不跨层缓存或接管外部预取。"""
+    native = getattr(comfy, "model_prefetch", None)
+    modules = [getattr(mlp, name, None) for name in ("fc1", "fc2")]
+    if (not spare or not hasattr(native, "pin_modules") or not hasattr(native, "cleanup_prefetched_modules")
+            or any(not hasattr(m, "_v") or hasattr(m, "_prefetch") or "forward" in vars(m)
+                   or getattr(m, "_combined_linear", None) is not None
+                   or getattr(m, "_forward_hooks", None) or getattr(m, "_forward_pre_hooks", None)
+                   or not isinstance(m.weight, QuantizedTensor) for m in modules)):
+        yield
+        return
+    size = sum(comfy.memory_management.vram_aligned_size([m.weight, m.bias]) for m in modules)
+    for m in modules:
+        for name in ("weight_lowvram_function", "bias_lowvram_function"):
+            patch = getattr(m, name, None)
+            if patch is not None:
+                size += patch.memory_required()
+    if size > spare:
+        yield
+        return
+    stream = None
+    try:
+        stream, _ = native.pin_modules(modules, device)
+        yield
+    finally:
+        try:
+            if stream is not None:
+                stream.wait_stream(mm.current_stream(device))
+        finally:
+            native.cleanup_prefetched_modules(mlp, modules)
+
+
 def _block_lowmem_forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):
     """DiTBlock.forward，唯一区别：仅当目标注意力认得 list 释放协议时，才把 h 装在 list 里交给它。"""
     shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(t_emb)
@@ -241,6 +317,14 @@ def _block_lowmem_forward(self, x, t_emb, mod_segments, rope_freqs, transformer_
         h = [h]
     x = _mod_gate(x, gate_msa, attention(h, rope_freqs=rope_freqs, transformer_options=transformer_options), mod_segments)
     h = _mod_scale_shift(self.norm2(x), shift_mlp, scale_mlp, mod_segments)
+    chunks = transformer_options.get("bz_h3_ff_chunks", 1)
+    if chunks > 1:
+        record("chunks", chunks)
+        # 与宿主长序列路径一致，复用调制后的临时张量，避免再分配整段输出。
+        with _shared_mlp_weights(self.mlp, h.device, transformer_options.get("bz_h3_ff_spare", 0)):
+            for part in h.tensor_split(chunks):
+                part.copy_(self.mlp(part))
+        return _mod_gate(x, gate_mlp, h, mod_segments)
     return _mod_gate(x, gate_mlp, self.mlp(h), mod_segments)
 
 

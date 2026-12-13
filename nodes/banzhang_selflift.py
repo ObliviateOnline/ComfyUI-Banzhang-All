@@ -2876,6 +2876,10 @@ class BanZhang_H3MemoryOptimizer:
 # ============================================================
 # 配方 = (前馈分块, 注意力头分组, 分组投影, 权重驻留预算_MiB)；预算 0 = 原生预取。
 # 12G/8G 档是初始配方，真实显存效果以对应显卡实测为准。
+# 已保存的「智能自动（推荐）」有独立加速设置，不能用新模式覆盖。
+_SIMPLE_MODES = ("智能自动", "显存优先", "画质优先", "速度优先")
+_VRAM_SMART = "智能自动（推荐）"
+_VRAM_SMALL = "6G·超低显存（试验）"
 _VRAM_TIER_AUTO = "自动（推荐）"
 _VRAM_TIERS = {
     "24G以上·提速优先": (1, 1, False, 0),
@@ -2918,10 +2922,8 @@ class BanZhang_H3MemoryOptimizerSimple:
     """
 
     DESCRIPTION = (
-        "新手友好的 H3 显存优化：只选显存档位，其余全自动。\n"
-        "· 自动（推荐）：按显卡显存选档。\n"
-        "· 各档都是无损或近无损的计算顺序优化；显存够就选 24G以上，最快。\n"
-        "· 想提速可选「Spark 均衡（推荐）」；要细调参数用本节点的「高级」版。"
+        "接在 H3 模型和采样器之间，默认智能自动。不会修改分辨率、帧数、步数或种子。\n"
+        "根据实际负载管理显存，智能自动和速度优先可能使用稀疏注意力，画面会有差异。"
     )
 
     @classmethod
@@ -2932,14 +2934,11 @@ class BanZhang_H3MemoryOptimizerSimple:
                 "模型": ("MODEL", {
                     "tooltip": "接 MiniMax H3 的 MODEL 线（串在采样器前面即可）。",
                 }),
-                "显存档位": ([_VRAM_TIER_AUTO] + list(_VRAM_TIERS.keys()), {
-                    "default": _VRAM_TIER_AUTO,
-                    "tooltip": "按显卡显存选，不知道选什么就选「自动」。\n"
-                               "· 24G以上：不省显存，最快\n"
-                               "· 16G：轻度分块，画面逐位不变\n"
-                               "· 12G：细分块＋分组投影＋权重预算 8G\n"
-                               "· 8G：最细分块＋权重预算 4G，超预算权重从内存流式搬运\n"
-                               "12G/8G 档为初始配方，实际效果以对应显卡实测为准。",
+                "显存档位": ([*_SIMPLE_MODES, _VRAM_SMART, _VRAM_SMALL, _VRAM_TIER_AUTO, *_VRAM_TIERS], {
+                    "default": _SIMPLE_MODES[0],
+                    "tooltip": "智能自动按任务平衡速度和画质。显存优先加强分块和权重限制。\n"
+                               "画质优先保留完整注意力。速度优先在余量允许时使用稀疏加速。\n"
+                               "适用于 NVIDIA 显卡。加载、采样和解码仍可能超出显存。旧档沿用原设置。",
                 }),
             },
             "optional": {
@@ -2948,16 +2947,33 @@ class BanZhang_H3MemoryOptimizerSimple:
                     "tooltip": H3_ACCEL_TOOLTIP,
                 }),
             },
+            "hidden": {"unique_id": "UNIQUE_ID"},
         }
 
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "apply"
     CATEGORY = "👨‍🏫班长/MiniMax H3"
 
-    def apply(self, 模型, 显存档位=_VRAM_TIER_AUTO, SLA加速档位=None):
+    def apply(self, 模型, 显存档位=_SIMPLE_MODES[0], SLA加速档位=None, unique_id=None):
+        from ..core import h3_memory_status
         from ..selflift import h3_mem
         from .banzhang_sla_attention import apply_h3_accel_preset
         from ..core import h3_prefetch_policy as prefetch
+
+        if 显存档位 in _SIMPLE_MODES:
+            from ..core import h3_auto_memory
+            from .banzhang_sla_attention import select_attention
+            out = 模型.clone()
+            attached = h3_auto_memory.attach(out, 显存档位 == "显存优先", mode=显存档位,
+                                             selector=select_attention)
+            return (h3_memory_status.attach(out, unique_id, 显存档位, "自动" if attached else "沿用上游"),)
+
+        if 显存档位 in (_VRAM_SMART, _VRAM_SMALL):
+            from ..core import h3_auto_memory
+            out = 模型.clone()
+            h3_auto_memory.attach(out, 显存档位 == _VRAM_SMALL)
+            out = apply_h3_accel_preset(out, SLA加速档位)
+            return (h3_memory_status.attach(out, unique_id, 显存档位, SLA加速档位),)
 
         tier = _resolve_vram_tier(显存档位, 模型)
         ff, heads, grouped, budget = _VRAM_TIERS[tier]
@@ -2968,7 +2984,7 @@ class BanZhang_H3MemoryOptimizerSimple:
         out = apply_h3_accel_preset(out, SLA加速档位)
         if budget:
             prefetch.attach(out, prefetch.BUDGET, False, 512, 1536, budget_limit=budget)
-        return (out,)
+        return (h3_memory_status.attach(out, unique_id, tier, SLA加速档位),)
 
 
 # ============================================================

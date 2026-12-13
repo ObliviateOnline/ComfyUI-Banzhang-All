@@ -155,6 +155,12 @@ def format_vram(num_bytes):
 profiler = ExecutionProfiler(*vars(server).setdefault("_banzhang_execution_timing", ({}, [])))
 
 
+def video_elapsed_text(prompt_id):
+    """只读本次任务的起点，缺少计时记录时不补建零秒记录。"""
+    elapsed = profiler.total_elapsed(prompt_id)
+    return profiler.format_time(elapsed) if elapsed > 0 else None
+
+
 def _handle_execute_completion(class_type, prompt_id, server_obj, unique_id):
     """处理节点执行完成后的数据统计与发送"""
     try:
@@ -384,6 +390,26 @@ def _patch_send_sync():
 _EXECUTION_HOOKS_INSTALLED = False
 
 
+def _patch_unicast_timing():
+    """无客户端的任务只写历史消息，不经过 send_sync。"""
+    executor = getattr(execution, "PromptExecutor", None)
+    original = getattr(executor, "add_message", None)
+    if not original or "run" not in inspect.signature(original).parameters:
+        return
+    original = _unwrap_hook(original, "_bz_history_message")
+
+    def _bz_history_message(self, run, event, data, broadcast):
+        if run.client_id is None and not broadcast:
+            if event == "execution_start":
+                profiler.reset(run.prompt_id)
+            elif event in ("execution_success", "execution_error", "execution_interrupted"):
+                profiler.drop(run.prompt_id)
+        return original(self, run, event, data, broadcast)
+
+    _bz_history_message._bz_dev_utils_orig = original
+    executor.add_message = _bz_history_message
+
+
 def _install_all_hooks():
     """安装所有执行钩子 (只执行一次)"""
     global _EXECUTION_HOOKS_INSTALLED
@@ -394,6 +420,7 @@ def _install_all_hooks():
     try:
         _patch_execution_execute()
         _patch_send_sync()
+        _patch_unicast_timing()
         logger.info("[班长开发工具] 所有钩子已安装完成")
     except Exception as e:
         logger.error(f"[班长开发工具] 安装钩子时出错: {e}")

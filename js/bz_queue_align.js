@@ -404,7 +404,7 @@ function install() {
     const director = hasCastIn(workflow) && castNodeOf();
     const tela = !isExplicit ? connectedTela(workflow, director) : null;
     if (!tela) removeTelaConfig(workflow);
-    if (tela && batchPrompt) throw new Error("Tela 首版请使用导演台的「运行当前段」");
+    if (tela && filmSecond) throw new Error("Tela 暂不支持整片二采或修脸批跑，请关闭 Tela 后再运行");
     const detection = director?.bzStageDetected;
     const planGroup = detection?.mode === "group";
     const planExplicit = planGroup && Array.isArray(explicit) && explicit.length > 0;
