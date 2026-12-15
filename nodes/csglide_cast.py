@@ -1060,7 +1060,10 @@ def _load_video_frames(ref, start, end, max_frames, scale_to_canvas=False, size_
         raise RuntimeError("H3 Studio: PyAV is required to read reference videos.")
     path = _resolve_asset(ref)
     if path is None:
-        raise FileNotFoundError("H3 Studio: video not found on disk: %s" % ref)
+        raise FileNotFoundError(
+            "H3 导演台：找不到参考视频文件「%s」。"
+            "这通常是导入他人工作流残留的旧路径，请在媒体架重新拖入你的视频或清空该槽位。" % ref
+        )
 
     slack = 0.75                      # seconds decoded past the out point
 
@@ -1179,7 +1182,10 @@ def _load_video_tail(ref, n, start_hint=0.0):
         raise RuntimeError("H3 Studio: PyAV is required to read reference videos.")
     path = _resolve_asset(ref)
     if path is None:
-        raise FileNotFoundError("H3 Studio: video not found on disk: %s" % ref)
+        raise FileNotFoundError(
+            "H3 导演台：找不到续接/参考视频文件「%s」。"
+            "这通常是导入他人工作流残留的旧路径，请在媒体架或导演台重新选择本地视频。" % ref
+        )
 
     keep = deque(maxlen=max(1, int(n)))
     total = 0
@@ -1261,7 +1267,10 @@ def _load_audio(ref, start, end, max_seconds=None):
     """
     path = _resolve_asset(ref)
     if path is None:
-        raise FileNotFoundError("H3 Studio: audio not found on disk: %s" % ref)
+        raise FileNotFoundError(
+            "H3 导演台：找不到参考音频文件「%s」。"
+            "这通常是导入他人工作流残留的旧路径，请在媒体架重新拖入你的音频或清空该槽位。" % ref
+        )
 
     start = max(0.0, float(start or 0.0))
     # 本条参考的结束时刻：显式窗口优先，窗口没封口时用 max_seconds 兜底。

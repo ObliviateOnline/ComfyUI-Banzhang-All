@@ -140,6 +140,19 @@ _批跑新片 = OrderedDict()
 _批跑新片锁 = threading.Lock()
 
 
+def _当前任务累计耗时():
+    """读取当前任务的累计执行耗时文本；无计时记录时返回 None。"""
+    try:
+        from comfy_execution.utils import current_prompt_id
+    except ImportError:
+        return None
+    prompt_id = current_prompt_id.get()
+    if not prompt_id:
+        return None
+    from .banzhang_dev_utils import video_elapsed_text
+    return video_elapsed_text(prompt_id)
+
+
 def _登记视频结果(result, node_id):
     """先把耗时绑定到成片，再由实时预览和执行历史共用同一份结果。"""
     output = result.get("ui") or {}
@@ -1640,6 +1653,9 @@ class banzhangVideoCombine:
                     preview = {"filename": file_name, "subfolder": "", "type": "output",
                                "src_path": file_path,
                                "abs_path": file_path if custom_path and custom_path.strip() else ""}
+                    elapsed = _当前任务累计耗时()
+                    if elapsed:
+                        preview["bz_et_cumulative_time"] = elapsed
                     adopt_meta["workflow"] = _video_workflow_json(extra_pnginfo_data["workflow"], node_id, preview)
             if adopt_meta or 需要换壳:
                 if _embed_workflow_metadata(src_path, file_path, adopt_meta, src_ext):
@@ -2436,6 +2452,9 @@ class banzhangVideoCombine:
             preview = {"filename": ctx["file_name"], "subfolder": ctx["sub_dir"], "type": "output",
                        "abs_path": ctx["abs_path"], "src_path": ctx["file_path"],
                        "fps": float(ctx["out_fps"]), "frame_count": ctx["n_frames"]}
+            elapsed = _当前任务累计耗时()
+            if elapsed:
+                preview["bz_et_cumulative_time"] = elapsed
             ctx["embed_meta"]["workflow"] = _video_workflow_json(
                 ctx["extra_pnginfo"]["workflow"], ctx["node_id"], preview)
 

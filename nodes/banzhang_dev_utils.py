@@ -71,21 +71,33 @@ class ExecutionProfiler:
         self._order = order
 
     def reset(self, prompt_id):
-        self.sessions[prompt_id] = {
+        # 必须先移除同名残留再追加：避免重复 prompt_id 留在队头时在淘汰阶段误删刚建的当前会话。
+        self._order[:] = [pid for pid in self._order if pid != prompt_id]
+        session = {
             "total_start": time.perf_counter(),
             "nodes_start": {},
             "nodes_vram": {},
         }
+        self.sessions[prompt_id] = session
         self._order.append(prompt_id)
         while len(self._order) > self.MAX_SESSIONS:
-            self.sessions.pop(self._order.pop(0), None)
+            old = self._order.pop(0)
+            if old != prompt_id:
+                self.sessions.pop(old, None)
+        return session
+
+    def ensure_started(self, prompt_id):
+        """幂等建账：同一 prompt_id 已在计时时保留原起点，不重复重置。"""
+        session = self.sessions.get(prompt_id)
+        if session is not None and session.get("total_start", 0) > 0:
+            return session
+        return self.reset(prompt_id)
 
     def _session(self, prompt_id):
         """取会话；不存在时补建一个（兼容未捕获到 execution_start 的情况）"""
         session = self.sessions.get(prompt_id)
         if session is None:
-            self.reset(prompt_id)
-            session = self.sessions[prompt_id]
+            session = self.reset(prompt_id)
         return session
 
     def start_node(self, prompt_id, node_id):
@@ -121,8 +133,7 @@ class ExecutionProfiler:
 
     def drop(self, prompt_id):
         self.sessions.pop(prompt_id, None)
-        if prompt_id in self._order:
-            self._order.remove(prompt_id)
+        self._order[:] = [pid for pid in self._order if pid != prompt_id]
 
     def format_time(self, seconds):
         """格式化时间：10秒内保留1位小数，超过则取整；超过1分钟显示为分+秒"""
@@ -277,12 +288,15 @@ def _unwrap_hook(fn, wrapper_name):
     return cur
 
 
-def _patch_execution_execute():
-    """包装 execution.execute 以添加时间统计（热重载幂等，始终只保留一层）。"""
-    try:
-        origin_execute = _unwrap_hook(execution.execute, "_banzhang_dev_utils_execute_wrapper")
+# 跨热重载共享的钩子派发槽位：避免外层被其他插件（如 csglide_autocollect）包装后
+# 热重载剥不掉旧层，导致同一事件被新旧多层钩子反复触发。
+_HOOK_SLOTS = vars(server).setdefault("_banzhang_dev_utils_hook_slots", {})
 
-        async def _banzhang_dev_utils_execute_wrapper(*args, **kwargs):
+
+def _patch_execution_execute():
+    """包装 execution.execute 以添加时间统计（热重载只更新派发槽，始终只有一层代理）。"""
+    try:
+        async def _execute_impl(origin_execute, *args, **kwargs):
             server_obj, unique_id, prompt_id, dynprompt = _extract_execution_context(args, kwargs)
             class_type = None
 
@@ -295,20 +309,27 @@ def _patch_execution_execute():
                 except Exception:
                     pass
 
-            # 执行原始逻辑
             if inspect.iscoroutinefunction(origin_execute):
                 result = await origin_execute(*args, **kwargs)
             else:
                 result = origin_execute(*args, **kwargs)
 
-            # 后处理：统计时间
             if unique_id and class_type and server_obj:
                 _handle_execute_completion(class_type, prompt_id, server_obj, unique_id)
 
             return result
 
-        _banzhang_dev_utils_execute_wrapper._bz_dev_utils_orig = origin_execute
-        execution.execute = _banzhang_dev_utils_execute_wrapper
+        _HOOK_SLOTS["execute_impl"] = _execute_impl
+        if not _HOOK_SLOTS.get("execute_installed"):
+            origin_execute = _unwrap_hook(execution.execute, "_banzhang_dev_utils_execute_wrapper")
+            _HOOK_SLOTS["execute_orig"] = origin_execute
+
+            async def _banzhang_dev_utils_execute_wrapper(*args, **kwargs):
+                return await _HOOK_SLOTS["execute_impl"](_HOOK_SLOTS["execute_orig"], *args, **kwargs)
+
+            _banzhang_dev_utils_execute_wrapper._bz_dev_utils_orig = origin_execute
+            execution.execute = _banzhang_dev_utils_execute_wrapper
+            _HOOK_SLOTS["execute_installed"] = True
         logger.info("[班长开发工具] 已成功挂载 execution.execute 计时钩子")
     except Exception as e:
         logger.error(f"[班长开发工具] 挂载 execution.execute 失败: {e}")
@@ -319,16 +340,14 @@ def _patch_execution_execute():
 # ==============================================================================
 
 def _patch_send_sync():
-    """包装 server.PromptServer.send_sync 以捕获执行事件（热重载幂等，始终只保留一层）。"""
+    """包装 server.PromptServer.send_sync 以捕获执行事件（热重载只更新派发槽，绝不叠层）。"""
     try:
-        origin_send_sync = _unwrap_hook(server.PromptServer.send_sync, "_banzhang_dev_utils_send_sync_wrapper")
-
-        def _banzhang_dev_utils_send_sync_wrapper(self, event, data, sid=None):
+        def _send_sync_impl(origin_send_sync, self, event, data, sid=None):
             try:
                 if event == "execution_start":
                     prompt_id = data.get("prompt_id", "") if isinstance(data, dict) else ""
-                    profiler.reset(prompt_id)
-                    logger.debug("执行开始，剖析器已重置")
+                    profiler.ensure_started(prompt_id)
+                    logger.debug("执行开始，剖析器已就绪")
 
                 elif event == "executing" and data:
                     node_id = None
@@ -360,7 +379,8 @@ def _patch_send_sync():
                                     logger.debug(f"发送执行结束事件: {total_time:.2f}s")
                                 except Exception as e:
                                     logger.warning(f"发送执行结束事件出错: {e}")
-                            profiler.drop(prompt_id)
+                        # 无论是否有 sid，整轮结束都必须释放会话，防止队列泄漏
+                        profiler.drop(prompt_id)
                     else:
                         # 单个节点开始执行
                         profiler.start_node(prompt_id, node_id)
@@ -372,11 +392,19 @@ def _patch_send_sync():
             except Exception as e:
                 logger.warning(f"send_sync 钩子出错: {e}")
 
-            # 调用原始方法
             return origin_send_sync(self, event=event, data=data, sid=sid)
 
-        _banzhang_dev_utils_send_sync_wrapper._bz_dev_utils_orig = origin_send_sync
-        server.PromptServer.send_sync = _banzhang_dev_utils_send_sync_wrapper
+        _HOOK_SLOTS["send_sync_impl"] = _send_sync_impl
+        if not _HOOK_SLOTS.get("send_sync_installed"):
+            origin_send_sync = _unwrap_hook(server.PromptServer.send_sync, "_banzhang_dev_utils_send_sync_wrapper")
+            _HOOK_SLOTS["send_sync_orig"] = origin_send_sync
+
+            def _banzhang_dev_utils_send_sync_wrapper(self, event, data, sid=None):
+                return _HOOK_SLOTS["send_sync_impl"](_HOOK_SLOTS["send_sync_orig"], self, event, data, sid)
+
+            _banzhang_dev_utils_send_sync_wrapper._bz_dev_utils_orig = origin_send_sync
+            server.PromptServer.send_sync = _banzhang_dev_utils_send_sync_wrapper
+            _HOOK_SLOTS["send_sync_installed"] = True
         logger.info("[班长开发工具] 已成功挂载 send_sync 事件钩子")
     except Exception as e:
         logger.error(f"[班长开发工具] 挂载 send_sync 失败: {e}")
@@ -391,23 +419,35 @@ _EXECUTION_HOOKS_INSTALLED = False
 
 
 def _patch_unicast_timing():
-    """无客户端的任务只写历史消息，不经过 send_sync。"""
+    """统一在 PromptExecutor.add_message 捕获任务起点，兼容无客户端与外层钩子拦截场景。"""
     executor = getattr(execution, "PromptExecutor", None)
     original = getattr(executor, "add_message", None)
     if not original or "run" not in inspect.signature(original).parameters:
         return
-    original = _unwrap_hook(original, "_bz_history_message")
 
-    def _bz_history_message(self, run, event, data, broadcast):
-        if run.client_id is None and not broadcast:
+    def _add_message_impl(orig_fn, self, run, event, data, broadcast):
+        try:
             if event == "execution_start":
-                profiler.reset(run.prompt_id)
-            elif event in ("execution_success", "execution_error", "execution_interrupted"):
+                profiler.ensure_started(run.prompt_id)
+            elif run.client_id is None and not broadcast and event in (
+                "execution_success", "execution_error", "execution_interrupted"
+            ):
                 profiler.drop(run.prompt_id)
-        return original(self, run, event, data, broadcast)
+        except Exception as e:
+            logger.warning(f"add_message 计时钩子出错: {e}")
+        return orig_fn(self, run, event, data, broadcast)
 
-    _bz_history_message._bz_dev_utils_orig = original
-    executor.add_message = _bz_history_message
+    _HOOK_SLOTS["add_message_impl"] = _add_message_impl
+    if not _HOOK_SLOTS.get("add_message_installed"):
+        orig_fn = _unwrap_hook(original, "_bz_history_message")
+        _HOOK_SLOTS["add_message_orig"] = orig_fn
+
+        def _bz_history_message(self, run, event, data, broadcast):
+            return _HOOK_SLOTS["add_message_impl"](_HOOK_SLOTS["add_message_orig"], self, run, event, data, broadcast)
+
+        _bz_history_message._bz_dev_utils_orig = orig_fn
+        executor.add_message = _bz_history_message
+        _HOOK_SLOTS["add_message_installed"] = True
 
 
 def _install_all_hooks():

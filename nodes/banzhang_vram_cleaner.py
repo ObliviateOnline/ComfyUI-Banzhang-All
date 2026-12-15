@@ -988,6 +988,10 @@ class BanZhang_VRAM_Guard_Node:
                     _safe_force_clear_vram()
                     raise
                 return inner(args, extra) if inner is not None else extra["original_block"](args)
+            # 标记纯中断检测壳（未替换注意力），避免被下游 H3 智能加速误判为外部注意力补丁。
+            _guard_block._bz_interrupt_only = (
+                inner is None or bool(getattr(inner, "_bz_interrupt_only", False))
+            )
             return _guard_block
 
         for i in range(len(dm.blocks)):

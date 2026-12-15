@@ -39,7 +39,7 @@ export function installDrop(ui) {
     const out = [];
     /* 末尾「＋ 添加」点出来的空壳先收掉再 push —— 否则顺序会变成
        「空壳、新图」中间夹洞。收掉的都是空槽位，没有内容可丢。 */
-    while (arr.length && !arr[arr.length - 1].file) arr.pop();
+    while (arr.length && !(arr[arr.length - 1] && arr[arr.length - 1].file)) arr.pop();
     while (out.length < n && arr.length < MAX_SLOTS) {
       arr.push({});
       out.push(arr.length - 1);
@@ -137,6 +137,14 @@ export function installDrop(ui) {
       await mapLimit(imgJobs, 6, ({ at, f }) => ui.assignImage(at, f));
       for (const { k, f } of mediaJobs) await routeToFree(k, f);
     } finally {
+      /* 回收本次预分配但上传失败留下的尾部空壳，避免架尾残余空格 */
+      const imgArr = ui.st.slots.images;
+      let trimmed = false;
+      while (imgArr.length && !(imgArr[imgArr.length - 1] && imgArr[imgArr.length - 1].file)) {
+        imgArr.pop();
+        trimmed = true;
+      }
+      if (trimmed) { ui.markRendered?.(); ui.commit?.(); }
       ui.endBatch();
     }
 
@@ -145,10 +153,18 @@ export function installDrop(ui) {
 
        顺便给个收尾确认：卡片是逐个出现的，但没有「到底进了多少」的交代，
        全都在上限内时更是**一声不响**。少量导入不打扰（拖 2 张还弹提示很烦），
-       10 个以上才报数。 */
+       10 个以上才报数；单张落到较靠后的格子（第 10 格以后，常在滚动视口外）
+       也轻提示一次落点，免得误以为没导进去。 */
     const got = imgJobs.length + mediaJobs.length;
     const parts = [];
     if (got >= 10) parts.push(`已导入 ${got} 个素材`);
+    else if (imgJobs.length === 1 && mediaJobs.length === 0) {
+      const landed = ui.st.slots.images.findIndex((s, pos) => pos >= imgJobs[0].at && s && s.file);
+      const pos = landed >= 0 ? landed : imgJobs[0].at;
+      if (pos >= 9 && ui.st.slots.images[pos] && ui.st.slots.images[pos].file) {
+        parts.push(`已放入第 ${pos + 1} 格`);
+      }
+    }
     if (overflow.length) {
       parts.push(`图片槽位上限 ${MAX_SLOTS}，${overflow.length} 张没导入：`
         + overflow.slice(0, 5).join("、") + (overflow.length > 5 ? " …" : ""));

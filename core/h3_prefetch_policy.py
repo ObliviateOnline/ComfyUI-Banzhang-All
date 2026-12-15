@@ -287,6 +287,11 @@ class _Budget:
             return
         free, _ = torch.cuda.mem_get_info(self.device)
         loaded = sum(a.loaded_size() for a in arenas)
+        # 上游模型刚卸载时 PyTorch 缓存池常攥着数 GB 空闲块，mem_get_info 看不到它们；
+        # 若算出的预算明显低于目标上限，先零代价归还空闲缓存块再重测，防止把大卡误压成几百 MB。
+        if free + loaded - self.headroom < self.limit:
+            mm.soft_empty_cache()
+            free, _ = torch.cuda.mem_get_info(self.device)
         # 预算与整卡峰值分开：权重最多占「可用＋已驻留－激活/工作区/搬运余量」
         budget = min(self.limit, max(0, free + loaded - self.headroom))
         if adaptive and budget < PAGE * len(arenas):

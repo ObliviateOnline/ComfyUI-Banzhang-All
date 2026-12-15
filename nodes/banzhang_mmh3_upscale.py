@@ -1063,6 +1063,7 @@ class BanZhang_MMH3_UpscaleParams:
 
     @classmethod
     def INPUT_TYPES(cls):
+        from ..core.h3_temporal_core import list_temporal_models
         return {
             "required": {
                 # ---- 放大 ----
@@ -1095,11 +1096,24 @@ class BanZhang_MMH3_UpscaleParams:
                                                "且必须小于「每块帧数」（22 帧 ≈ 1 秒）。\n"
                                                "重叠区给相邻窗口提供共同上下文，避免窗口边缘的画面"
                                                "预测比中心弱；给得越大越连贯，但每块重复计算越多。"}),
-                # ⚠ 2026-11-08 精简：本字典从 12 项降到 5 项。ComfyUI 的已保存工作流
-                #   按 widgets_values 的**位置**回填，控件数一变，老工程整列错位。
-                #   迁移由 js/banzhang_h3_upscale_params.js 的 onConfigure 按旧索引
-                #   重映射完成（12 项 / 9 项两种老布局），不要在这里补占位控件。
-                #   新增参数一律追加到本字典**末尾**，并同步更新那份迁移表。
+                "去拖影": (["关闭", "智能去拖影（推荐）", "强力去拖影"], {
+                    "default": "关闭",
+                    "tooltip": "全自动高速动作去拖影（潜空间闭环，兼容三采与导演台多段续接）：\n"
+                               "· 关闭：原样执行（默认，旧工作流零变化）\n"
+                               "· 智能去拖影（推荐）：自动检测高速动作，平静镜头 0 步跳过；"
+                               "高速段局部膨胀 2 步修完立刻还原回原帧数\n"
+                               "· 强力去拖影：更灵敏阈值，专治重度武打/急甩镜\n"
+                               "（三采自动防重复执行；缺模型时优雅跳过不报错）",
+                }),
+                "去拖影模型": (list_temporal_models(), {
+                    "tooltip": "从 ComfyUI/models/h3_temporal_models/ 读取的时间放大模型\n"
+                               "（推荐下载 minimax_h3_temporal_upscaler_4x_desmear_v2_bf16.safetensors 放入该目录）。\n"
+                               "选「自动（优先V2）」或手动指定具体模型；本机未放模型时不会红框报错，运行时自动跳过。",
+                }),
+                # ⚠ 2026-11-08 精简：本字典从 12 项降到 5 项，2026-12-15 末尾新增「去拖影」「去拖影模型」成 7 项。
+                #   ComfyUI 的已保存工作流按 widgets_values 的**位置**回填；
+                #   迁移由 js/banzhang_h3_upscale_params.js 的 onConfigure 按旧索引重映射完成
+                #   （5 项 / 6 项 / 9 项 / 12 项老布局），新增参数一律追加到本字典**末尾**并同步更新迁移表。
             },
             "optional": {
                 # 纯连接口（不生成 widget，不影响 widgets_values 位置与旧工作流迁移）。
@@ -1116,9 +1130,11 @@ class BanZhang_MMH3_UpscaleParams:
     CATEGORY = "👨‍🏫班长/MiniMax H3"
 
     @classmethod
-    def VALIDATE_INPUTS(cls, 放大模型=None):
-        """仅接管「放大模型」校验，放行老工作流遗留的 ⚡ 免模型插值标签，
-        其余参数保持 ComfyUI 框架原生范围/下拉校验。"""
+    def VALIDATE_INPUTS(cls, 放大模型=None, 去拖影模型=None):
+        """接管「放大模型」与「去拖影模型」校验：
+        - 放行老工作流遗留的 ⚡ 免模型插值标签；
+        - 始终放行「去拖影模型」（即便别人电脑没下该模型也不红框阻断，运行时优雅跳过）。"""
+        _ = 去拖影模型
         if not isinstance(放大模型, str) or not 放大模型.strip():
             return "请先选择有效的放大模型。"
         if _is_free_model(放大模型):
@@ -1130,16 +1146,10 @@ class BanZhang_MMH3_UpscaleParams:
                 "请确认文件位于 models/latent_upscale_models 目录并刷新节点定义。")
 
     def build(self, 放大模型, 放大倍数=2.0, 显存预设="24 GB",
-              每块帧数=73, 重叠帧数=22, **kwargs):
+              每块帧数=73, 重叠帧数=22, 去拖影="关闭", 去拖影模型="", **kwargs):
         # 「🔗 顺序等待」只用于生成 ComfyUI 拓扑依赖（由 kwargs 接住但不读取）
         _ = kwargs.get("🔗 顺序等待")
-        # 2026-11-08 起界面只留 5 项。三个被移除的能力按下面方式收口：
-        #   · 尺寸口径恒为倍率（mode_code=scale），width/height/megapixels 保留
-        #     占位键，避免老代码 / 外部构造的 param 字典在 _run_upscale 里 KeyError；
-        #   · 预显影恒关闭（主节点执行分支已删，pre_steps=0 是双保险）；
-        #   · 放大时间分块恒「自动（按显存）」：temporal_chunk=0 会让
-        #     _run_upscale 调 _auto_upscale_chunk 按空闲显存挑 12~32 的块长。
-        #     这个能力是防 8GB 卡 OOM 的关键，只是不再需要用户手填。
+        # 2026-11-08 起界面只留 5 项，2026-12-15 末尾追加「去拖影」「去拖影模型」。
         放大 = {
             "model_name": 放大模型,
             "mode_code": "scale",
@@ -1147,6 +1157,8 @@ class BanZhang_MMH3_UpscaleParams:
             "force_unload": True, "device": "cuda",
             "pre_steps": 0, "pre_denoise": 0.4,
             "temporal_chunk": 0,
+            "desmear_mode": str(去拖影 or "关闭"),
+            "desmear_model": str(去拖影模型 or ""),
         }
 
         # 老工作流的 widgets_values 若因控件增删错位，可能把别的值塞进「显存预设」；
@@ -2697,9 +2709,34 @@ def _load_latent_video_cpu(path):
     return None
 
 
-def _resolve_cross_seg_relay(prompt, unique_id, mode_label):
-    """通过 Ticket 识别本次是否为「导演台续接单段的二采」，返回上一段 s1/s2 档案路径。
+def _is_cont_temporal_only_mask(latent_dict, mask):
+    """判断 prev_video_mask 是否为一采潜空间续接透传下来的纯时间头锁掩码。
 
+    一采续接（CSGlideCast._continuation_latent）会在输入潜空间上打 `_bz_cont_seeded=True`
+    并用 build_pin_mask 生成空间处处相等的整帧掩码（前 N 帧=0，其余=1）。
+    原生 KSampler 会把该 noise_mask 原样透传给二采/三采；若不剥离，一旦上段缺少对应阶段档
+    导致跨段接力跳过（relay_lock_steps=0），二采/三采就会把前 N 帧锁死在未重绘的 2D 放大
+    模糊图上并继续透传。人脸修复台的局部掩码不带 `_bz_cont_seeded` 且空间非均匀，绝不误伤。
+    """
+    if not isinstance(latent_dict, dict) or not latent_dict.get("_bz_cont_seeded"):
+        return False
+    if mask is None or not hasattr(mask, "ndim") or mask.ndim != 5:
+        return False
+    try:
+        if int(mask.shape[3]) == 1 and int(mask.shape[4]) == 1:
+            return True
+        span = (mask.amax(dim=(-2, -1)) - mask.amin(dim=(-2, -1))).abs().max().item()
+        return span < 1e-6
+    except Exception:
+        return False
+
+
+def _resolve_cross_seg_relay(prompt, unique_id, mode_label):
+    """通过 Ticket 识别本次是否为「导演台续接单段的二采/三采」，返回上一段对应阶段档案路径。
+
+    复用 core.csglide_ticket.decode_stage 判定本放大节点的输入/输出阶段：
+      · 二采节点（上游 0 个放大 → 输入 s1，输出 s2）：垫头取上段 s1，锁头取上段 s2；
+      · 三采节点（上游 ≥1 个放大 → 输入 s2，输出 s3）：垫头取上段 s2，锁头取上段 s3。
     普通工作流、整片推送（push_film_latent=True）、首段、断链（unlink）、
     承接帧数=0 一律返回 None，绝不误触发。
     """
@@ -2707,7 +2744,7 @@ def _resolve_cross_seg_relay(prompt, unique_id, mode_label):
         return None
     import json
     try:
-        from ..core.csglide_ticket import CAST_TYPES
+        from ..core.csglide_ticket import CAST_TYPES, decode_stage
     except Exception:
         return None
     has_cast = False
@@ -2740,17 +2777,28 @@ def _resolve_cross_seg_relay(prompt, unique_id, mode_label):
         trim_frames = int(trim_frames or 0)
         if trim_frames <= 0:
             return None
-        prev_s1 = _chain.clip_cont_resolve(name, prev_cid, "s1") or ""
-        prev_s2 = _chain.clip_cont_resolve(name, prev_cid, "s2") or ""
-        if not prev_s1 and not prev_s2:
+        in_stage = decode_stage(prompt, unique_id) if unique_id is not None else "s1"
+        if in_stage == "s1":
+            prev_in_stage, prev_out_stage = "s1", "s2"
+        else:
+            # 上游已有放大节点（二采 → 三采）：垫头取上段 s2，锁头取上段 s3
+            prev_in_stage, prev_out_stage = "s2", "s3"
+        prev_in = _chain.clip_cont_resolve(name, prev_cid, prev_in_stage) or ""
+        prev_out = _chain.clip_cont_resolve(name, prev_cid, prev_out_stage) or ""
+        if not prev_in and not prev_out:
             return None
         return {
             "name": name,
             "cid": cid,
             "prev_cid": prev_cid,
             "trim_frames": trim_frames,
-            "prev_s1_path": prev_s1,
-            "prev_s2_path": prev_s2,
+            "in_stage": prev_in_stage,
+            "out_stage": prev_out_stage,
+            "prev_in_path": prev_in,
+            "prev_out_path": prev_out,
+            # 保留旧键名兼容外部读取方
+            "prev_s1_path": prev_in,
+            "prev_s2_path": prev_out,
         }
     except Exception as exc:
         print(f"[H3跨段接力] 档案查询跳过：{exc}")
@@ -2915,6 +2963,7 @@ class BanZhang_MMH3_Upscale:
 
     @classmethod
     def INPUT_TYPES(cls):
+        from ..core.h3_temporal_core import list_temporal_models
         return {
             "required": {
                 "模型": ("MODEL", {"tooltip": "用于重采样每个分块/瓦片的扩散模型。"}),
@@ -2926,7 +2975,7 @@ class BanZhang_MMH3_Upscale:
                 # 默认 euler：逐步同步分块路径只认 sample_euler（见 _sample_spatial_tiled
                 # 的判定）。其它采样器会退化成「逐块独立跑完整条 sigma 曲线」，
                 # 小瓦片下各块各自为政，容易出现分身小人 / 接缝。
-                "采样器": (comfy.samplers.KSampler.SAMPLERS, {"default": "euler"}),
+                "采样器": (list(comfy.samplers.KSampler.SAMPLERS) + ["dmad_renoise"], {"default": "euler"}),
                 "调度器": (_bz_sched.schedulers(), {"default": "simple"}),
                 "步数": ("INT", {"default": 1, "min": 1, "max": 10000, "step": 1}),
                 "去噪强度": ("FLOAT", {"default": 0.2, "min": 0.0, "max": 1.0, "step": 0.01}),
@@ -2950,6 +2999,11 @@ class BanZhang_MMH3_Upscale:
                     "tooltip": "控制本轮放大重绘对音频的重绘程度：0.0 = 完全透传一采原音（保护原声与口型）；"
                                "1.0 = 完全采纳重绘后的音频；0~1 之间按比例与原音融合（如 0.5）。",
                 }),
+                "潜空间锐化": ("FLOAT", {
+                    "default": 0.0, "min": 0.0, "max": 0.5, "step": 0.02,
+                    "tooltip": "放大后的保范数 3D 潜空间锐化（0.0 = 关闭，推荐 0.06~0.15），"
+                               "只提升细节清晰度、不漂移画面亮度与色彩。",
+                }),
             },
             "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"},
         }
@@ -2962,7 +3016,7 @@ class BanZhang_MMH3_Upscale:
     def enhance(self, 潜空间, 条件, 模型, sigmas=None, 随机种子=0, 采样器="euler",
                 调度器="simple", 步数=1, 去噪强度=0.2,
                 放大参数=None, 空间分块参数=None, 时间分块参数=None,
-                音频重绘强度=0.0, 跨段接力="自动（推荐）", prompt=None, unique_id=None):
+                音频重绘强度=0.0, 潜空间锐化=0.0, 跨段接力="自动（推荐）", prompt=None, unique_id=None):
         samples = 潜空间["samples"]
         if not is_h3_av_latent(samples):
             raise ValueError("期望 MiniMax H3 AV 潜变量（嵌套 视频+音频）")
@@ -2982,23 +3036,53 @@ class BanZhang_MMH3_Upscale:
             return (潜空间,)
 
         noise = Noise_RandomNoise(int(随机种子))
-        sampler = comfy.samplers.sampler_object(采样器)
+        if 采样器 == "dmad_renoise":
+            from ..core.h3_temporal_core import build_dmad_renoise_sampler
+            sampler = build_dmad_renoise_sampler(s_noise=1.0)
+        else:
+            sampler = comfy.samplers.sampler_object(采样器)
         if sigmas is None:
             sigmas = _build_sigmas(模型, 调度器, 步数, 去噪强度)
         # 上游局部掩码（人脸修复台的 noise_mask）：只取视频那一路，放大后再对齐尺寸。
         # 没有就一路保持 None —— 老工作流行为逐字不变（不写掩码 = 全重绘）。
+        # 注意：一采续接透传下来的纯时间头锁掩码不能带进二采/三采，否则缺上段档时会把
+        # 2D 放大后的模糊头锁死不重绘，必须在此剥离（人脸修复空间掩码不受影响）。
         prev_video_mask = (潜空间.get("noise_mask") if isinstance(潜空间, dict) else None)
         if getattr(prev_video_mask, "is_nested", False):
             prev_video_mask = prev_video_mask.unbind()[0]
+        if _is_cont_temporal_only_mask(潜空间, prev_video_mask):
+            prev_video_mask = None
+            print("[H3跨段接力] 已剥离一采承接纯时间掩码（避免二采/三采锁死 2D 放大模糊头），"
+                  "交由本阶段同分辨率跨段接力或正常重绘处理")
 
-        # 0. 跨段二采接力解析（方案1 + 方案2，始终保持默认自动开启，不在节点界面暴露）
+        # 0. 跨段二采/三采接力解析（方案1 + 方案2，始终保持默认自动开启，不在节点界面暴露）
         跨段接力 = "自动（推荐）"
         relay_info = _resolve_cross_seg_relay(prompt, unique_id, 跨段接力)
+        relay_in_stage = (relay_info.get("in_stage") if relay_info else None) or "s1"
+        relay_out_stage = (relay_info.get("out_stage") if relay_info else None) or "s2"
+        relay_stage_cn = "三采" if relay_out_stage == "s3" else "二采"
         relay_lock_steps = 0
         relay_feather_steps = 0
         relay_s2_tail = None
 
-        # 1. 内置放大（方案1A：续接段从上一段 s1 取末尾垫头进 3D 放大，消除时间卷积边界效应）
+        # 0.5 傻瓜式潜空间闭环去拖影（由「H3 终极放大参数 -> 去拖影」触发；
+        #     只在首次进入阶段执行，通过 _bz_desmeared 标记避免三采重复跑）
+        desmeared_flag = bool(潜空间.get("_bz_desmeared", False)) if isinstance(潜空间, dict) else False
+        desmear_mode = (放大参数.get("desmear_mode", "关闭") if isinstance(放大参数, dict) else "关闭")
+        desmear_model = (放大参数.get("desmear_model", "") if isinstance(放大参数, dict) else "")
+        if desmear_mode and desmear_mode != "关闭":
+            if desmeared_flag:
+                print("[H3去拖影] 上游阶段已完成去拖影，本阶段自动跳过（避免重复计算）。")
+            else:
+                from ..core.h3_temporal_core import run_latent_closed_loop_desmear
+                video, did_desmear, _ = run_latent_closed_loop_desmear(
+                    模型, 条件, video, audio, mode=desmear_mode, seed=noise.seed,
+                    model_selection=desmear_model,
+                )
+                if did_desmear:
+                    desmeared_flag = True
+
+        # 1. 内置放大（方案1A：续接段从上一段输入阶段取末尾垫头进 3D 放大，消除时间卷积边界效应）
         # 仅在显存极度紧张时才把放大结果暂放 CPU；显存充裕时全程留 GPU，消除无意义 CPU 往返。
         keep_video_cpu = False
         if 时间分块参数 is not None:
@@ -3015,8 +3099,9 @@ class BanZhang_MMH3_Upscale:
         if 放大参数 is not None:
             pad_t = 0
             video_for_up = video
-            if relay_info and relay_info.get("prev_s1_path"):
-                prev_s1_v = _load_latent_video_cpu(relay_info["prev_s1_path"])
+            prev_in_path = (relay_info.get("prev_in_path") or relay_info.get("prev_s1_path")) if relay_info else ""
+            if relay_info and prev_in_path:
+                prev_s1_v = _load_latent_video_cpu(prev_in_path)
                 if prev_s1_v is not None and tuple(prev_s1_v.shape[:2]) == tuple(video.shape[:2]) \
                         and tuple(prev_s1_v.shape[3:]) == tuple(video.shape[3:]):
                     from .banzhang_h3_pin import _steps_covering
@@ -3031,7 +3116,7 @@ class BanZhang_MMH3_Upscale:
                             device=cat_dev, dtype=video.dtype)
                         video_for_up = torch.cat([pad_head, video.to(device=cat_dev)], dim=2)
                         del pad_head
-                        print(f"[H3跨段接力] 方案1A 3D放大垫头：取上段 {relay_info['prev_cid']} s1 "
+                        print(f"[H3跨段接力] 方案1A 3D放大垫头：取上段 {relay_info['prev_cid']} {relay_in_stage} "
                               f"前序 {pad_t} 步防卷积边界偏移")
                 del prev_s1_v
             video = _run_upscale(
@@ -3042,6 +3127,11 @@ class BanZhang_MMH3_Upscale:
             del video_for_up
         elif keep_video_cpu and video.device.type != "cpu":
             video = video.detach().to("cpu")
+
+        if float(潜空间锐化 or 0.0) > 1e-6:
+            from ..core.h3_temporal_core import latent_norm_preserving_unsharp
+            video = latent_norm_preserving_unsharp(video, float(潜空间锐化))
+            print(f"[H3终极放大] 已应用保范数潜空间锐化（强度={float(潜空间锐化):.2f}）")
 
         B, C, T, H, W = video.shape
         upscaled = (H, W) != (h0, w0)
@@ -3059,9 +3149,10 @@ class BanZhang_MMH3_Upscale:
                      torch.zeros_like(audio[:, :1].to(device=out_dev))))
             return (latent_skip,)
 
-        # 1.1 方案1B：读上一段 s2 潜空间末尾替换本段头部，并叠加硬锁+软过渡掩码
-        if relay_info and relay_info.get("prev_s2_path"):
-            prev_s2_v = _load_latent_video_cpu(relay_info["prev_s2_path"])
+        # 1.1 方案1B：读上一段同阶段（s2 或 s3）潜空间末尾替换本段头部，并叠加硬锁+软过渡掩码
+        prev_out_path = (relay_info.get("prev_out_path") or relay_info.get("prev_s2_path")) if relay_info else ""
+        if relay_info and prev_out_path:
+            prev_s2_v = _load_latent_video_cpu(prev_out_path)
             if prev_s2_v is not None:
                 if (int(prev_s2_v.shape[1]), int(prev_s2_v.shape[3]), int(prev_s2_v.shape[4])) == (C, H, W):
                     from .banzhang_h3_pin import _steps_covering
@@ -3075,11 +3166,11 @@ class BanZhang_MMH3_Upscale:
                         video[:, :, :lock_s] = relay_s2_tail.to(device=video.device, dtype=video.dtype)
                         relay_mask = _build_relay_soft_mask(T, lock_s, relay_feather_steps, video.device)
                         prev_video_mask = _merge_masks(prev_video_mask, relay_mask)
-                        print(f"[H3跨段接力] 方案1B 锁头接力：承接上段 {relay_info['prev_cid']} 二采末 "
+                        print(f"[H3跨段接力] 方案1B 锁头接力：承接上段 {relay_info['prev_cid']} {relay_stage_cn}({relay_out_stage})末 "
                               f"{lock_s} 步（对应 {relay_info['trim_frames']} 帧｜硬锁 {lock_s - relay_feather_steps} 步"
                               f" + 软羽化 {relay_feather_steps} 步）")
                 else:
-                    print(f"[H3跨段接力] ⚠ 上段 {relay_info['prev_cid']} 二采网格 "
+                    print(f"[H3跨段接力] ⚠ 上段 {relay_info['prev_cid']} {relay_stage_cn}({relay_out_stage})网格 "
                           f"{tuple(prev_s2_v.shape[3:])} 与本段放大后 {(H, W)} 不一致，已安全跳过锁头")
             del prev_s2_v
 
@@ -3313,6 +3404,8 @@ class BanZhang_MMH3_Upscale:
         # （避免三采/下段反复重载导致内存抖动）；仅清缓存碎片，clone 随作用域结束由 ComfyUI 自然回收。
         comfy.model_management.soft_empty_cache()
         latent_out = {"samples": comfy.nested_tensor.NestedTensor((out_v, out_a))}
+        if desmeared_flag:
+            latent_out["_bz_desmeared"] = True
         if prev_video_mask is not None and relay_lock_steps == 0:
             # 掩码保留契约：上游标好的局部保留区原样带下去，音频整段保留。
             # 跨段接力自己的临时锁头掩码不往外透传，避免干扰下游。

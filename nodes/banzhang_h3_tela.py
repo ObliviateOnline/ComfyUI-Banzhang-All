@@ -24,6 +24,10 @@ from ..core.csglide_assets import load_image, resolve_asset
 from ..core.h3_fast_encode import align_h3_frames, compress_ref_video_frames
 from ..core.tela_runtime import media_env, resolve_executable
 from ..core.tela_lora_compat import stage_compatible_lora
+from ..core.tela_optimizer import (
+    ATTN_QUANTS, CUDA_GRAPHS, OPT_MODES, QKV_CHUNKS, RELAY_LATENT, RELAY_MODES,
+    build_optimizer_args, should_use_latent_relay,
+)
 from .csglide_cast import (
     MIN_REF_FRAMES, REF_IMAGE_SHORT_EDGE, _archive_state_stamp, _audio_driver_stamp,
     _filter_refs_by_prompt, _fit_long, _load_video_frames, _load_video_tail,
@@ -120,6 +124,11 @@ def _sampling_inputs():
         "window_blend": (list(WINDOW_BLENDS),),
         "ref_tokens": (list(REF_TOKENS),),
         "ref_cache": (list(REF_CACHES),),
+        "opt_mode": (list(OPT_MODES),),
+        "relay_mode": (list(RELAY_MODES),),
+        "cuda_graph": (list(CUDA_GRAPHS),),
+        "attn_quant": (list(ATTN_QUANTS),),
+        "qkv_chunk": (list(QKV_CHUNKS),),
     }
 
 
@@ -448,6 +457,16 @@ def _verify_clip(file, width, height, frames):
             != (width, height, frames, "24/1")
             or abs(float(a.get("duration", 0)) - frames / 24) > 0.12):
         raise RuntimeError("Tela 成片尺寸、帧数或音轨时长校验失败。")
+
+
+def _verify_latent_file(file):
+    path = Path(file)
+    if not path.is_file() or path.stat().st_size < 64:
+        raise RuntimeError("Tela 潜空间接力文件缺失或内容为空。")
+    with path.open("rb") as fh:
+        header_len = int.from_bytes(fh.read(8), "little")
+    if header_len <= 2 or header_len > path.stat().st_size:
+        raise RuntimeError("Tela 潜空间接力文件头校验失败。")
 
 
 def _lora_settings(settings):
@@ -838,6 +857,9 @@ def _render_stages(settings, cfg, work, exe, log_dir, run, first_frame, last_fra
     spark_args, spark_record = _spark_options(settings)
     vram_args, vram_record = _vram_options(settings)
     extra_args, upscaler, extra_record = _extra_options(settings)
+    opt_args, opt_record, opt_summary = build_optimizer_args(settings)
+    relay_mode = opt_record["relay_mode"]
+    _console_line("优化", opt_summary)
     asset_args = _asset_args(settings)
     keyframes = _keyframe_args(cfg, first_frame, last_frame, work) if cfg["mode"] == "fl2va" else []
     ref_args, prompt = _reference_args(cfg, work, keyframes)
@@ -869,6 +891,8 @@ def _render_stages(settings, cfg, work, exe, log_dir, run, first_frame, last_fra
               **spark_record,
               **vram_record,
               **extra_record,
+              "optimizer": opt_record,
+              "optimizer_summary": opt_summary,
               "loras": [{"file": name, "strength": strength} for name, strength, _ in loras],
               **({"lora_compat": lora_notes} if lora_notes else {}),
               "director_mode": cfg["mode"], "requested_ref_encode_mode": cfg["ref_encode_mode"],
@@ -887,15 +911,16 @@ def _render_stages(settings, cfg, work, exe, log_dir, run, first_frame, last_fra
                        spark_record["spark"], vram_record["vram_budget"], denoise, stage)
         run.set_estimate(stage, key, run.history.get(key))
     for stage in range(1, run.total + 1):
-        output = work / f"s{stage}.mp4"
         is_final = stage == run.total
+        use_latent = should_use_latent_relay(relay_mode, stage, run.total, bool(driver_wav))
+        output = work / (f"s{stage}.safetensors" if use_latent else f"s{stage}.mp4")
         st_steps, st_sigmas = _stage_steps(settings, stage, steps, sigmas)
-        # 中间阶段用无损 4:4:4 接力，消除多次 --canvas 重编码造成的色度与细节损失；最终成片保持通用 yuv420p。
-        codec_args = ["--crf", "10"] if is_final else ["--crf", "0", "--pix-fmt", "yuv444p"]
+        # 潜空间接力直出 safetensors 省去中间 VAE 往返损耗；否则中间阶段用无损 4:4:4 视频接力，终采保持通用 yuv420p。
+        codec_args = [] if use_latent else (["--crf", "10"] if is_final else ["--crf", "0", "--pix-fmt", "yuv444p"])
         cmd = [str(exe), "render", "--checkpoint", str(model), "--lora", "none",
                "--prompt", "@" + str(prompt_path), "--frames", str(frames), "--seed", str(seed),
                "--cfg", "1", "--shift", scheduler, "--sampler", sampler, "--preview", "off",
-               "--steps", str(st_steps), *spark_args, *vram_args, *extra_args,
+               "--steps", str(st_steps), *spark_args, *vram_args, *extra_args, *opt_args,
                *codec_args, *asset_args]
         if st_sigmas:
             cmd += ["--knots", ",".join(str(value) for value in st_sigmas)]
@@ -917,24 +942,43 @@ def _render_stages(settings, cfg, work, exe, log_dir, run, first_frame, last_fra
             verify_w, verify_h = width * 2, height * 2
         label = ("一采", "二采", "三采")[stage - 1]
         denoise = 1.0 if stage == 1 else settings[f"denoise_{stage}"]
+        relay_kind = "latent" if use_latent else ("final_mp4" if is_final else "lossless_444")
         record["stages"].append({
             "stage": label, "width": verify_w, "height": verify_h, "frames": frames,
-            "requested_steps": st_steps, "denoise": denoise,
+            "requested_steps": st_steps, "denoise": denoise, "relay": relay_kind,
             **({"upscaler": upscaler} if is_final and upscaler != OFF else {}),
         })
         log_path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
         up_note = f" + {upscaler} 2×" if is_final and upscaler != OFF else ""
+        relay_note = " · 潜空间接力" if use_latent else ""
         detail = (f"{width}×{height}{up_note} / {frames} 帧 / {sampler} / "
-                  f"基础 {st_steps} 步 / 重绘强度 {denoise:g}")
+                  f"基础 {st_steps} 步 / 重绘强度 {denoise:g}{relay_note}")
         _console_line(label, detail)
         run.begin_stage(stage, detail)
         try:
             _run([*cmd, "--size", f"{width}x{height}", "-o", str(output)], work, env,
                  log_dir / f"s{stage}.log", label, lambda line: run.emit("running", line),
                  heartbeat=run.tick)
-            _verify_clip(output, verify_w, verify_h, frames)
+            if use_latent:
+                _verify_latent_file(output)
+            else:
+                _verify_clip(output, verify_w, verify_h, frames)
         except Exception as exc:
-            raise RuntimeError(f"Tela {label}失败：{exc}") from exc
+            if use_latent and not isinstance(exc, mm.InterruptProcessingException):
+                _console_line(label, f"潜空间接力未通过，自动回退无损 4:4:4 视频接力：{exc}")
+                fallback_out = work / f"s{stage}.mp4"
+                fallback_cmd = [*cmd, "--crf", "0", "--pix-fmt", "yuv444p",
+                                "--size", f"{width}x{height}", "-o", str(fallback_out)]
+                try:
+                    _run(fallback_cmd, work, env, log_dir / f"s{stage}_fallback.log", label,
+                         lambda line: run.emit("running", line), heartbeat=run.tick)
+                    _verify_clip(fallback_out, verify_w, verify_h, frames)
+                except Exception as fb_exc:
+                    raise RuntimeError(f"Tela {label}失败：{fb_exc}") from fb_exc
+                output = fallback_out
+                record["stages"][-1]["relay"] = "lossless_444_fallback"
+            else:
+                raise RuntimeError(f"Tela {label}失败：{exc}") from exc
         elapsed = run.finish_stage()
         record["stages"][-1]["elapsed_seconds"] = elapsed
         run.remember(stage, elapsed)

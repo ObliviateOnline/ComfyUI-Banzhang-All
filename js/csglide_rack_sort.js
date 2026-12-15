@@ -173,10 +173,19 @@ function applyOrder(kind, target, st) {
   while (out.length && !(out[out.length - 1] && out[out.length - 1].file)) out.pop();
   let moved = 0;
   for (const [i, slot] of target) if (oldIndex.get(slot) !== i) moved += 1;
+  /* 数组是否实际改变（含未点名图前移补洞或尾空槽裁短）：即使 moved === 0，
+     只要长度或任一格变化，调用方就必须刷新 DOM，否则旧卡片闭包下标越界。 */
+  let changed = out.length !== arr.length;
+  if (!changed) {
+    for (let i = 0; i < out.length; i++) {
+      const a = arr[i], b = out[i];
+      if (!a || (a.file ? a : null) !== (b && b.file ? b : null)) { changed = true; break; }
+    }
+  }
   /* 原地写回：视频/音频卡的闭包拿的是 slot 对象而不是数组，换数组引用会挂 */
   arr.length = out.length;
   for (let i = 0; i < out.length; i++) arr[i] = out[i];
-  return moved;
+  return { moved, changed };
 }
 
 export function installSort(ui) {
@@ -356,7 +365,7 @@ export function installSort(ui) {
     const rest = [];        // 架上没被任何编号点名的素材
     const claimed = new Set();
     const claimedBy = new Map();   // 槽位 → 认领它的编号（诊断用：谁抢了谁）
-    let tokens = 0, total = 0;
+    let tokens = 0, total = 0, changed = false;
 
     for (const kind of ["images", "videos", "audios"]) {
       const names = nameIndex(kind, st);
@@ -441,7 +450,11 @@ export function installSort(ui) {
       for (let i = noOwner.length - 1; i >= noOwnerFrom; i--) {
         if (target.has(noOwner[i][3])) noOwner.splice(i, 1);
       }
-      if (target.size) total += applyOrder(kind, target, st);
+      if (target.size) {
+        const res = applyOrder(kind, target, st);
+        total += res.moved;
+        if (res.changed) changed = true;
+      }
     }
 
     for (const kind of ["images", "videos", "audios"]) {
@@ -450,7 +463,7 @@ export function installSort(ui) {
         rest.push(slotLabel(s));
       }
     }
-    return { done, noOwner, dupSlot, dupIdx, rest, wantGone, tokens, total };
+    return { done, noOwner, dupSlot, dupIdx, rest, wantGone, tokens, total, changed };
   }
 
   /* 一份架况里到底有没有素材。空快照也是对象，只看"有没有键"会被骗过。 */
@@ -553,6 +566,9 @@ export function installSort(ui) {
     });
 
     if (!r.total && !vacN) {
+      /* applyOrder 可能裁掉了尾空槽或把未点名素材前移补洞：即使已点名素材挪动 0 个，
+         也必须立刻同步重渲与落库，防止 DOM 残留旧越界卡片引发拖拽换位崩溃。 */
+      if (r.changed) { ui.renderImages(); ui.rebuildMedia(true); ui.commit(); }
       /* 一格没挪不一定是坏事：本来就对齐时不该报红。真的读不到编号、
          真的认不出名字、真的缺素材，才用红色。 */
       const gone = (r.wantGone || []).length;
@@ -611,9 +627,9 @@ export function installSort(ui) {
       if (!texts.length) { noText += 1; continue; }
       const r = sortSlots(rack, texts);
       per.push({ 段: cid, 编号: r.tokens, 挪动: r.total, 认不出: r.noOwner.length });
-      if (r.total) {
-        moved += r.total; doneSegs += 1;
-        if (isCur) { syncCurToSegs(); ui.commit(); }
+      if (r.total || r.changed) {
+        if (r.total) { moved += r.total; doneSegs += 1; }
+        if (isCur) { syncCurToSegs(); ui.renderImages(); ui.rebuildMedia(true); ui.commit(); }
         else if (ui.saveSegRack) ui.saveSegRack(cid);
       }
       /* 逐段纠错：**不能只纠当前段**。"第 N 格该放谁"是每一段各自的文案说的，

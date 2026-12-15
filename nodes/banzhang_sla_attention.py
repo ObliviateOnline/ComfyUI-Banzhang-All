@@ -20,9 +20,6 @@ MiniMax-H3 走的是官方那条「块级替换」路子：QKV 每 4096 个 toke
 """
 
 import logging
-import math
-import weakref
-from collections import OrderedDict
 
 log = logging.getLogger("BanzhangSLA")
 
@@ -59,10 +56,9 @@ H3_ACCEL_TOOLTIP = (
 )
 
 
-# 原生 Spark 最小序列是 12288 行，门槛以上仍须比较实际计算成本。
+# 原生 Spark 最小序列是 12288 行，门槛以上按本机持久化分桶档案或实测选择。
 _PROBES = (8, 25, 41)
 _DENSE = (None, None, None)
-_TIMINGS = OrderedDict()
 
 
 def _strategy(mode, rows, projection, step, count):
@@ -73,31 +69,28 @@ def _strategy(mode, rows, projection, step, count):
     if step is None or count <= 2:
         return None, "精修保护"
     if mode == "速度优先":
-        if step == 1 or rows < 27776:
+        if step == 1 or rows < 12288:
             return None, "首步或短序列保护"
-        return "sla", None
+        return "fast", None
     if rows < 12288:
         return None, "短序列"
+    if count >= 8 and step == count:
+        return None, "尾步精修保护"
     return "auto", None
 
 
-def _choose(samples):
-    # 用同一层完整输出作参照。5% 是局部相对误差上限，不代表成片质量分。
-    # 不足两成的预计注意力收益难以抵消调度和搬运波动，保留完整计算。
-    if set(samples) != set(_PROBES):
-        return _DENSE
-    result, baseline, cost = [], 0., 0.
-    for i in _PROBES:
-        full, candidates = samples[i]
-        if not math.isfinite(full) or full <= 0:
-            return _DENSE
-        valid = [(ms, err, kind) for kind, (ms, err) in candidates.items()
-                 if 0 < ms <= full * 0.8 and 0 <= err <= 0.05]
-        ms, _, kind = min(valid, default=(full, 0, None))
-        result.append(kind)
-        baseline += full
-        cost += ms
-    return tuple(result) if cost <= baseline * 0.8 else _DENSE
+def _profile_key(h, opts, state):
+    import torch
+    from ..core import h3_accel_profile as profile
+    try:
+        gpu = torch.cuda.get_device_name(h.device)
+    except Exception:
+        gpu = str(h.device)
+    override = opts.get("optimized_attention_override")
+    backend = getattr(override, "__qualname__", None) or getattr(override, "__name__", None) or (
+        type(override).__name__ if override is not None else "native"
+    )
+    return profile.bucket_key(gpu, h.dtype, h.shape[0], state.get("dynamic", False), backend)
 
 
 def _timed(fn, h, rope, opts):
@@ -118,20 +111,37 @@ def _monitor(index, samples, candidates, observed, reserve):
             import torch
             import comfy.model_management as mm
             import comfy.model_prefetch as prefetch
-            ref, ms = _timed(original, h, rope_freqs, transformer_options)
+            ref, cold_ms = _timed(original, h, rope_freqs, transformer_options)
             if candidates is None:
-                observed.setdefault(index, []).append(ms)
+                observed.setdefault(index, []).append(cold_ms)
                 return ref
             # 仅在参考输出仍驻留时余量充足才额外测量，不重试整层或采样步骤。
             if mm.get_free_memory(h.device) < reserve:
-                return ref
+                mm.soft_empty_cache()
+                if mm.get_free_memory(h.device) < reserve:
+                    return ref
             scores = {}
+            full_ms = cold_ms
             with prefetch.pause_malloc_graph():
+                # 先在同热态下重测一次完整注意力基准，排除首次权重加载/内核预热污染。
+                try:
+                    warm, warm_ms = _timed(original, h, rope_freqs, transformer_options)
+                    del warm
+                    if warm_ms > 0:
+                        full_ms = warm_ms
+                except torch.cuda.OutOfMemoryError:
+                    log.warning("H3 第 %d 层热态基准试算余量不足，停止本次测量，保留完整输出。", index)
+                    candidates.clear()
+                    return ref
                 norm = torch.linalg.vector_norm(ref, dtype=torch.float32)
                 for name, funcs in candidates.items():
                     if funcs is None:
                         continue
                     try:
+                        # 首个抽测层（第 8 层）先热身一次候选内核，消除首次 CUDA 初始化导致的假慢。
+                        if index == _PROBES[0]:
+                            warm_cand = funcs[index](h, rope_freqs=rope_freqs, transformer_options=transformer_options)
+                            del warm_cand
                         y, duration = _timed(funcs[index], h, rope_freqs, transformer_options)
                         delta = torch.linalg.vector_norm(y.sub_(ref), dtype=torch.float32)
                         scores[name] = (duration, float(delta / norm))
@@ -141,61 +151,71 @@ def _monitor(index, samples, candidates, observed, reserve):
                         log.warning("H3 第 %d 层试算余量不足，停止本次测量，保留完整输出。", index)
                         candidates.clear()
                         return ref
-            samples[index] = (ms, scores)
+            samples[index] = (full_ms, scores)
             return ref
         return attention
     return wrap
 
 
-def _remember(key, samples, observed, uses):
-    # 仅在采样正常结束后更新。连续两次实测无优势的分段不再加速。
-    for index, times in observed.items():
-        full, candidates = samples[index]
-        if len(times) >= 2 and min(times[-2:]) > full * 0.8:
-            samples[index] = (full, {})
-    if set(samples) == set(_PROBES):
-        _TIMINGS[key] = (samples, uses + 1)
-        _TIMINGS.move_to_end(key)
-        if len(_TIMINGS) > 32:
-            _TIMINGS.popitem(last=False)
-        names = {None: "完整计算", "spark": "Spark", "sla": "SLA"}
-        log.info("[H3 智能自动] 序列 %d，已记录 %d 次，前中后段 %s",
-                 key[4], uses + 1, " / ".join(names[k] for k in _choose(samples)))
-
-
 def _adaptive(state, model, h, opts, step, count, patch):
     from ..selflift import h3_mem
-    # 不缓存张量、提示词、图像或模型强引用。每个任务最多标定一种形状。
-    layout = opts["minimax_h3_layout"]
-    key = (weakref.ref(model), state["weights"], h.device, h.dtype, h.shape[0],
-           tuple(tuple(x) for x in layout.segments), count, state["dynamic"],
-           id(opts.get("optimized_attention_override")))
+    from ..core import h3_accel_profile as profile
+    # 按本机显卡+精度+8K 序列分桶复用持久化性能档案，换提示词/重启无需重复抽测。
+    key = _profile_key(h, opts, state)
     if state.get("measure_key", key) != key:
-        return _DENSE, "任务形状变化"
+        return _DENSE, "任务分桶变化"
     if "measure_key" not in state:
-        samples, uses = _TIMINGS.get(key, ({}, 0))
-        if uses >= 8:
-            samples, uses = {}, 0
-        samples = samples.copy()
+        samples, uses = profile.lookup(key)
         observed = {}
         state.update(measure_key=key, samples=samples, observed=observed)
-        state["save_timing"] = lambda: _remember(key, samples, observed, uses)
+        state["save_timing"] = lambda: profile.record_result(key, samples, observed, uses)
     samples = state["samples"]
-    reserve = state["last"].reserve * 1024 ** 2
+    # 建档试算余量按单层输出张量的 4 倍动态估算（至少 1536 MiB），防止超巨序列（如 15 万行、
+    # 单输出 1.5 GB）在试算时叠加多份大张量把显卡推入 Windows 共享内存换页假死。
+    out_bytes = h.shape[0] * h.shape[1] * h.element_size()
+    probe_reserve = max(1536 * 1024 ** 2, out_bytes * 4)
+    try:
+        total_bytes = h3_mem.mm.get_total_memory(h.device)
+    except Exception:
+        total_bytes = 0
+    # 激活预留已超过总显存 35% 的超巨序列禁止多份张量并存试算。
+    giant_seq = (h.shape[0] >= 65536 and total_bytes > 0
+                 and state["last"].reserve * 1024 ** 2 > total_bytes * 0.35)
     if step == 1:
-        if not samples and not state.get("probed") and h3_mem.mm.get_free_memory(h.device) >= reserve:
-            state["probed"] = True
-            candidates = {name: _auto_routes(model.blocks, (name,) * 3, patch, lambda _: None)
-                          for name in ("sla", "spark")}
-            opts["bz_h3_measure"] = {i: _monitor(i, samples, candidates, None, reserve) for i in _PROBES}
+        # 已命中有效分桶档案或超巨序列跳过在线试算。
+        if not samples and not state.get("probed") and not giant_seq:
+            if h3_mem.mm.get_free_memory(h.device) < probe_reserve:
+                h3_mem.mm.soft_empty_cache()
+            if h3_mem.mm.get_free_memory(h.device) >= probe_reserve:
+                state["probed"] = True
+                candidates = {name: _auto_routes(model.blocks, (name,) * 3, patch, lambda _: None)
+                              for name in ("sla", "spark")}
+                opts["bz_h3_measure"] = {i: _monitor(i, samples, candidates, None, probe_reserve) for i in _PROBES}
         return _DENSE, "首步保护"
-    selection = _choose(samples)
+    missing = [i for i in _PROBES if i not in samples]
+    if missing:
+        # 超巨序列（>=65536 行）完整注意力呈平方级爆炸，无法安全试算时直接走分片 SLA 既省显存又避免卡死。
+        if giant_seq:
+            return ("sla",) * 3, None
+        # 首步因动态加载权重导致后层余量不足跳过抽测时，在后续中间步补齐缺失层。
+        if step < count and not state.get("reprobed"):
+            if h3_mem.mm.get_free_memory(h.device) < probe_reserve:
+                h3_mem.mm.soft_empty_cache()
+            if h3_mem.mm.get_free_memory(h.device) >= probe_reserve:
+                state["reprobed"] = True
+                candidates = {name: _auto_routes(model.blocks, (name,) * 3, patch, lambda _: None)
+                              for name in ("sla", "spark")}
+                opts["bz_h3_measure"] = {i: _monitor(i, samples, candidates, None, probe_reserve) for i in missing}
+        return _DENSE, "测量不足"
+    selection = profile.choose(samples)
     if selection == _DENSE:
-        return selection, "实测优先完整计算" if len(samples) == 3 else "测量不足"
-    opts["bz_h3_measure"] = {
-        i: _monitor(i, samples, None, state["observed"], reserve)
-        for i, name in zip(_PROBES, selection) if name
-    }
+        return selection, "实测优先完整计算"
+    # 动态权重换页期间单层耗时混杂 PCIe 搬运抖动，不拿它去和纯热态基准做熔断对比，避免误杀有效加速。
+    if not (state.get("dynamic") and state.get("budget")):
+        opts["bz_h3_measure"] = {
+            i: _monitor(i, samples, None, state["observed"], probe_reserve)
+            for i, name in zip(_PROBES, selection) if name
+        }
     return selection, None
 
 
@@ -251,7 +271,8 @@ def select_attention(state, model, h, opts, mode, protect):
     if not route:
         record("dense", reason)
         return
-    if (opts.get("patches_replace", {}).get("dit")
+    dit_replace = opts.get("patches_replace", {}).get("dit") or {}
+    if (any(not getattr(fn, "_bz_interrupt_only", False) for fn in dit_replace.values())
             or any("forward" in vars(b.attn) for b in model.blocks)):
         record("dense", "沿用上游注意力")
         return
@@ -269,7 +290,9 @@ def select_attention(state, model, h, opts, mode, protect):
             record("dense", reason)
             return
     else:
-        route = ("sla",) * 3
+        from ..core import h3_accel_profile as profile
+        samples, _ = profile.lookup(_profile_key(h, opts, state))
+        route = profile.fastest_sparse(samples)
     # 分块、条件或形状变化时丢弃上一组统计，避免串用和随瓦片数量增长。
     key = (route, h.device, rows, tuple(opts.get("uuids", ())), opts.get("banzhang_tile_offset"))
     if state.get("route_key") != key:
@@ -334,8 +357,28 @@ def _apply_spark_preset(model, preset_name):
                        sigma_start=float("inf"), sigma_end=0.0, min_tokens=12288,
                        dense_blocks=set(), sink_conditioning="exact_kv_and_rows",
                        extra_tokens=0, verbose=False)
+    import torch
+
+    def wrap_block_patch(block, index):
+        inner = native.make_h3_block_patch(block, index, patch)
+        head_dim = getattr(native, "HEAD_DIM", 128)
+        ck = getattr(native, "ck", None)
+
+        def block_patch(args, extra):
+            x = args.get("img")
+            if (args.get("rope_freqs") is None or x is None or x.dtype != torch.bfloat16
+                    or x.device.type != "cuda" or block.attn.head_dim != head_dim):
+                record("dense", "模型精度或设备暂不支持 Spark")
+                return extra["original_block"](args)
+            if ck is not None and not ck.sol_attn_is_available(x.device):
+                record("dense", "显卡没有可用 Spark 内核")
+                return extra["original_block"](args)
+            return inner(args, extra)
+
+        return block_patch
+
     for index, block in enumerate(diffusion.blocks):
-        model.set_model_patch_replace(native.make_h3_block_patch(block, index, patch),
+        model.set_model_patch_replace(wrap_block_patch(block, index),
                                       "dit", "double_block", index)
     model.remove_wrappers_with_key(WrappersMP.DIFFUSION_MODEL, key)
     model.add_wrapper_with_key(WrappersMP.DIFFUSION_MODEL, key, protect_steps)

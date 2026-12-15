@@ -10,6 +10,11 @@ from comfy.patcher_extension import WrappersMP
 
 from ..selflift import h3_mem
 from . import h3_prefetch_policy as policy
+from .h3_diffusion_cache import (
+    H3DiffusionCache,
+    extract_sampling_steps,
+    select_auto_cache_preset,
+)
 from .h3_memory_status import record
 
 LOG = logging.getLogger("班长 H3 智能显存")
@@ -35,13 +40,16 @@ def plan(rows, width, itemsize, heads, head_dim, total, free, small=False):
     reserve = work + margin
     # 短序列限制拆分次数，避免把小矩阵再切成几十份。
     pressure = max(0, reserve - free)
+    # 事前流式判据：扣掉激活预留后留给常驻权重的物理空间不足完整模型（~16 GiB）且激活可观时，
+    # 第 1 步开局就主动开启流式权重上限，避免跑到中后层才撞爆显存掉进 Windows 共享内存。
+    proactive_stream = (capacity - reserve < 16384 and work >= capacity // 6)
     if capacity < 7168 or reserve >= capacity:
         chunks, groups = 16, 8
     elif capacity < 10240 or pressure > capacity // 4:
         chunks, groups = 8, 8
-    elif capacity < 14336 or pressure:
+    elif capacity < 14336 or pressure or work > capacity // 3:
         chunks, groups = 4, 4
-    elif capacity < 20480 or reserve * 2 > free:
+    elif capacity < 20480 or reserve * 2 > free or proactive_stream:
         chunks, groups = 2, 2
     else:
         return Plan(1, 1, False, reserve, 0)
@@ -49,13 +57,14 @@ def plan(rows, width, itemsize, heads, head_dim, total, free, small=False):
         chunks, groups = min(32, chunks * 2), min(16, groups * 2)
     chunks = min(chunks, max(1, rows // 512))
     groups = min(groups, heads, max(1, rows // 512))
-    # 小卡保留搬运空间，较大卡只在余量不足时限制驻留。
+    # 小卡始终保留搬运空间；大卡在余量不足或事前预判装不下完整模型+激活时即刻开启流式上限。
     limit = 0
-    if capacity < 14336 or pressure:
+    if capacity < 14336 or pressure or proactive_stream:
         ceiling = capacity
         if capacity < 10240:
             ceiling //= 3 if capacity < 7168 else 2
-        limit = max(policy.PAGE // MIB, min(ceiling, capacity - reserve))
+        pad = 1024 if (proactive_stream and capacity >= 14336 and not pressure) else 0
+        limit = max(policy.PAGE // MIB, min(ceiling, capacity - reserve - pad))
     return Plan(chunks, groups, groups > 1 and (chunks >= 4 or pressure > 0), reserve, limit)
 
 
@@ -131,16 +140,27 @@ def _prepare(state, model, h, options, small):
     return opts
 
 
-def _sampling_scope(task):
+def _sampling_scope(task, mode=None, small=False):
     def outer(executor, *args, **kwargs):
         current = executor.class_obj.model_patcher
+        n_steps = extract_sampling_steps(args, kwargs)
+        cache_preset = select_auto_cache_preset(mode=mode, small=small, total_steps=n_steps)
+        cache_obj = H3DiffusionCache(preset=cache_preset) if cache_preset else None
         state = {"dynamic": getattr(current, "is_dynamic", lambda: False)(),
-                 "weights": getattr(current, "patches_uuid", None)}
+                 "weights": getattr(current, "patches_uuid", None),
+                 "cache": cache_obj,
+                 "cache_steps": n_steps}
         token = task.set(state)
         try:
             result = executor(*args, **kwargs)
             if "save_timing" in state:
                 state["save_timing"]()
+            if cache_obj is not None and (cache_obj.skip_count > 0 or cache_obj.run_count > 0):
+                total_calls = cache_obj.run_count + cache_obj.skip_count
+                LOG.info(
+                    "步间缓存（%s，%d 步任务）：命中跳过 %d / %d 次前向（3×3 防重影保护已生效）。",
+                    cache_obj.preset, n_steps, cache_obj.skip_count, total_calls,
+                )
             return result
         except torch.cuda.OutOfMemoryError as exc:
             # 保留 OOM 类型，宿主依赖该类型卸载模型；不重放已经执行的采样步骤。
@@ -159,6 +179,18 @@ def _sampling_scope(task):
             finally:
                 task.reset(token)
     return outer
+
+
+def _can_grouped_proj(model):
+    # 与 selflift/h3_mem._grouped_proj_out 的前置拦截对齐：挂了 LoRA 等自定义投影时
+    # 分组投影会全量回退，不应继续以此拦截稀疏加速。
+    qkv = getattr(getattr(model.blocks[0], "attn", None), "qkv_proj", None)
+    if qkv is None or not hasattr(qkv, "weight_function") or not hasattr(qkv, "bias_function"):
+        return False
+    return not (getattr(qkv, "pre_quant_scale", None) is not None
+                or "forward" in vars(qkv)
+                or getattr(qkv, "_forward_hooks", None)
+                or getattr(qkv, "_forward_pre_hooks", None))
 
 
 def attach(patcher, small=False, *, mode=None, selector=None):
@@ -187,24 +219,27 @@ def attach(patcher, small=False, *, mode=None, selector=None):
             transformer_options = _prepare(state, model, h, transformer_options, small)
             if selector is not None:
                 p = state["last"]
-                protect = p.projection
-                if protect and not small and state.get("budget") and state["dynamic"]:
-                    # 大卡的低余量可能来自可回收的常驻权重。降水位后重新核对，
-                    # 包括宿主可复用的分配器缓存；低容量设备仍优先保留分组投影。
-                    total = torch.cuda.mem_get_info(h.device)[1]
-                    if total >= 14336 * MIB and h3_mem.mm.get_free_memory(h.device) >= p.reserve * MIB:
-                        protect = False
+                # 分片 SLA/Spark 本身不构建完整 QKV，同样压低注意力峰值显存；
+                # 仅在「显存优先」或 6G 级极限卡时强制保留分组投影，8G/12G+ 允许同时省显存与加速。
+                total_mib = torch.cuda.mem_get_info(h.device)[1] // MIB
+                protect = (p.projection and _can_grouped_proj(model)
+                           and (small or total_mib < 7168))
                 selector(state, model, h, transformer_options, mode, protect)
         elif state is not None and not state.get("warned"):
             state["warned"] = True
             record("dense", "当前设备沿用原生计算")
             LOG.warning("智能显存当前仅适用于 NVIDIA CUDA 推理，本次沿用原生计算。")
+        cache_obj = state.get("cache") if state is not None else None
+        if cache_obj is not None and getattr(cache_obj, "enabled", False):
+            def _run_core(_dm, _h, _t_emb, _mod_seg, _layout, _opts):
+                return original(_h, _t_emb, _mod_seg, _layout, _opts)
+            return cache_obj.run_blocks(model, _run_core, h, t_emb, mod_segments, layout, transformer_options)
         return original(h, t_emb, mod_segments, layout, transformer_options)
 
     patcher.add_object_patch(RUN, run)
     for index, block in enumerate(blocks):
         name = f"diffusion_model.blocks.{index}.forward"
         patcher.add_object_patch(name, _block(block, patcher.get_model_object(name), index))
-    patcher.add_wrapper_with_key(WrappersMP.OUTER_SAMPLE, KEY, _sampling_scope(task))
+    patcher.add_wrapper_with_key(WrappersMP.OUTER_SAMPLE, KEY, _sampling_scope(task, mode=mode, small=small))
     patcher.add_wrapper_with_key(WrappersMP.OUTER_SAMPLE, h3_mem._GP_KEY, h3_mem._gp_outer)
     return True

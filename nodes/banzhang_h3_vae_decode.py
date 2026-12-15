@@ -495,7 +495,29 @@ class BanZhangH3VAEDecodeFast:
                 _SEAM_THRESHOLD,
             )
         else:
-            images = _decode_once(vae, dtype, video, out_dev)
+            try:
+                images = _decode_once(vae, dtype, video, out_dev)
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
+                if (
+                    isinstance(exc, RuntimeError)
+                    and not isinstance(exc, torch.cuda.OutOfMemoryError)
+                    and "out of memory" not in str(exc).lower()
+                ):
+                    raise
+                print(
+                    "[H3 VAE 快速解码] ⚠ 整条解码显存不足，已自动清理缓存并切换为时间分块解码保底出片；"
+                    "建议将该节点「时间分块」与「帧流模式」均设为「开」。"
+                )
+                model_management.soft_empty_cache()
+                images = _decode_temporal_tiled(
+                    vae,
+                    dtype,
+                    video,
+                    out_dev,
+                    _TEMPORAL_FRAMES,
+                    _TEMPORAL_CONTEXT,
+                    _SEAM_THRESHOLD,
+                )
 
         # [B, C, T, H, W] -> [B*T, H, W, C]
         if len(images.shape) == 5:

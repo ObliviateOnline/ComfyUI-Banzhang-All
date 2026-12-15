@@ -1,19 +1,21 @@
 """H3 简版采样遥测。只传本次任务的数值，不保存张量，不改全局显存统计。"""
 from contextvars import ContextVar
 import logging
+import sys
 import time
 
 import torch
 from comfy.patcher_extension import WrappersMP
 
 KEY = "bz_h3_memory_status"
-ACTIVE = ContextVar(KEY, default=None)
+# 跨热重载共享同一个 ContextVar，避免新旧模块分裂导致加速计数与完整计算原因静默丢失。
+ACTIVE = sys.__dict__.setdefault("_bz_h3_memory_status_active", ContextVar(KEY, default=None))
 LOG = logging.getLogger("班长 H3 显存状态")
 MIB = 1024 ** 2
 
 
 class _Report:
-    def __init__(self, server, current, uid, tier, accel):
+    def __init__(self, server, current, uid, tier, accel, dense=None):
         self.server = server
         self.sid = server.client_id
         self.device = current.load_device
@@ -24,6 +26,8 @@ class _Report:
         self.data = dict(node=str(uid), prompt_id=getattr(server, "last_prompt_id", None),
                          tier=tier, accel=accel, phase="running", hit=0, miss=0,
                          spark=0, sla=0, peak=None)
+        if dense:
+            self.data["dense"] = dense
 
     def measure(self):
         if self.device.type != "cuda":
@@ -62,7 +66,7 @@ def record(field, value=None):
         report.emit()
 
 
-def attach(patcher, uid, tier, accel):
+def attach(patcher, uid, tier, accel, dense=None):
     if uid is None:
         return patcher
 
@@ -72,7 +76,7 @@ def attach(patcher, uid, tier, accel):
         if not getattr(server, "client_id", None) or not hasattr(server, "send_sync"):
             return executor(*args, **kwargs)
         try:
-            report = _Report(server, executor.class_obj.model_patcher, uid, tier, accel)
+            report = _Report(server, executor.class_obj.model_patcher, uid, tier, accel, dense=dense)
         except (AttributeError, KeyError, RuntimeError) as exc:
             LOG.warning("无法读取模型状态，继续采样：%s", exc)
             return executor(*args, **kwargs)

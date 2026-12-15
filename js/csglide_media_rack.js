@@ -68,52 +68,16 @@ function buildUI(node) {
     toastTimer = setTimeout(() => toastEl.classList.remove("on"), ms > 0 ? ms : 3600);
   };
 
-  /* 同名但内容不同时问用户（20261112 根因修复）：替换现有 / 作为新素材 / 取消。
-     复用导演台冲突清单同一套 gcast-modal 样式（injectRackCSS 已注入 CAST_CSS，
-     媒体架单独在画布上也有样式）。默认焦点给「作为新素材」这个安全项 ——
-     替换会顶掉旧图，不能让用户一不留神回车就丢图。 */
-  function askAssetConflict(name) {
-    return new Promise((resolve) => {
-      const wrap = el("div", "gcast-modal");
-      const sheet = el("div", "gcast-sheet");
-      sheet.append(el("h3", null, `「${name}」已存在，但内容不一样`));
-      const body = el("div", "body");
-      body.append(el("div", "hint",
-        "替换会顶掉旧图（引用它的格子一起换新）；作为新素材加入则两张并存、互不覆盖。"));
-      const foot = el("div", "foot");
-      const cancel = el("button", "gcast-btn ghost", "取消");
-      const asNew = el("button", "gcast-btn ghost", "作为新素材加入");
-      const replace = el("button", "gcast-btn", "替换现有图");
-      foot.append(cancel, asNew, replace);
-      sheet.append(body, foot);
-      wrap.append(sheet);
-      const close = () => wrap.remove();
-      cancel.onclick = () => { close(); resolve(null); };
-      asNew.onclick = () => { close(); resolve("new"); };
-      replace.onclick = () => { close(); resolve("replace"); };
-      wrap.addEventListener("pointerdown", (ev) => {
-        if (ev.target === wrap) { close(); resolve(null); }
-      });
-      document.body.append(wrap);
-      asNew.focus();
-    });
-  }
-
   /* 上传失败要把原因说出来。超限时后端返回 413（--max-upload-size，默认
-     100 MB），此前这里直接 throw 而无人接住，界面看上去就是「拖进去没反应」。 */
+     100 MB），此前这里直接 throw 而无人接住，界面看上去就是「拖进去没反应」。
+     同名素材默认直接按同名替换（resolve="replace"），不弹确认框打断导入流。 */
   ui.uploadOrToast = async (file) => {
     try {
       /* 落哪个目录由 assetDirFor 定（csglide_rack_asset.js）：本工程有槽位在用
-         同名素材 → 它正在用的那个目录；否则 → 本工程子目录 cglide/<片名>/。
-         同名冲突不再盲目覆盖：先 auto 探一次，conflict 就问用户，再按选择落盘。 */
+         同名素材 → 它正在用的那个目录；否则 → 本工程子目录 cglide/<片名>/。 */
       const p = castProject(ui.node);
       const sub = assetDirFor(ui.st, p && p.name, file.name);
-      let r = await uploadAsset(file, sub, "auto");
-      if (r.status === "conflict") {
-        const choice = await askAssetConflict(file.name);
-        if (!choice) return null;   // 取消：不落盘、不动槽位
-        r = await uploadAsset(file, sub, choice);
-      }
+      const r = await uploadAsset(file, sub, "replace");
       return r.path;
     } catch (e) {
       const m = String((e && e.message) || e);

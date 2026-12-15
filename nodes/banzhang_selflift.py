@@ -2848,7 +2848,7 @@ class BanZhang_H3MemoryOptimizer:
               权重预取策略=None, 驻留上限_MiB=512, 显存余量_MiB=1536,
               分组投影=None, 权重驻留预算_MiB=8192):
         from ..selflift import h3_mem
-        from .banzhang_sla_attention import apply_h3_accel_preset
+        from .banzhang_sla_attention import apply_h3_accel_preset, SLA_PRESET_OFF, _SPARK_PRESETS
         from ..core import h3_weight_stream as hws
         from ..core import h3_prefetch_policy as prefetch
 
@@ -2936,9 +2936,9 @@ class BanZhang_H3MemoryOptimizerSimple:
                 }),
                 "显存档位": ([*_SIMPLE_MODES, _VRAM_SMART, _VRAM_SMALL, _VRAM_TIER_AUTO, *_VRAM_TIERS], {
                     "default": _SIMPLE_MODES[0],
-                    "tooltip": "智能自动按任务平衡速度和画质。显存优先加强分块和权重限制。\n"
-                               "画质优先保留完整注意力。速度优先在余量允许时使用稀疏加速。\n"
-                               "适用于 NVIDIA 显卡。加载、采样和解码仍可能超出显存。旧档沿用原设置。",
+                    "tooltip": "智能自动按任务平衡速度和画质（长步数自动启用 3×3 防重影步间缓存，少步数自动跳过）。\n"
+                               "显存优先加强分块和权重限制并启用稳健缓存。画质优先保留完整注意力且不跳步。\n"
+                               "速度优先启用稀疏加速与极速缓存。适用于 NVIDIA 显卡。旧档沿用原设置。",
                 }),
             },
             "optional": {
@@ -2957,7 +2957,7 @@ class BanZhang_H3MemoryOptimizerSimple:
     def apply(self, 模型, 显存档位=_SIMPLE_MODES[0], SLA加速档位=None, unique_id=None):
         from ..core import h3_memory_status
         from ..selflift import h3_mem
-        from .banzhang_sla_attention import apply_h3_accel_preset
+        from .banzhang_sla_attention import apply_h3_accel_preset, SLA_PRESET_OFF, _SPARK_PRESETS
         from ..core import h3_prefetch_policy as prefetch
 
         if 显存档位 in _SIMPLE_MODES:
@@ -2972,8 +2972,12 @@ class BanZhang_H3MemoryOptimizerSimple:
             from ..core import h3_auto_memory
             out = 模型.clone()
             h3_auto_memory.attach(out, 显存档位 == _VRAM_SMALL)
+            before_accel = out
             out = apply_h3_accel_preset(out, SLA加速档位)
-            return (h3_memory_status.attach(out, unique_id, 显存档位, SLA加速档位),)
+            failed = (SLA加速档位 and SLA加速档位 != SLA_PRESET_OFF
+                      and SLA加速档位 not in _SPARK_PRESETS and out is before_accel)
+            return (h3_memory_status.attach(out, unique_id, 显存档位, SLA加速档位,
+                                            dense="加速挂载失败" if failed else None),)
 
         tier = _resolve_vram_tier(显存档位, 模型)
         ff, heads, grouped, budget = _VRAM_TIERS[tier]
@@ -2981,10 +2985,13 @@ class BanZhang_H3MemoryOptimizerSimple:
                  tier, ff, heads, "开" if grouped else "关",
                  f"{budget} MiB" if budget else "原生")
         out = h3_mem.apply(模型.clone(), ff, 4096, heads, grouped_proj=grouped)
+        before_accel = out
         out = apply_h3_accel_preset(out, SLA加速档位)
+        failed = (SLA加速档位 and SLA加速档位 != SLA_PRESET_OFF and out is before_accel)
         if budget:
             prefetch.attach(out, prefetch.BUDGET, False, 512, 1536, budget_limit=budget)
-        return (h3_memory_status.attach(out, unique_id, tier, SLA加速档位),)
+        return (h3_memory_status.attach(out, unique_id, tier, SLA加速档位,
+                                        dense="加速挂载失败" if failed else None),)
 
 
 # ============================================================

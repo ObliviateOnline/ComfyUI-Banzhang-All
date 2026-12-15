@@ -76,12 +76,18 @@ def _guess_cause(动作: str, 原文: str) -> str:
 
 
 def run_guarded(动作: str, fn):
-    """把显卡 SDK 的英文报错翻译成中文人话。"""
+    """把显卡 SDK 的英文报错翻译成中文人话（放行用户主动中断）。"""
     try:
         return fn()
     except NvidiaVFXError:
         raise
     except Exception as exc:
+        try:
+            from comfy.model_management import InterruptProcessingException
+            if isinstance(exc, InterruptProcessingException):
+                raise
+        except ImportError:
+            pass
         可能 = _guess_cause(动作, str(exc))
         raise NvidiaVFXError(
             f"RTX{动作}失败：{exc}\n{可能}"
@@ -203,14 +209,20 @@ class BanZhang_RTX_SuperResolution:
                 _vfx_log("「封装视频」选了关，只输出图像。")
 
         if 视频 is not None:
-            out_video, vid_note, first_frame = run_guarded("超分", lambda: self._run_video(
-                视频, resize_type=缩放方式, scale=放大倍数, width=输出宽度, height=输出高度,
-                quality=处理档位, strength=强度, encoding=像素精度,
-                keep_audio=(保留原音 == "开"), progress=进度回调()))
-            _vfx_log(vid_note)
-            # 只接视频时「图像」口不能是空的（下游接了会崩），用超分后的第一帧顶上
-            if out_image is None and first_frame is not None:
-                out_image = first_frame
+            try:
+                out_video, vid_note, first_frame = run_guarded("超分", lambda: self._run_video(
+                    视频, resize_type=缩放方式, scale=放大倍数, width=输出宽度, height=输出高度,
+                    quality=处理档位, strength=强度, encoding=像素精度,
+                    keep_audio=(保留原音 == "开"), progress=进度回调()))
+                _vfx_log(vid_note)
+                # 只接视频时「图像」口不能是空的（下游接了会崩），用超分后的第一帧顶上
+                if out_image is None and first_frame is not None:
+                    out_image = first_frame
+            except NvidiaVFXError as exc:
+                # 分发场景兜底：非 RTX 显卡 / 驱动版本不足 / 缺 SDK DLL 时不炸毁前面三采成片
+                # 与多段续接链，告警后原样透传上游视频给下游合并归档。
+                _vfx_log(f"⚠ 当前环境无法运行 RTX 视频超分，已自动跳过并透传原视频保底出片：{exc}")
+                out_video = 视频
 
         return out_image, out_video
 

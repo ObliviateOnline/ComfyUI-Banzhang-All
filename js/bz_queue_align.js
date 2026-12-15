@@ -498,10 +498,20 @@ function install() {
             msg = "画布运行已编译到段 " + (clip || "(未登记)")
               + "（" + built.receipt.patched.join("/") + "）";
           } catch (e) {
-            /* 编译不出来（面板还没就绪 / 段数据缺失）时退回旧的提交对齐：
-               手点的运行不能被一个"编译错误"拦下，用户此刻要的是出画面。
-               两条路径写 h3_data 时都会清掉 chain.clip，口径一致。 */
-            console.warn("[班长] 画布运行编译失败，退回提交对齐：", e);
+            /* 多段工程（shots.length > 1）禁止在编译失败时静默降级提交：
+               此时媒体架/文案台可能停留在别段，强行放行会把错图/错词送进当前段。
+               单段或未建工程的新手裸跑保持原兜底，不拦截出图。 */
+            if (shots.length > 1) {
+              const reason = (e && e.message) ? String(e.message) : String(e || "段数据未就绪");
+              const tip = "多段工程提交前编译失败，已拦截以防串段/串素材：" + reason
+                + "。请先在时间轴重新点一下当前段同步媒体架与文案台，再点运行。";
+              console.error("[班长] " + tip, e);
+              try { node.h3ui.lanesFlash?.(tip); } catch (_) {}
+              const blockErr = new Error(tip);
+              blockErr._bzCompileBlock = true;
+              throw blockErr;
+            }
+            console.warn("[班长] 单段画布运行编译失败，退回提交对齐：", e);
             const touched = projectStore.applyToPrompt(workflow, node, clip);
             if (touched.length) {
               msg = "画布运行已退回对齐到段 " + (clip || "(未指定)")
@@ -512,6 +522,7 @@ function install() {
         }
       }
     } catch (e) {
+      if (e && e._bzCompileBlock) throw e;
       console.warn("[班长] 提交前对齐失败，已按原样提交：", e);
     }
     if (tela) {
