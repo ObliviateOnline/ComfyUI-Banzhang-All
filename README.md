@@ -77,6 +77,13 @@ Three ready-to-use workflows live in [`workflows/`](workflows/) — download a J
 
 ## Changelog
 
+### 2026-12-15
+
+- New: **H3 acceleration profiles** — persists per-GPU / precision / 8K-sequence-bucket benchmark results so restarts and prompt tweaks no longer re-run online trials.
+- New: **diffusion step cache** — skips safe intermediate steps only when global, per-frame and local feature differences stay within limits; falls back to a full run for fast motion.
+- New: **temporal core** — H3 17n+5 grid math, latent motion scoring with adaptive 1x–4x chunking and norm-preserving latent unsharp mask.
+- New: **Tela optimizer strategies** (auto / smart / speed / VRAM) and updated acceleration, VAE decode, upscale and media-rack front-ends.
+
 ### 2026-12-13
 
 - New: **smart H3 VRAM planning** — budgets by the actual sequence length of the current forward pass, with a live VRAM status panel; the legacy fixed-tier mode stays available.
@@ -269,6 +276,13 @@ Please open a GitHub Issue and include your ComfyUI version plus the last lines 
 [`workflows/`](workflows/) 目录提供三个成品工作流，下载 JSON 直接拖进 ComfyUI 即可使用：标准三采、Tela 三采引擎、ACE Music 一键流。
 
 ## 更新日志
+
+### 2026-12-15
+
+- 新增：**H3 加速档位持久化** —— 按显卡／精度／8K 序列分桶记录本机实测耗时与误差，换提示词、改帧数或重启后不再重复在线试算。
+- 新增：**扩散步缓存** —— 仅当中步特征变化（全局／逐帧／局部）都在阈值内才跳过，快动作立即回退完整运行，避免拖影。
+- 新增：**时间核心** —— H3 17n+5 栅格算术、零解码潜空间运动打分与自适应 1x–4x 分块、保范数潜空间非锐化。
+- 新增：**Tela 优化策略**（自动／智能／速度优先／显存优先）；加速、VAE 解码、放大与媒体架前端同步更新。
 
 ### 2026-12-13
 
