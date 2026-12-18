@@ -50,7 +50,7 @@ The codes below are **donation QR codes**; the WeChat QR code in "Contact & Upda
 ## External Components & Licenses
 
 - **Model mirrors**: the author keeps all models required by this pack in one place, ready to download:
-  - Quark: [https://pan.quark.cn/s/eab7cbb8e318?pwd=zQRC](https://pan.quark.cn/s/eab7cbb8e318?pwd=zQRC) (extraction code: zQRC).
+  - Quark: [https://pan.quark.cn/s/4bd220ad63e9?pwd=KeEu](https://pan.quark.cn/s/4bd220ad63e9?pwd=KeEu) (extraction code: KeEu).
   - Baidu: [https://pan.baidu.com/s/17F-PEl8t8tm-oNg6WLkqhQ?pwd=6666](https://pan.baidu.com/s/17F-PEl8t8tm-oNg6WLkqhQ?pwd=6666) (extraction code: 6666).
 - **ComfyUI-H3-Motion-Context** (GPLv3): Director Studio's latent-continuation math, tensor slicing and grid checks depend on it. A copy ships in `_h3mc/` under its own `LICENSE`; replace it with an upstream update if needed.
 - **MiniMax H3 model weights** (MiniMax H3 Community License, with territory and revenue restrictions), **NVIDIA VFX / DLSS / Topaz proprietary engines and binaries**, and **fonts** are not distributed with this repository; obtain them under their own licenses. Related nodes stay inactive without those engines.
@@ -250,7 +250,7 @@ Please open a GitHub Issue and include your ComfyUI version plus the last lines 
 ## 外部组件与许可说明
 
 - **模型网盘**：作者已把本插件所需的全部模型汇总在网盘，直接下载即可：
-  - 夸克：[https://pan.quark.cn/s/eab7cbb8e318?pwd=zQRC](https://pan.quark.cn/s/eab7cbb8e318?pwd=zQRC)（提取码 zQRC）。
+  - 夸克：[https://pan.quark.cn/s/4bd220ad63e9?pwd=KeEu](https://pan.quark.cn/s/4bd220ad63e9?pwd=KeEu)（提取码 KeEu）。
   - 百度：[https://pan.baidu.com/s/17F-PEl8t8tm-oNg6WLkqhQ?pwd=6666](https://pan.baidu.com/s/17F-PEl8t8tm-oNg6WLkqhQ?pwd=6666)（提取码 6666）。
 - **ComfyUI-H3-Motion-Context**（GPLv3）：导演台的潜空间续写算术、钉帧切片、栅格校对依赖它。仓库内 `_h3mc/` 已随包内置一份实现，遵循其自带 `LICENSE`；如需上游更新可自行替换。
 - **MiniMax H3 模型权重**（MiniMax H3 Community License，含地域与营收门槛限制）、**NVIDIA VFX / DLSS / Topaz 专有引擎与二进制**、**字体**：不随本仓库分发，需按各自许可自行获取；相关节点未装引擎时不会生效。

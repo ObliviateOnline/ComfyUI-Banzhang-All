@@ -8,12 +8,13 @@
   rack_data(STRING widget, 前端写) → parse_rack_data 白名单规范化
   → emit 输出规范化 JSON（自定义类型 H3_REFS）→ 导演台 refs 输入。
 
-导演台侧的合并规则：接线槽位**覆盖**面板同编号槽位，媒体架空槽位
-由面板素材兜底；视频/音频的起止修剪随槽位一起携带，文件管道
+导演台侧按接线槽位取素材，空槽保留编号且不回填。视频/音频的
+起止修剪随槽位一起携带，文件管道
 （修剪/抽帧/色度探针）全部照旧。
 """
 
 import json
+import math
 import os
 import re
 
@@ -128,7 +129,61 @@ def parse_rack_data(raw):
                 s["fps"] = fps
         parsed["fps"] = fps
     parsed["audio_out"] = audio_out
+    seconds = _num(data.get("ref_audio_seconds"), 0.0)
+    if math.isfinite(seconds) and seconds > 0:
+        parsed["ref_audio_seconds"] = seconds
     return parsed
+
+
+def _audio_frames(path, stop):
+    """优先读文件头，避免同名替换后仍用旧卡片时长。其余格式走现有解码器。"""
+    from ..core.csglide_audio_io import soundfile_lib, decode_audio_file
+    if soundfile_lib is not None:
+        try:
+            info = soundfile_lib.info(path)
+            if info.frames > 0 and info.samplerate > 0:
+                return info.frames, info.samplerate
+        except (OSError, RuntimeError):
+            # 部分容器（如 m4a）需要 PyAV 解码到截取终点才能判断是否足长。
+            pass
+    wave, sr = decode_audio_file(path, max_seconds=stop)
+    return wave.shape[-1], sr
+
+
+def _ref_audio_stop(slot, seconds):
+    from ..core.csglide_assets import resolve_asset
+    start = slot["start"]
+    stop = start + seconds
+    if slot.get("end", stop) + 1e-9 < stop:
+        raise ValueError("可用片段不足 %g 秒" % seconds)
+    path = resolve_asset(slot["file"])
+    if not path:
+        raise FileNotFoundError("找不到文件 %s" % slot["file"])
+    frames, sr = _audio_frames(path, stop)
+    if frames / sr + 1e-9 < stop:
+        raise ValueError("从起点到文件末尾不足 %g 秒" % seconds)
+    # 导演台按 int(秒数 * 采样率) 切片。11.2 × 44100 会向下少一帧。
+    count = round(seconds * sr)
+    if count < 1:
+        raise ValueError("截取时长不足一个采样点")
+    target = int(start * sr) + count
+    if int(stop * sr) != target:
+        stop = target / sr
+        if int(stop * sr) < target:
+            stop = math.nextafter(stop, math.inf)
+    return stop
+
+
+def _limit_ref_audios(slots, seconds):
+    """只改本次输出的独立音频区间，不动素材、视频音轨和原始修剪。"""
+    for i, slot in enumerate(slots):
+        if not slot:
+            continue
+        try:
+            slot["end"] = _ref_audio_stop(slot, seconds)
+        except (OSError, RuntimeError, ValueError) as exc:
+            slots[i] = {}  # 不删除元素，后面的 @音频N 必须仍对应原槽位。
+            print("[H3 媒体架] @音频%d 已跳过，%s" % (i + 1, exc))
 
 
 class CSGlideH3MediaRack:
@@ -151,11 +206,15 @@ class CSGlideH3MediaRack:
                    "@图片N/@视频N/@音频N 的 N；输出接导演台 refs 输入，"
                    "接线槽位覆盖面板同编号素材，一个媒体架可喂多个导演台。\n"
                    "面板可设参考视频自定帧率（留空跟随导演台抽帧帧率）；"
+                   "独立参考音频从各自修剪起点截取指定秒数，不足跳过，0 不限制。"
                    "「参考音频」输出口按面板音频编号输出对应视频槽位的原始音轨"
                    "（按槽位起止修剪），供外部视频合成使用，0 = 不输出。")
 
     def emit(self, rack_data):
         data = parse_rack_data(rack_data)
+        seconds = data.pop("ref_audio_seconds", 0)
+        if seconds:
+            _limit_ref_audios(data["slots"]["audios"], seconds)
         # 架面内容的**唯一权威是面板镜像**（rack_data），这里不再读中央库。
         #
         # 20261027 拆掉「方案A」的那段覆盖：原先库里存过这一段就用库里的

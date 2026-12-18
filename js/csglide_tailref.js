@@ -15,8 +15,10 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { rebuildMediaRackUI } from "./csglide_media_rack.js";
-import { viewURL, THUMB_SIZE, MAX_SLOTS } from "./csglide_rack_core.js";
-import { onRackChange, emitRackChange, castProject } from "./bz_rack.js";
+import { THUMB_SIZE, MAX_SLOTS } from "./csglide_rack_core.js";
+import { imagePreviewURL, refreshImagePreview } from "./csglide_rack_images.js";
+import { usedSets } from "./csglide_rack_refs.js";
+import { onDeskChange, onRackChange, emitRackChange, castProject, isProjectSwitching } from "./bz_rack.js";
 import { pushSegText } from "./bz_seg.js";
 import { CSS } from "./csglide_tailref.css.js";
 
@@ -24,6 +26,7 @@ const NODE_ID = "CSGlideTailRefCS";
 const API = "/cglide/tailref";
 const RACK_ID = "CSGlideH3MediaRackCS";
 const DESK_ID = "CSGlideDeskCS";
+const IMAGE_LIMIT = 9; // 与 H3 的 _filter_refs_by_prompt 图片上限一致
 
 const STRIP_H = 30;         // 薄胶片条高度兜底值：实际以 CSS 渲染高度为准
 const MIN_WIN = 16;         // 最少可见帧数 = 缩放上限
@@ -143,7 +146,8 @@ function contrastItems(text) {
 
 function coreRef(text, hints = CORE_HINTS, strict = false) {
   const lines = String(text || "").split(/\r?\n/);
-  const def = lines.filter((l) => /@图片\s*\d+/.test(l) && /定义\s*为/.test(l));
+  const def = lines.filter((l) => /@图片\s*\d+/.test(l) && /定义\s*为/.test(l)
+    && (strict || !OPEN_HINTS.some((h) => l.includes(h))));
   for (const hint of hints) {
     const one = def.find((l) => l.includes(hint));
     if (one) { const r = fromDefine(one); if (r) return r; }
@@ -318,7 +322,8 @@ function buildPanel(node) {
   let creating = false;    // 正在自动建开场构图栏：改文案会引发重绘，挡递归
   let openFailed = false;  // 建栏失败过：不再自动重试，等用户再点一次标签
   let lineFixKey = "";     // 补写文案行的去重键（同一段+同一栏只补一次）
-  let tgtShown = "";       // 右卡已加载的 file，相同不重设 src
+  let tgtShown = "";       // 含预览版本的地址，相同不重设 src
+  let targetMatches = false;
   let tgtLoaded = false;   // 右卡当前 src 是否已加载完成
   let tgtWired = false;    // 目标栏位接了端口：file 会被端口值覆盖，替换不落地
   let tgtNoLine = false;   // 开场构图栏还在，但文案里那一行没了：模型看不到这张图
@@ -517,6 +522,20 @@ function buildPanel(node) {
     try { emitRackChange({ node: rw.rack?.id, reason: "tailref" }); } catch (_) {}
   }
 
+  // 去掉开场声明后仍在使用的编号，不能拿来补行或自动建栏。
+  function imageUsage(key, slots, keepOpen = false) {
+    const w = findNode(DESK_ID)?.widgets?.find((x) => x.name === "desk_data");
+    const d = JSON.parse(w?.value || "{}");
+    const text = String(d.segs?.[key] || "");
+    const rest = keepOpen ? text : text.split(/\r?\n/).filter((l) =>
+      !(/@图片\s*\d+\s*定义\s*为/.test(l) && OPEN_HINTS.some((h) => l.includes(h)))).join("\n");
+    return usedSets([d.global || "", rest].join("\n"), slots, d.alias === true).images;
+  }
+
+  function freeForOpen(slot, i, used) {
+    return !used.has(i) && !slot?.file && !slot?.wired && !slot?.manualFile && !slot?.alias?.length;
+  }
+
   function targetState(kind = "core") {
     const core = readCoreFrame(kind);
     if (core.error) return { err: core.error };
@@ -535,13 +554,29 @@ function buildPanel(node) {
          定位不能绑在一行文案上 —— 行是会丢的，栏不会。noLine 只用来提示
          "模型看不到这张图"。 */
       const slot = g.index > 0 ? r.data.slots?.images?.[g.index - 1] : null;
-      if (slot) {
+      const used = imageUsage(core.segKey, r.data.slots);
+      if (slot && !used.has(g.index - 1) && used.size < IMAGE_LIMIT &&
+          (freeForOpen(slot, g.index - 1, used) || (g.replaced && slot.file === g.file && g.segWrite === r.cur))) {
         return { core: { ...core, index: g.index, alias: g.alias || "开场构图参考", noLine: true },
                  slot, rw: r.rw, data: r.data };
       }
       return { need: true, core, rw: r.rw, data: r.data };
     }
-    return { core, slot: r.data.slots?.images?.[core.index - 1], rw: r.rw, data: r.data };
+    const slot = r.data.slots?.images?.[core.index - 1];
+    if (kind === "open") {
+      const used = imageUsage(core.segKey, r.data.slots);
+      if (used.size >= IMAGE_LIMIT) return { err: "开场构图会超过 9 张参考图上限，请先减少图片引用", core };
+      if (used.has(core.index - 1)) {
+        return { err: `@图片${core.index} 还被其他文案引用，点「开场构图」改用空栏`,
+          relocate: true, core, rw: r.rw, data: r.data };
+      }
+    } else if (core.current) {
+      const refs = [...imageUsage(core.segKey, r.data.slots, true)].sort((a, b) => a - b);
+      if (refs.indexOf(core.index - 1) >= IMAGE_LIMIT) {
+        return { err: `@图片${core.index} 超出前 9 张引用，采样会跳过，请先减少图片引用`, core };
+      }
+    }
+    return { core, slot, rw: r.rw, data: r.data };
   }
 
   /* ---------- 开场构图：自动建一栏 + 自动写一行文案 ---------- */
@@ -645,6 +680,9 @@ function buildPanel(node) {
     const dot = /[。.]\s*$/.test(anchor) ? "。" : "";
     /* 编号以行里写的为准：用户手改过编号就跟他的，不硬换成栏号 */
     const m = lines[at].match(/@图片\s*(\d+)/);
+    // 只整理本节点生成的固定句。自定义说明和同一行的其他内容原样保留。
+    const body = lines[at].trim().replace(/^(?:[-*•]|\d+[.)])\s+/, "").replace(/[。.]$/, "");
+    if (m && body !== openLine(Number(m[1])) && body !== openLine(Number(m[1])).split("（")[0]) return null;
     const want = prefix + openLine(m ? Number(m[1]) : index) + dot;
     if (lines[at].trim() === want.trim()) return null;
     lines[at] = want;
@@ -686,6 +724,14 @@ function buildPanel(node) {
   function repairOpenLine(kind) {
     if (kind !== "open") return;
     const t = targetState("open");
+    if ((t.need || t.relocate) && !creating && !openFailed && !st.tg.open.replaced) {
+      creating = true;
+      try {
+        const error = createOpenSlot(t);
+        if (error) { openFailed = true; setMsg(error, "err"); }
+      } finally { creating = false; }
+      return;
+    }
     if (t.err || t.need || t.idle || !t.core) return;
     if (t.core.noLine) {
       const k = `${t.core.segKey}:${t.core.index}`;
@@ -702,38 +748,51 @@ function buildPanel(node) {
     }
   }
 
-  /* 媒体架末尾追加一空栏（与手动「＋ 添加」同一写法 push({})），把栏号写进
-     文案。栏号 = 追加后的长度，永不写死 —— 写死必然跟别的参照图撞车。 */
-  function createOpenSlot() {
-    const t = targetState("open");
-    if (t.err) return t.err;
-    if (!t.need) return "";
+  /* 只有点开场构图时才调整编号。优先复用未占用的空栏，没有才追加。 */
+  function createOpenSlot(t) {
     const images = t.data.slots?.images;
     if (!Array.isArray(images)) return "媒体架没有图片槽位";
-    if (images.length >= MAX_SLOTS) return `图片槽位已达上限 ${MAX_SLOTS} 个，先清理再建`;
+    const used = imageUsage(t.core.segKey, t.data.slots);
+    if (used.size >= IMAGE_LIMIT) return "已引用 9 张图片，请先减少一张，再点开场构图";
 
     /* 优先复用第一个空槽：架子里往往堆着一串没用过的空位（实测有 49 个槽、
        最后一格有图的才 33），继续往后追加会让新栏飘到第 50 格，
        用户既找不到、看着也像跳号。 */
     let idx = images.findIndex((s) => !s || !s.file);
+    if (idx >= 0 && !freeForOpen(images[idx], idx, used)) {
+      idx = images.findIndex((s, i) => i > idx && freeForOpen(s, i, used));
+    }
+    const desk = deskBinding(true);
+    if (!desk || desk.key !== t.core.segKey || (t.data.cur && t.data.cur !== desk.key)) {
+      return "文案台和媒体架尚未切到同一段，请稍后再点开场构图";
+    }
     const added = idx < 0;
-    if (added) { images.push({}); idx = images.length - 1; }
+    if (added) {
+      if (images.length >= MAX_SLOTS || used.has(images.length)) return "没有可用空栏，请先整理媒体架和文案编号";
+      images.push({}); idx = images.length - 1;
+    }
+    const n = idx + 1;
+    let text = desk.text;
+    if (t.relocate) {
+      // 只改独立开场定义中的编号，不重写用户的描述、角色定义或其他段。
+      const lines = text.split("\n");
+      const hits = lines.filter((l) => coreRef(l, OPEN_HINTS, true)?.index === t.core.index);
+      if (hits.length !== 1 || (hits[0].match(/@图片/g) || []).length !== 1) {
+        if (added) images.pop();
+        return "开场构图定义不唯一，请在文案台将它单独写成一行";
+      }
+      text = lines.map((l) => l === hits[0] ? l.replace(/@图片\s*\d+/, `@图片${n}`) : l).join("\n");
+    } else text = insertOpenLine(text, n);
     /* 先把栏号记进这一路：文案行万一没留住，替换/还原照样找得到这一栏 */
     st.tg.open.index = idx + 1;
     st.tg.open.alias = "开场构图参考";
-    const n = idx + 1;   // 段快照由 commit 自己 snapshot，不用手工双写
-
-    const desk = findNode(DESK_ID);
-    const dw = desk?.widgets?.find((x) => x.name === "desk_data");
-    let d = {};
-    try { d = JSON.parse(dw?.value || "{}"); } catch (_) { d = {}; }
-    const okDesk = writeDeskSeg(t.core.segKey,
-      insertOpenLine((d.segs || {})[t.core.segKey] || "", n));
+    const okDesk = writeDeskSeg(t.core.segKey, text);
 
     /* 建完必须立刻能认到，否则这次不算数：把栏撤回去。
        不撤的话「认不到」会在每次重绘时被当成「还没建」，一栏一栏往上堆。 */
     const again = targetState("open");
-    if (!okDesk || again.err || again.need) {
+    if (!okDesk || again.core?.index !== n || again.err || again.need) {
+      if (okDesk && deskBinding()?.text === text) writeDeskSeg(t.core.segKey, desk.text);
       if (added) images.pop();        // 复用来的空槽没被改动，不用复原
       st.tg.open.index = 0;          // 栏都撤了，栏号也作废
       st.tg.open.alias = "";
@@ -742,7 +801,7 @@ function buildPanel(node) {
                      : "建栏后仍认不到开场构图行，已撤回";
     }
     openFailed = false;
-
+    writeState(node, st);
     commitRack(t.rw, t.data);
     scrollRackTo(t.rw.rack, n);
     return "";
@@ -752,12 +811,13 @@ function buildPanel(node) {
      没文案台 / 没参照图行 / 栏位不存在 / 文件读不到 / 替换记录属于别的段，
      都在按下按钮之前直接摆在脸上。空栏位是**可写**的（源帧直接落进去）。 */
   function paintTarget() {
+    targetMatches = false;
     el.tgtPic.hidden = true;
     el.tgtFrame.classList.remove("bz-err");
     el.badge.classList.remove("hot");
     tgtWired = false;
     tgtNoLine = false;
-    let t = targetState(st.cur);
+    const t = targetState(st.cur);
 
     /* 已撤销（点过还原）：行和栏都撤了，绝不在这里自动重建 —— 一重建就等于
        把刚删的文案行补回去。重新启用只有一个入口：点一下「开场构图」标签。 */
@@ -770,43 +830,15 @@ function buildPanel(node) {
       return false;
     }
 
-    /* 开场构图这一路还没建栏：就地备好（媒体架加一栏 + 文案插一行），再认一次。
-       建栏会改文案台，可能反过来触发本面板重绘 —— creating 挡住递归；
-       失败过就到此为止，不跟着每次重绘反复尝试。 */
-    if (t.need && (creating || openFailed)) {
+    /* 重绘和切段只展示状态，不能代替用户占栏、写文案。 */
+    if (t.need) {
       el.tgt.textContent = "未建栏";
       el.tgtFrame.classList.add("dash");
-      el.tgtCap.textContent = openFailed
-        ? "开场构图栏没建成，在文案台选中明确的段后再点一次「开场构图」" : "";
+      el.tgtCap.textContent = openFailed ? errMsg : "点「开场构图」选择可用空栏";
       el.tgtName.textContent = "—";
       el.badge.style.display = "none";
       return false;
     }
-    if (t.need && !creating) {
-      creating = true;
-      const err = createOpenSlot();
-      creating = false;
-      if (err) {
-        el.tgt.textContent = "建栏失败";
-        el.tgtFrame.classList.add("dash", "bz-err");
-        el.tgtCap.textContent = err;
-        el.tgtName.textContent = "—";
-        el.badge.style.display = "none";
-        return false;
-      }
-      t = targetState(st.cur);
-      if (t.err || t.need) {
-        el.tgt.textContent = "未识别";
-        el.tgtFrame.classList.add("dash");
-        el.tgtCap.textContent = t.err || "建栏后仍认不到开场构图行，手动加一行试试";
-        el.tgtName.textContent = "—";
-        el.badge.style.display = "none";
-        return false;
-      }
-    } else if (t.need) {
-      return false;                 // 重绘递归里二次进来，交给外层那次处理
-    }
-
     if (t.err) {
       el.tgt.textContent = "未识别";
       el.tgtFrame.classList.add("dash");
@@ -853,10 +885,14 @@ function buildPanel(node) {
     el.tgtName.textContent = (t.slot.alias || shortName(t.slot.file)) + segTag +
       (tgtWired ? " · 端口覆盖" : "");
     const file = t.slot.file;
-    if (tgtShown !== file) {
-      tgtShown = file;
+    const record = tg();
+    targetMatches = record.replaced && record.file === file && record.index === t.core.index
+      && (!record.segWrite || record.segWrite === t.data.cur);
+    const url = imagePreviewURL(t.rw.rack, file, THUMB_SIZE);
+    if (tgtShown !== url) {
+      tgtShown = url;
       tgtLoaded = false;
-      el.tgtPic.src = viewURL(file, THUMB_SIZE);
+      el.tgtPic.src = url;
     } else if (tgtLoaded) {
       el.tgtPic.hidden = false;   // 重绘时别把已加载的图藏掉
     }
@@ -865,7 +901,7 @@ function buildPanel(node) {
     if (tgtWired) {
       el.badge.textContent = "端口";
       el.badge.classList.add("hot");
-    } else if (tg().replaced) {
+    } else if (targetMatches) {
       el.badge.textContent = "已替换";
       el.badge.classList.add("hot");
     } else {
@@ -888,9 +924,147 @@ function buildPanel(node) {
     el.tgtCap.textContent = "目标文件读不到";
   };
 
-  /* 媒体架一 commit 就广播（换新文件/切段/排序），右卡跟着刷新；
-     本节点卸载时解绑，不留窗口监听。 */
-  const offRack = onRackChange(() => { tgtShown = ""; paintTarget(); });
+  /* 只撤销本节点还持有的文件。用户换图、清空或同名上传后，旧记录不再有写权限。 */
+  const boundURLs = new WeakMap();
+  function ownsImage(g, rack, slot) {
+    return !!g.file && slot?.file === g.file && (!boundURLs.has(g) ||
+      boundURLs.get(g) === imagePreviewURL(rack, g.file, THUMB_SIZE));
+  }
+
+  function releaseRecord(g) {
+    boundURLs.delete(g);
+    Object.assign(g, { replaced: false, origFile: "", hadOrig: false, file: "",
+      segWrite: "", segName: "", project: "", deskKey: "", appliedFrame: null });
+  }
+
+  function deskBinding(allowNew = false) {
+    const desk = findNode(DESK_ID);
+    const raw = desk?.widgets?.find((w) => w.name === "desk_data")?.value;
+    if (!raw || isProjectSwitching()) return null;
+    let d;
+    try { d = JSON.parse(raw); } catch (_) { return null; }
+    const key = d?.chain?.clip || d?.chain?.shot;
+    if (!key || (!allowNew && typeof d.segs?.[key] !== "string")) return null;
+    return { desk, key, name: d.chain.name || "", text: d.segs?.[key] || "" };
+  }
+
+  function sameBinding(g, d, r) {
+    const project = g.project || (g.segName !== g.segWrite ? g.segName : "");
+    return g.replaced && g.segWrite === r.cur && (g.deskKey || g.segWrite) === d.key
+      && (!project || project === d.name)
+      && (!r.data.chain?.name || r.data.chain.name === d.name);
+  }
+
+  function refIndex(text, kind) {
+    const open = kind === "open";
+    return coreRef(text, open ? OPEN_HINTS : CORE_HINTS, open)?.index || 0;
+  }
+
+  // 文案通知也会在切段、灌库时触发。只有同一编辑框的一次真实编辑才能还原旧图。
+  function reconcile(before = null) {
+    if (busy || creating || (!st.tg.core.replaced && !st.tg.open.replaced)) return;
+    const d = deskBinding(), r = rackData();
+    if (!d || !r?.rw.g || (before && (before.desk !== d.desk || before.key !== d.key ||
+        before.name !== d.name || before.text === d.text))) return;
+    const restored = [], detached = [];
+    for (const kind of ["core", "open"]) {
+      const g = st.tg[kind];
+      if (!sameBinding(g, d, r)) continue;
+      const slot = r.data.slots?.images?.[g.index - 1];
+      if (slot?.wired) continue;
+      if (!ownsImage(g, r.rw.rack, slot)) {
+        detached.push(g.index);
+      } else {
+        if (!before || refIndex(before.text, kind) !== g.index ||
+            refIndex(d.text, kind) === g.index || (g.hadOrig !== false && !g.origFile)) continue;
+        slot.file = g.hadOrig === false ? "" : g.origFile;
+        refreshImagePreview(r.rw.rack, slot.file);
+        restored.push(g.index);
+      }
+      releaseRecord(g);
+      if (kind === "open") {
+        g.revoked = !refIndex(d.text, kind);
+        lineFixKey = "";
+      }
+    }
+    if (!restored.length && !detached.length) return;
+    writeState(node, st);
+    errMsg = "";
+    if (restored.length) {
+      commitRack(r.rw, r.data);
+      if (r.cur && r.rw.g.saveSegRack?.(r.cur) === false) {
+        setMsg("旧栏已还原，但未排入保存，切段前请核对媒体架", "err");
+        return;
+      }
+    }
+    flashNote([restored.length && `已还原第 ${restored.join("、")} 栏`,
+      detached.length && `第 ${detached.join("、")} 栏已手动更改，已解除替换`].filter(Boolean).join(" · "));
+  }
+
+  const editEvents = new AbortController();
+  const capture = { capture: true, signal: editEvents.signal };
+  let editing = null;
+  function beginEdit(e) {
+    if (busy || creating || editing || (!st.tg.core.replaced && !st.tg.open.replaced)) return;
+    const ed = e.target.closest?.(".gcast-ed.d-seg");
+    if (!ed || !findNode(DESK_ID)?.deskUI?.root?.contains(ed)) return;
+    const before = deskBinding();
+    if (before) editing = { ed, before };
+  }
+  function finishEdit() {
+    if (!editing) return;
+    if (editing.composing) { editing.finish = true; return; }
+    const { before, ed } = editing;
+    editing = null;
+    if (!ed.isConnected || ed.textContent.replace(/\r\n/g, "\n") !== deskBinding()?.text.replace(/\r\n/g, "\n")) return;
+    reconcile(before);
+    syncTarget();
+  }
+  for (const event of ["input", "paste"]) {
+    document.addEventListener(event, beginEdit, capture);
+  }
+  document.addEventListener("compositionstart", (e) => {
+    beginEdit(e);
+    if (editing?.ed === e.target) editing.composing = true;
+  }, capture);
+  document.addEventListener("compositionend", (e) => {
+    const edit = editing;
+    if (edit?.ed !== e.target) return;
+    // 冒泡时编辑器已经预约了下一帧提交拼音结果，核对排在它之后。
+    requestAnimationFrame(() => {
+      if (edit !== editing || editEvents.signal.aborted) return;
+      edit.composing = false;
+      if (edit.finish) finishEdit();
+    });
+  }, { signal: editEvents.signal });
+  document.addEventListener("keydown", (e) => {
+    if (e.isComposing) return;
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") finishEdit();
+    else if (e.key === "Enter" || e.key === "Tab" || ((e.ctrlKey || e.metaKey) && /^[zy]$/i.test(e.key))) beginEdit(e);
+  }, capture);
+  document.addEventListener("focusout", (e) => {
+    if (editing?.ed === e.target) finishEdit();
+  }, capture);
+  // 画布会阻止默认聚焦，点空白处不一定触发失焦。
+  let ignoreMidClick = false;
+  document.addEventListener("pointerdown", (e) => {
+    ignoreMidClick = false;
+    if (!editing || editing.ed.contains(e.target) || e.target.closest?.(".gcast-ac")) return;
+    const wasRestore = tg().replaced && el.mid.contains(e.target);
+    finishEdit();
+    // 同一次点击不能从「还原」变成覆盖新栏的「替换」。
+    ignoreMidClick = wasRestore && !tg().replaced;
+  }, capture);
+
+  const syncTarget = () => {
+    if (!creating && !busy) paintAction();
+  };
+  const offRack = onRackChange((event) => {
+    if (event?.node != null && String(event.node) !== String(findNode(RACK_ID)?.id)) return;
+    if (event?.reason?.includes("commit")) reconcile();
+    syncTarget();
+  });
+  const offDesk = onDeskChange(syncTarget);
 
   /* ---------- 绘制 ---------- */
 
@@ -934,6 +1108,9 @@ function buildPanel(node) {
      时间轴只有一条，st.frame 是它的当前帧 —— 不按路分开存，切一次标签
      就把另一路选好的帧弄丢了。 */
   function setCur(kind) {
+    if (busy) return;
+    openFailed = false;
+    errMsg = noteMsg = "";
     const next = kind === "open" ? "open" : "core";
     /* 点标签 = 明确要这一路：撤销过的在这里重新启用（按建栏时记下的栏号，
        不新占一格）。必须放在下面那句早退**之前** —— 撤销后用户点的往往
@@ -944,11 +1121,10 @@ function buildPanel(node) {
          否则「栏在、行没了」会被去重键挡住，一直不补。 */
       lineFixKey = "";
       writeState(node, st);
-      if (next === st.cur) { tgtShown = ""; repairOpenLine(next); paint(); return; }
     }
     repairOpenLine(next);
+    if (next === st.cur) syncTarget();
     if (next === st.cur) return;
-    openFailed = false;          // 重新点标签 = 再给一次机会
     tg().frame = st.frame;
     st.cur = next;
     const g = tg();
@@ -963,7 +1139,6 @@ function buildPanel(node) {
 
   function paint() {
     const has = !!st.video && st.total > 1;
-    const g = tg();
     el.tabs.forEach((b) => b.classList.toggle("on", b.dataset.t === st.cur));
     el.meta.textContent = has
       ? `${shortName(st.video)} · ${st.total} 帧 · ${st.fps % 1 ? st.fps.toFixed(2) : st.fps.toFixed(0)}fps`
@@ -983,7 +1158,13 @@ function buildPanel(node) {
       el.srcCap.textContent = "取片后显示所选帧";
     }
 
-    /* 右卡目标状态决定圆按钮能不能按 */
+    paintAction();
+    paintTimeline();
+  }
+
+  function paintAction() {
+    const has = !!st.video && st.total > 1;
+    const g = tg();
     const targetOk = paintTarget();
 
     /* 圆按钮：→ 替换 / ↩ 还原。已替换时不再要求"取过片"——还原跟源片无关，
@@ -1004,8 +1185,12 @@ function buildPanel(node) {
       renderMsg("处理中…", "");
     } else if (noteMsg) {
       renderMsg(noteMsg, "ok");
+    } else if (g.replaced && (!targetMatches || tgtWired || tgtNoLine)) {
+      renderMsg((tgtWired ? "端口会覆盖替换图" : el.tgtCap.textContent || "当前栏与替换记录不一致") +
+        `，可点 ↩ 还原第 ${g.index} 栏`, "err");
     } else if (g.replaced) {
-      renderMsg(`已替换第 ${g.index} 栏${g.alias ? "（" + g.alias + "）" : ""} → 第 ${g.frame} 帧，再点圆按钮还原`, "ok");
+      const frame = g.appliedFrame == null ? "" : ` → 第 ${g.appliedFrame} 帧`;
+      renderMsg(`已替换第 ${g.index} 栏${g.alias ? "（" + g.alias + "）" : ""}${frame}，再点圆按钮还原`, "ok");
     } else if (!targetOk) {
       renderMsg(el.tgtCap.textContent || "目标栏位不可替换", "err");
     } else if (!has) {
@@ -1018,6 +1203,9 @@ function buildPanel(node) {
       renderMsg(`左选源帧（默认尾帧），点 → 替换 ${el.tgt.textContent}`, "");
     }
 
+  }
+
+  function paintTimeline() {
     const L = layout();
     if (!L) {
       el.play.style.display = "none";
@@ -1287,12 +1475,14 @@ function buildPanel(node) {
   }
 
   el.mid.onclick = () => {
+    if (ignoreMidClick) { ignoreMidClick = false; return; }
     if (busy) return;
+    noteMsg = errMsg = "";
     const g = tg();
     if (g.replaced) { withBusy(async () => restore()); return; }
     withBusy(async () => {
       repairOpenLine(st.cur);
-      const t = targetState(st.cur);
+      let t = targetState(st.cur);
       if (t.err) { setMsg(t.err, "err"); return; }
       /* 已撤销：idle 分支没有 index，放过去就是「第 undefined 栏」那种报错。
          按钮此时是禁用的，这条只作兜底。 */
@@ -1317,6 +1507,9 @@ function buildPanel(node) {
       g.segWrite = t.data?.cur || "";
       g.segName = (t.core.current === false ? "" : (t.core.name || "")) || g.segWrite;
 
+      const previous = t.slot.file || "";
+      const frame = st.frame;
+      const kind = st.cur;
       let out;
       try {
         const r = await api.fetchApi(`${API}/grab`, {
@@ -1327,7 +1520,16 @@ function buildPanel(node) {
         });
         out = await r.json();
       } catch (e) { setMsg(String(e?.message || e), "err"); return; }
-      if (!out || out.error) { setMsg(out?.error || "取帧失败", "err"); return; }
+      if (!out?.file || out.error) { setMsg(out?.error || "取帧失败", "err"); return; }
+      refreshImagePreview(t.rw.rack, out.file);
+      const live = targetState(kind);
+      if (st.cur !== kind || tg() !== g || live.rw?.rack !== t.rw.rack ||
+          live.core?.index !== g.index || live.core?.segKey !== t.core.segKey ||
+          (live.data?.cur || "") !== g.segWrite || !live.slot || (live.slot.file || "") !== previous ||
+          (t.rw.g && live.slot !== t.slot)) {
+        setMsg("取帧期间目标段或图片栏已变化，未提交替换，请核对后重试", "err"); return;
+      }
+      t = live;
 
       /* 空栏位照写：hadOrig=false 让还原时把 file 清回空，而不是当"记录丢了" */
       g.origFile = t.slot.file || "";
@@ -1343,15 +1545,21 @@ function buildPanel(node) {
       try { app.graph?.setDirtyCanvas?.(true, true); } catch (_) {}
 
       g.file = out.file;
+      g.project = t.core.name || "";
+      g.deskKey = t.core.current === false ? g.segWrite : t.core.segKey;
+      boundURLs.set(g, imagePreviewURL(t.rw.rack, g.file, THUMB_SIZE));
+      g.appliedFrame = frame;
       g.replaced = true;
       errMsg = "";
       writeState(node, st);
       tgtShown = "";
       paintTarget();
       flashTarget();
-      if (wired) flashNote("已替换，但这栏接了端口 —— 同步后会被覆盖，拆线才生效");
+      if (g.segWrite && t.rw.g?.saveSegRack && !t.rw.g.saveSegRack(g.segWrite)) {
+        setMsg("架面已更新，但未排入保存，刷新或切段后可能变回", "err");
+      }
       console.log("[H3 参照图替换] %s 路 第 %d 栏（%s）→ %s（第 %d 帧）",
-                  st.cur, g.index, g.alias || "无别名", out.file, st.frame);
+                  st.cur, g.index, g.alias || "无别名", out.file, frame);
     });
   };
 
@@ -1370,7 +1578,7 @@ function buildPanel(node) {
     const slot = r.data?.slots?.images?.[i];
     const segKey = g.segWrite || r.cur;
     const segSlot = segKey ? r.data?.segs?.[segKey]?.slots?.images?.[i] : null;
-    if (!slot && !segSlot) {
+    if ((!slot && !segSlot) || (segKey && r.cur && segKey !== r.cur && !segSlot)) {
       setMsg(`第 ${g.index} 栏已不存在，还原不了`, "err");
       return;
     }
@@ -1393,6 +1601,15 @@ function buildPanel(node) {
       setMsg(`第 ${g.index} 栏在「${g.segName || segKey || "当前段"}」里找不到，还原不了`, "err");
       return;
     }
+    if (!dst.wired && !ownsImage(g, r.rw.rack, dst)) {
+      releaseRecord(g);
+      writeState(node, st);
+      flashNote("原栏图片已变更，保留当前图片并解除旧替换");
+      return;
+    }
+    const collision = st.cur === "open" && hadOrig && g.file === dst.file &&
+      imageUsage(segKey, r.data.slots).has(i);
+    refreshImagePreview(r.rw.rack, orig);
     dst.file = orig;
     if (dst.wired) dst.manualFile = orig;   // 拆线后别再冒出换之前那张图
 
@@ -1406,23 +1623,19 @@ function buildPanel(node) {
     if (!same) { try { saved = r.rw.g?.saveSegRack?.(segKey) === true; } catch (_) { saved = false; } }
     else if (r.cur) { try { saved = r.rw.g?.saveSegRack?.(r.cur) === true; } catch (_) { saved = false; } }
 
-    /* 开场构图这一路的文案行是本节点自己插的：那一栏还原成空之后，这行就成了
-       指向空槽的假声明（提示词说有参考图，模型实际拿到空）——必须一起撤掉。
-       只撤 open 路、且那一栏原本就是空的（hadOrig=false，这栏是本节点建的）；
-       原来真有图的（hadOrig=true）保留该行：那行声明的是一张真图。
-       revoked 交给 targetState 挡住「没行就自动建栏」的自我修复。 */
+    /* 还原成空栏或旧档把角色图误用作开场时，只撤对应编号的开场声明。
+       其他原本有图的开场栏保留文案。 */
     let revokedLine = false;
-    if (st.cur === "open" && !hadOrig) {
+    if ((st.cur === "open" && !hadOrig) || collision) {
       const desk = findNode(DESK_ID);
       const dw = desk?.widgets?.find((x) => x.name === "desk_data");
       const segText = (seg) => {
         try { return String((JSON.parse(dw?.value || "{}").segs || {})[seg] || ""); }
         catch (_) { return ""; }
       };
-      /* 行在哪个段就以哪个段为准：替换写进的是 segWrite，但用户可能已经把
-         文案台切到别的段 —— 两个都试，删成的那个算数。 */
-      const cands = [segKey, readCoreFrame("open")?.segKey].filter(Boolean);
-      const hit = cands.find((seg) => removeOpenLine(segText(seg)) !== null);
+      /* 切走后不能误删另一段恰好同号的开场声明。 */
+      const key = segKey || readCoreFrame("open")?.segKey;
+      const hit = key && coreRef(segText(key), OPEN_HINTS, true)?.index === g.index ? key : "";
       if (hit) revokedLine = writeDeskSeg(hit, removeOpenLine(segText(hit)));
       /* 有行却删不掉（文案台写不进去）就不标 revoked：否则面板说「已撤销」、
          文案台里那行还在，两处说法打架。本来就没有行 = 撤销是干净的空状态。 */
@@ -1441,11 +1654,7 @@ function buildPanel(node) {
 
     const where = same ? `第 ${g.index} 栏`
       : `「${g.segName || segKey || "原段"}」第 ${g.index} 栏`;
-    g.replaced = false;
-    g.origFile = "";
-    g.hadOrig = false;
-    g.segWrite = "";
-    g.segName = "";
+    releaseRecord(g);
     errMsg = "";
     writeState(node, st);
     tgtShown = "";
@@ -1536,7 +1745,9 @@ function buildPanel(node) {
 
   const prevRemoved = node.onRemoved;
   node.onRemoved = function () {
+    editEvents.abort();
     offRack();
+    offDesk();
     ro.disconnect();
     cancelAnimationFrame(raf);
     clearTimeout(noteTimer);
@@ -1544,6 +1755,7 @@ function buildPanel(node) {
   };
 
   function refresh() {
+    editing = null;
     st = readState(node);
     buf = null;
     tgtShown = "";

@@ -9,8 +9,8 @@
  * （gcast-slot / gcast-media / gcast-thumb / gcast-cap …），
  * 两个节点的槽位因此完全一致，不会各自漂移。
  *
- * 输出 H3_REFS 接导演台的 refs 输入；接线槽位覆盖面板同编号素材，
- * 空槽位由面板兜底。一个媒体架可以喂多个导演台。素材仍走文件管道
+ * 输出 H3_REFS 接导演台的 refs 输入；空槽保留原编号，不回填。
+ * 一个媒体架可以喂多个导演台。素材仍走文件管道
  * （/upload/image → input/cglide/），导演台侧的修剪/抽帧/色度探针
  * 全部照常工作。
  *
@@ -41,6 +41,33 @@ import { installRefs } from "./csglide_rack_refs.js";
 import { installVacate } from "./csglide_rack_vacate.js";
 import { castProject, emitRackChange, BZ_BAG_VERSION } from "./bz_rack.js";
 
+function audioHeader(ui) {
+  const row = el("div", "gcast-label");
+  Object.assign(row.style, { display: "flex", alignItems: "center", flexWrap: "wrap", gap: "6px" });
+  const title = el("span", "gmr-ref-title", "参考音频");
+  const chip = el("label", "gmr-chip");
+  chip.title = "本架所有分段共用。每条从修剪起点截取，不足则跳过。0 不限制，不改原文件。";
+  chip.style.letterSpacing = "normal";
+  const input = el("input", "gmr-num");
+  Object.assign(input, { type: "number", min: "0", step: "0.1", value: "0" });
+  input.setAttribute("aria-label", "参考音频截取时长（秒）");
+  input.style.width = "44px";
+  input.oninput = () => {
+    const seconds = Math.max(0, input.valueAsNumber || 0);
+    if (seconds === ui.st.ref_audio_seconds) return;
+    ui.st.ref_audio_seconds = seconds;
+    ui.node.properties.gmr_ref_audio_seconds = seconds;
+    ui.commit();
+  };
+  input.onblur = () => { input.value = String(ui.st.ref_audio_seconds); };
+  ui.refSecondsIn = input;
+  chip.append(el("span", "gmr-chiplab", "截取时长"), input, el("span", "gmr-chiplab", "秒"));
+  const hint = el("span", "gmr-chiplab", "0 不限，短于设定值跳过");
+  hint.style.letterSpacing = "normal";
+  row.append(title, chip, hint);
+  return row;
+}
+
 function buildUI(node) {
   /* 共享 bag：本文件与所有分区都通过它拿同一份东西。可变状态（ui.st）在两边
      都是同一个对象，不会各存一份。 */
@@ -48,7 +75,7 @@ function buildUI(node) {
   ui.root = el("div", "gcast gmr");
   ui.st = {
     slots: { images: [], videos: [], audios: [] }, fps: 0, audio_out: 0,
-    segs: {}, cur: "",
+    segs: {}, cur: "", ref_audio_seconds: 0,
     /* 全片共用：true = 8 段同一副架面，切段不换素材（20261022） */
     shared: false,
   };
@@ -145,6 +172,7 @@ function buildUI(node) {
   ui.commit = () => {
     ui.fixAudioOut?.();
     if (batchDepth > 0) { commitPending = true; return; }   // 批量中：只记一笔
+    ui.paintAudioMarks?.();
     /* 改动**即时**落进当前段的记忆（segs[cur]）。只靠切段那一刻才存
        （switchSeg 里的 ui.st.segs[cur] = snapshot()）会漏掉最后一次改动：
        摆完图直接点「全部渲染」或刷新页面，那一版素材就根本没进 segs，
@@ -214,7 +242,7 @@ function buildUI(node) {
 
   ui.root.append(ui.bar, ui.imgBox,
                  el("div", "gcast-label", "参考视频"), ui.vidGrid,
-                 el("div", "gcast-label", "参考音频"), ui.audGrid);
+                 audioHeader(ui), ui.audGrid);
 
   /* 「本段文案引用了哪几格」的亮/灰（20261023）。必须排在 root.append **之后**：
      它要在三个网格各自的标题上补"· 本段用 N"，而标题是 grid 的前一个兄弟节点

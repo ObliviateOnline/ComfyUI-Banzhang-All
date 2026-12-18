@@ -632,8 +632,13 @@ export function installReview(ui) {
         + "（不含导演台/媒体架/文案台/CLIP/VAE，不重跑）");
       /* queuePrompt 第二个参数必须是 { output, workflow }：它内部解构 output
          当 prompt、workflow 塞进 extra_pnginfo。workflow 沿用原图（子图不含
-         连线信息，只影响保存元数据，不影响执行）。 */
-      const submission = { output: sub, workflow: p.workflow, bz_delivery: "whole_film" };
+         连线信息，只影响保存元数据，不影响执行）。自动推送整片时附带刚完成的
+         主渲染耗时偏移，让下游视频合并显示整条链路累计耗时（手动按钮不带）。 */
+      const carryMs = auto && Number(opts.carryMs) > 0 ? Math.round(Number(opts.carryMs)) : 0;
+      const workflow = (carryMs > 0 && p.workflow && typeof p.workflow === "object")
+        ? { ...p.workflow, extra: { ...(p.workflow.extra || {}), bz_carry_elapsed_ms: carryMs } }
+        : p.workflow;
+      const submission = { output: sub, workflow, bz_delivery: "whole_film" };
       if (ui.castName() !== chainName) throw new Error("工程已切换，请重新推送当前工程");
       if (ui.stage && source.stage !== ui.stage) throw new Error("阶段已切换，请重新推送当前阶段");
       const currentClips = ui.monitor?.clipCount?.();

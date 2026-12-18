@@ -75,6 +75,7 @@ class ExecutionProfiler:
         self._order[:] = [pid for pid in self._order if pid != prompt_id]
         session = {
             "total_start": time.perf_counter(),
+            "carry_offset": 0.0,
             "nodes_start": {},
             "nodes_vram": {},
         }
@@ -125,11 +126,23 @@ class ExecutionProfiler:
             return 0
         return max(0, vram_used)
 
+    def set_carry_offset(self, prompt_id, seconds):
+        """为自动推送整片等续接子图叠加前置主渲染耗时（秒），仅首次写入。"""
+        try:
+            sec = float(seconds)
+        except (TypeError, ValueError):
+            return
+        if not prompt_id or sec <= 0:
+            return
+        session = self._session(prompt_id)
+        if float(session.get("carry_offset") or 0.0) <= 0:
+            session["carry_offset"] = sec
+
     def total_elapsed(self, prompt_id):
         session = self.sessions.get(prompt_id)
         if not session or session["total_start"] <= 0:
             return 0
-        return time.perf_counter() - session["total_start"]
+        return float(session.get("carry_offset") or 0.0) + (time.perf_counter() - session["total_start"])
 
     def drop(self, prompt_id):
         self.sessions.pop(prompt_id, None)
@@ -299,6 +312,21 @@ def _patch_execution_execute():
         async def _execute_impl(origin_execute, *args, **kwargs):
             server_obj, unique_id, prompt_id, dynprompt = _extract_execution_context(args, kwargs)
             class_type = None
+
+            if prompt_id:
+                extra_data = kwargs.get('extra_data')
+                if extra_data is None and len(args) > 4 and isinstance(args[4], dict):
+                    extra_data = args[4]
+                if isinstance(extra_data, dict):
+                    ep = extra_data.get('extra_pnginfo')
+                    wf = ep.get('workflow') if isinstance(ep, dict) else None
+                    ex = wf.get('extra') if isinstance(wf, dict) else None
+                    carry_ms = ex.get('bz_carry_elapsed_ms') if isinstance(ex, dict) else None
+                    if carry_ms:
+                        try:
+                            profiler.set_carry_offset(prompt_id, float(carry_ms) / 1000.0)
+                        except (TypeError, ValueError):
+                            pass
 
             if unique_id:
                 try:

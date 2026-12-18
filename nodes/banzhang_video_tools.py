@@ -1302,6 +1302,7 @@ def _strip_view_ds(workflow_data):
     extra = workflow_data.get("extra")
     if isinstance(extra, dict):
         extra.pop("ds", None)
+        extra.pop("bz_carry_elapsed_ms", None)
 
 
 def _video_workflow_json(workflow, node_id, preview):

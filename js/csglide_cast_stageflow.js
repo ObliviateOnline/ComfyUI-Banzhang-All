@@ -364,11 +364,14 @@ export function installStageFlowUI(ui) {
     if (currentPromptId === id) currentPromptId = "";
     if (!prompts.has(id)) {
       if (id) { finished.add(id); if (finished.size > 100) finished.delete(finished.values().next().value); }
-      running = prompts.has(currentPromptId); repaintControls(); return;
+      running = prompts.has(currentPromptId);
+      if (!running && !ui.run && !pushPreviews.has(id)) { try { ui.clearLive?.(); } catch (_) {} }
+      repaintControls(); return;
     }
     prompts.delete(id);
     running = prompts.has(currentPromptId);
     ui.node.bzRunningNodeId = null;
+    if (!running) { try { ui.clearLive?.(); } catch (_) {} }
     repaintControls();
     void refreshFiles();
   };
@@ -389,13 +392,14 @@ export function installStageFlowUI(ui) {
     if (d.type === "run_collected" || d.type === "film" || d.type === "stage" || d.type === "clip_updated") {
       void refreshFiles();
     }
-    if (d.type === "run_collected") requestAutoPush();
+    if (d.type === "run_collected") requestAutoPush(d);
   };
   api.addEventListener("executing", onExecuting);
   api.addEventListener("execution_start", onRunStart);
   api.addEventListener("execution_success", onRunEnd);
   api.addEventListener("execution_error", onRunEnd);
   api.addEventListener("execution_interrupted", onRunEnd);
+  api.addEventListener("Banzhang-DevUtils.ExecutionTime.execution_end", onExecutionEnd);
   api.addEventListener("bz.chain.event", onChainEvent);
 
   /* ---- 连线即开关：运行后自动推送整片（20261212 用户拍板）----
@@ -404,6 +408,40 @@ export function installStageFlowUI(ui) {
      没接线只认手动按钮，面板不加新开关。批跑等全部段收完再推一次；下游静音 /
      还接着渲染链时由 pushFilm 的 auto 模式安静跳过，不弹提示条。 */
   let autoPushTimer = 0;
+  let autoPushCarryMs = 0;
+  let pendingCarryPid = "";
+  const recentElapsedMs = new Map();
+  const countedCarryPids = new Set();
+  let lastRenderElapsed = { pid: "", ms: 0, at: 0 };
+
+  function onExecutionEnd({ detail }) {
+    const pid = String(detail?.prompt_id || "");
+    const ms = Number(detail?.execution_time || 0);
+    if (!pid || !(ms > 0) || pushPreviews.has(pid)) return;
+    recentElapsedMs.set(pid, ms);
+    if (recentElapsedMs.size > 24) recentElapsedMs.delete(recentElapsedMs.keys().next().value);
+    lastRenderElapsed = { pid, ms, at: Date.now() };
+    if (pendingCarryPid && pendingCarryPid === pid && !countedCarryPids.has(pid)) {
+      countedCarryPids.add(pid);
+      autoPushCarryMs += ms;
+      pendingCarryPid = "";
+    }
+  }
+  function absorbCarryElapsed(detail) {
+    const pid = String(detail?.prompt_id || lastRenderElapsed.pid || "");
+    if (!pid || countedCarryPids.has(pid)) return;
+    let ms = recentElapsedMs.get(pid) || 0;
+    if (!(ms > 0) && lastRenderElapsed.pid === pid && (Date.now() - lastRenderElapsed.at) < 30000) {
+      ms = lastRenderElapsed.ms;
+    }
+    if (ms > 0) {
+      countedCarryPids.add(pid);
+      autoPushCarryMs += ms;
+      if (pendingCarryPid === pid) pendingCarryPid = "";
+    } else if (detail?.prompt_id) {
+      pendingCarryPid = pid;
+    }
+  }
   function wholePortWired() {
     const slot = (ui.node.outputs || []).find((o) => {
       const nm = (o.name || "").toLowerCase().replace(/[\s_]+/g, "");
@@ -419,10 +457,15 @@ export function installStageFlowUI(ui) {
       autoPushTimer = setTimeout(tryAutoPush, 2000);   // 批跑未结束：等最后一段收完
       return;
     }
-    void ui.pushFilm?.(null, { auto: true });
+    const carryMs = autoPushCarryMs;
+    autoPushCarryMs = 0;
+    pendingCarryPid = "";
+    countedCarryPids.clear();
+    void ui.pushFilm?.(null, { auto: true, carryMs });
   }
-  function requestAutoPush() {
+  function requestAutoPush(detail) {
     if (!wholePortWired()) return;
+    absorbCarryElapsed(detail);
     clearTimeout(autoPushTimer);
     autoPushTimer = setTimeout(tryAutoPush, 1200);
   }
@@ -466,6 +509,7 @@ export function installStageFlowUI(ui) {
     api.removeEventListener("execution_success", onRunEnd);
     api.removeEventListener("execution_error", onRunEnd);
     api.removeEventListener("execution_interrupted", onRunEnd);
+    api.removeEventListener("Banzhang-DevUtils.ExecutionTime.execution_end", onExecutionEnd);
     api.removeEventListener("bz.chain.event", onChainEvent);
   };
 

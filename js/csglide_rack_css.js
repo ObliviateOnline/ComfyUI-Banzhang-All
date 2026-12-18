@@ -105,6 +105,26 @@ html.bz-nav .gmr .gcast-wave { visibility:hidden; }
    样式表被旧缓存顶掉时（custom_nodes 静态服务无缓存戳，覆盖更新后不硬刷新
    会新旧混跑），那边按计算样式把这串值补成内联。 */
 .gmr .gcast-grid.med { grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); }
+/* 已装入素材不代表本段引用。让未读到文案的卡片保持中性，拖放时让位给落点提示。 */
+.gmr .med > .gcast-media.filled:not(.drop,.gcast-reorder-drop,.gcast-dragging) {
+  border-color:var(--h3-line);
+}
+.gmr .med > .gcast-media.gmr-referenced:not(.drop,.gcast-reorder-drop,.gcast-dragging) {
+  border-color:var(--h3-accent);
+  box-shadow:inset 0 0 0 1px var(--h3-accent);
+}
+.gmr .med > .gcast-media .gcast-cap > span { white-space:nowrap; }
+.gmr .med > .gcast-media.gmr-referenced .gcast-cap { color:var(--h3-accent); }
+.gmr .med > .gcast-media.gmr-referenced .gcast-cap .n { opacity:1; }
+/* 音频的波形画在画布上，需要连同修剪区一起去色。避免缩略图和标题被重复压暗。 */
+.gmr .med > .gcast-media.gcast-unref:not(.drop,.gcast-reorder-drop,.gcast-dragging) {
+  border-color:#929292;
+  filter:grayscale(1) brightness(.74);
+}
+.gmr .med > .gcast-media.gcast-unref:is(:hover,:focus-within) {
+  filter:grayscale(1) brightness(.94);
+}
+.gmr .med > .gcast-media.gcast-unref :is(.gcast-thumb,.gcast-cap) { opacity:1; }
 /* 「＋ 添加」格的样式在共用样式表 CAST_CSS 里（Qwen 编辑台同用一份） */
 /* 别名输入框：默认隐形（看起来就是一行文字），聚焦才显形——卡片本来就窄，
    不能为了一个偶尔改的字段常驻描边。 */

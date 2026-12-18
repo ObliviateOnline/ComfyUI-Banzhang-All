@@ -1,23 +1,15 @@
 /* ============================================================
  * H3 媒体架 — 「本段文案引用了哪几格」
  * ------------------------------------------------------------
- * 架上每一格的**视觉状态**是二元的，用户要的就是这个：
- *   · 这一段文案**引用了它** → 正常显示（相对就是"亮"的）；
- *   · 这一段文案**没写它**   → 置灰（降饱和 + 虚线边）。
+ * 视频和音频区分本段引用、未引用、文案未知三种状态。
+ * 已跳过的短音频优先置灰，图片沿用原有显示。
  * 摆了 28 张、文案实际用了 6 张，一眼就能看出哪几张真的在被用 —— 这是媒体架
  * 上最有价值的一眼信息，缺了它只能拿眼睛把文案里的 @图片N 一个个数出来。
  *
  * 这个状态原来就有，坏的只是**判据**：它按「槽号 ≥ 9」判，而上限算的是
  * **被引用的个数**（后端 `keep = sorted(idxs)[:cap]`，第 15 格被 @图片15 引用
  * 时照样送得出去），于是 10 格以后全被冤枉成"不进提示词"。
- * 机制与视觉原样保留，判据换成"本段文案有没有写它"。
-
- * 判据只有一条：**本段文案里显式写了 @图片N / @视频N / @音频N**。
- * 不做启发式、不猜语法：
- *   · 引用是位置寻址（@图片N = 第 N 格），写了就是用了，没写就是没用；
- *   · 名字（别名）在文案里出现时，展开成编号是**后端**的事，本文件不参与 ——
- *     那一步依赖别名开关，前端再算一遍只会和真送出去的对不上。回执那边
- *     算的是展开后的文本（bz_prompt_build 的 resolveWords），用途不同。
+ * 别名按文案台共用规则展开，避免单凭台词中的名字把同名音频点亮。
  *
  * 文案来源与「按提示词排序」按钮同一条路（片子级 + 本段，composedWords）：
  * 两条路读同一份文本，"点排序给的理由"和"这里的亮/灰"就不会互相打脸。
@@ -26,10 +18,10 @@
  * ============================================================ */
 import {
   castProject, deskNodeOf, deskNodes, onCastChange, onDeskChange,
-  promptNodeOf, upstreamTextOf,
+  promptNodeOf, upstreamTextOf, onRackChange,
 } from "./bz_rack.js";
 import { MAX_SLOTS } from "./csglide_rack_core.js";
-import { normalizeRefs } from "./csglide_ref_text.js";
+import { normalizeRefs, effectiveText } from "./csglide_ref_text.js";
 
 /* 三类位置引用。@视频音频N 也是视频槽位（与导演台 filterUsedByPrompt、
    后端 _filter_refs_by_prompt 同一口径）。@first / @last 不是槽位，不在此列。 */
@@ -39,7 +31,6 @@ const REF_TOK = [
   ["audios", /@音频(\d+)/g],
 ];
 
-const KINDS = ["images", "videos", "audios"];
 const LABEL_BASE = { images: "参考图片", videos: "参考视频", audios: "参考音频" };
 /* 提示里用的规范 token：@视频音频N 也是视频槽位，但对用户只说 @视频N。 */
 const TOKEN_LABEL = { images: "@图片", videos: "@视频", audios: "@音频" };
@@ -110,32 +101,13 @@ export function usedSets(text, slots, aliasOn) {
   const out = emptySets();
   let t = String(text || "");
   if (!t) return out;
-  try { t = normalizeRefs(t) || t; } catch (_) { /* 保留原文 */ }
+  t = aliasOn ? effectiveText(t, slots, true) : normalizeRefs(t);
   for (const [kind, re] of REF_TOK) {
     re.lastIndex = 0;
     let m;
     while ((m = re.exec(t))) {
       const n = parseInt(m[1], 10);
       if (n >= 1 && n <= MAX_SLOTS) out[kind].add(n - 1);
-    }
-  }
-  if (aliasOn && slots && typeof slots === "object") {
-    const low = t.toLowerCase();
-    for (const kind of KINDS) {
-      const arr = Array.isArray(slots[kind]) ? slots[kind] : [];
-      for (let i = 0; i < arr.length; i++) {
-        const it = arr[i];
-        if (!it || !it.file) continue;
-        const aliases = Array.isArray(it.alias) ? it.alias
-          : (typeof it.alias === "string" && it.alias ? [it.alias] : []);
-        for (const a of aliases) {
-          const s = String(a || "").trim();
-          if (s && low.indexOf(s.toLowerCase()) >= 0) {
-            out[kind].add(i);
-            break;
-          }
-        }
-      }
     }
   }
   return out;
@@ -148,7 +120,7 @@ export function usedSets(text, slots, aliasOn) {
 
    known=false 表示"这次没读到文案，谁被引用这件事没有答案"。未知 ≠ 未引用：
    那时一律不置灰 —— 否则蛋糕似的把用户刚摆好的素材全压暗，看着像素材丢了。 */
-function paintGrid(grid, used, kind, known) {
+function paintGrid(grid, used, kind, known, short = null) {
   if (!grid || !grid.children) return 0;
   const tok = TOKEN_LABEL[kind] || "";
   let n = 0;
@@ -159,9 +131,16 @@ function paintGrid(grid, used, kind, known) {
     const idx = Number(raw);
     const cls = card.classList;
     const hasFile = !!cls && cls.contains("filled");
-    const hit = used.has(idx);
+    const hit = used.has(idx) && !short?.has(idx);
+    if (cls && kind !== "images") cls.toggle("gmr-referenced", known && hasFile && hit);
     if (hit && hasFile) n++;
     const base = card.dataset.refBase || "";
+    if (hasFile && short?.has(idx)) {
+      cls.toggle("gcast-unref", true);
+      const tip = `${base}\n\n@音频${idx + 1} 可用时长不足，已跳过。降低截取时长或扩大修剪范围即可恢复。`;
+      if (card.title !== tip) { card.dataset.refTip = tip; card.title = tip; }
+      continue;
+    }
 
     if (!known || !hasFile) {
       /* 未知 / 空格位：不置灰，提示回到基础文案（空槽谈不上引不引用）。 */
@@ -183,12 +162,14 @@ function paintGrid(grid, used, kind, known) {
 /* 分区标题后面跟一句"本段用 N"，把"到底用了几张"从数数变成一眼可见。
    标题是从 DOM 邻居取的（grid 前面那个就是自己的标题）—— 三个分区都是同一
    种装配方式，取不到就安静跳过，绝不因为装饰失败影响主流程。 */
-function markLabel(grid, base, n, known) {
+function markLabel(grid, base, n, known, skipped = 0) {
   const lab = grid && grid.previousElementSibling;
   if (!lab || !lab.classList || !lab.classList.contains("gcast-label")) return;
-  const txt = !known ? base
+  const target = lab.querySelector?.(".gmr-ref-title") || lab;
+  let txt = !known ? base
     : (n > 0 ? `${base} · 本段用 ${n}` : `${base} · 本段未引用`);
-  if (lab.textContent !== txt) lab.textContent = txt;
+  if (skipped) txt = base + (known ? ` · 本段用 ${n}` : "") + ` · 已跳过 ${skipped} 条`;
+  if (target.textContent !== txt) target.textContent = txt;
 }
 
 /* 图像编辑台兜底：画布上没有文案台时，读本架喂的图像编辑台的提示词。
@@ -311,16 +292,33 @@ export function installRefs(ui) {
   }
 
   /* 只重刷亮/灰（便宜）。重渲后新卡片没有 class，靠这个补上。 */
+  function paintAudioMarks() {
+    const short = new Set();
+    const seconds = ui.st.ref_audio_seconds;
+    if (seconds > 0) {
+      ui.st.slots.audios.forEach((s, i) => {
+        if (!s?.file) return;
+        const start = Number(s.start) || 0;
+        const end = Math.min(Number(s.end) > start ? Number(s.end) : Infinity,
+                             Number(s.dur) > 0 ? Number(s.dur) : Infinity);
+        if (end + 1e-9 < start + seconds) short.add(i);
+      });
+    }
+    const n = paintGrid(ui.audGrid, ui.refUsed.audios, "audios", ui.refKnown, short);
+    markLabel(ui.audGrid, LABEL_BASE.audios, n, ui.refKnown, short.size);
+  }
+
   function paintRefMarks() {
     const u = ui.refUsed || emptySets();
     const known = !!ui.refKnown;
-    const grids = { images: ui.imgGrid, videos: ui.vidGrid, audios: ui.audGrid };
-    for (const k of KINDS) {
-      const n = paintGrid(grids[k], u[k], k, known);
-      markLabel(grids[k], LABEL_BASE[k], n, known);
+    for (const [k, grid] of [["images", ui.imgGrid], ["videos", ui.vidGrid]]) {
+      const n = paintGrid(grid, u[k], k, known);
+      markLabel(grid, LABEL_BASE[k], n, known);
     }
+    paintAudioMarks();
   }
 
+  ui.paintAudioMarks = paintAudioMarks;
   ui.refreshRefs = refreshRefs;
   ui.paintRefMarks = paintRefMarks;
 
@@ -343,6 +341,12 @@ export function installRefs(ui) {
   const offs = [];
   try { offs.push(onCastChange(() => schedule())); } catch (_) {}
   try { offs.push(onDeskChange(() => schedule())); } catch (_) {}
+  // 切段、修改别名或换入新素材时，旧引用集合也会失效。
+  if (typeof onRackChange === "function") {
+    offs.push(onRackChange(d => {
+      if (d.node === ui.node.id) schedule();
+    }));
+  }
 
   /* 拆：撤监听 + 撤未执行的帧。由本函数自己（重装前）与 bag 的 destroy()
      两头调用，任何一条路都不会留下孤儿监听器。 */

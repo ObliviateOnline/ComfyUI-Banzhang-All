@@ -564,10 +564,21 @@ export function installSeg(ui) {
   function load(raw, force) {
     let d = {};
     try { d = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw || {}); } catch (_) { d = {}; }
+    // 截取时长是整架的设置。切段、灌库只换素材，不能把它重置为零。
+    if (typeof raw === "string" && !force && ui.refSecondsIn) {
+      const value = Number(ui.node.properties?.gmr_ref_audio_seconds ?? d.ref_audio_seconds);
+      const seconds = Number.isFinite(value) && value > 0 ? value : 0;
+      ui.st.ref_audio_seconds = seconds;
+      ui.refSecondsIn.value = String(seconds);
+      if (seconds !== (d.ref_audio_seconds ?? 0)) {
+        const widget = ui.node.widgets?.find(w => w.name === "rack_data");
+        if (widget) widget.value = JSON.stringify({ ...d, ref_audio_seconds: seconds });
+      }
+    }
     const slots = d.slots && typeof d.slots === "object" ? d.slots : {};
     let sig = "";
     try {
-      sig = JSON.stringify({ s: slots, f: d.fps, a: d.audio_out,
+      sig = JSON.stringify({ s: slots, f: d.fps, a: d.audio_out, seconds: ui.st.ref_audio_seconds,
                              segs: d.segs || null, cur: d.cur || "" });
     } catch (_) { sig = String(Date.now()); }
     if (!force && sig === lastLoadSig) return;

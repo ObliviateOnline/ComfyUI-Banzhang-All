@@ -1,13 +1,17 @@
 """导演台 Tela 三采：配置节点只保存选择，执行节点由导演台提交时装配。"""
+import base64
 import codecs
+import io
 import json
 import math
 import os
 from pathlib import Path
+import queue
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from uuid import uuid4
 
@@ -386,22 +390,120 @@ class _TelaRun:
         return elapsed
 
 
-class _LiveLog:
-    """读取正在追加的原始日志，保留跨读取边界的 UTF-8 字符和短行。"""
+_ANSI_CTRL_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][0-9A-Za-z]|[=>78cM])")
 
-    def __init__(self, reader, label):
-        self.reader = reader
+
+class _KittyPreviewStream:
+    """从 Tela stderr 流中剥离 Kitty 图形协议预览帧并转码为 JPEG，保留干净日志文本。"""
+
+    def __init__(self, on_frame=None):
+        self.on_frame = on_frame
+        self._buf = ""
+        self._frame_w = 0
+        self._frame_h = 0
+        self._frame_fmt = 24
+        self._chunks = []
+
+    def _emit_frame(self):
+        if not self.on_frame or not self._chunks:
+            return
+        payload = "".join(self._chunks)
+        w, h, fmt = self._frame_w, self._frame_h, self._frame_fmt
+        self._chunks = []
+        try:
+            raw = base64.b64decode(payload)
+            if fmt == 100:
+                img = Image.open(io.BytesIO(raw)).convert("RGB")
+                w, h = img.size
+            elif w > 0 and h > 0:
+                bpp = 4 if fmt == 32 else 3
+                need = w * h * bpp
+                if len(raw) < need:
+                    return
+                mode = "RGBA" if bpp == 4 else "RGB"
+                img = Image.frombytes(mode, (w, h), raw[:need])
+                if mode == "RGBA":
+                    img = img.convert("RGB")
+            else:
+                return
+            out = io.BytesIO()
+            img.save(out, format="JPEG", quality=82)
+            self.on_frame(base64.b64encode(out.getvalue()).decode("ascii"), w, h)
+        except Exception:
+            pass
+
+    def _handle_apc(self, body):
+        if not body.startswith("G"):
+            return
+        head, sep, data = body[1:].partition(";")
+        if not sep:
+            return
+        params = {}
+        for part in head.split(","):
+            k, eq, v = part.partition("=")
+            if eq:
+                params[k] = v
+        if "s" in params or "v" in params or params.get("a") == "T":
+            self._frame_w = int(params.get("s") or 0)
+            self._frame_h = int(params.get("v") or 0)
+            self._frame_fmt = int(params.get("f") or 24)
+            self._chunks = []
+        if data:
+            self._chunks.append(data)
+        if params.get("m", "0") != "1":
+            self._emit_frame()
+
+    def feed(self, text, *, final=False):
+        buf = self._buf + text
+        out = []
+        pos = 0
+        while True:
+            idx = buf.find("\x1b_", pos)
+            if idx < 0:
+                tail = buf[pos:]
+                if not final and tail.endswith("\x1b"):
+                    out.append(tail[:-1])
+                    self._buf = "\x1b"
+                else:
+                    out.append(tail)
+                    self._buf = ""
+                break
+            out.append(buf[pos:idx])
+            end = buf.find("\x1b\\", idx + 2)
+            if end < 0:
+                if final:
+                    self._buf = ""
+                else:
+                    self._buf = buf[idx:]
+                break
+            self._handle_apc(buf[idx + 2:end])
+            pos = end + 2
+        cleaned = _ANSI_CTRL_RE.sub("", "".join(out))
+        return cleaned
+
+
+class _LiveLog:
+    """读取正在追加的原始输出，保留跨读取边界的 UTF-8 字符、剥离预览流并保留干净短行。"""
+
+    def __init__(self, label, *, log_file=None, on_preview=None):
         self.label = label
+        self.log_file = log_file
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self.preview = _KittyPreviewStream(on_preview)
         self.remainder = ""
 
-    def forward(self, *, final=False, on_line=None):
-        raw = self.reader.read() if final else self.reader.read(65536)
-        text = self.remainder + self.decoder.decode(raw, final=final)
+    def forward_bytes(self, raw, *, final=False, on_line=None):
+        decoded = self.decoder.decode(raw, final=final)
+        cleaned = self.preview.feed(decoded, final=final)
+        text = self.remainder + cleaned
         lines = re.split(r"[\r\n]+", text)
         self.remainder = "" if final else lines.pop()
         for line in lines:
-            _console_line(self.label, line)
+            if line.strip():
+                _console_line(self.label, line)
+                if self.log_file:
+                    self.log_file.write(line + "\n")
+                    self.log_file.flush()
         if on_line:
             line = next((line for line in reversed(lines) if line.strip()), None)
             if line:
@@ -409,17 +511,43 @@ class _LiveLog:
         return bool(raw)
 
 
-def _run(command, cwd, env, log, label, report=None, heartbeat=None):
+def _run(command, cwd, env, log, label, report=None, heartbeat=None, on_preview=None):
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    with log.open("wb") as output, log.open("rb") as reader:
-        live = _LiveLog(reader, label)
-        with subprocess.Popen(command, cwd=cwd, env=env, stdout=output, stderr=subprocess.STDOUT,
-                              creationflags=flags) as proc:
+    chunks = queue.Queue()
+
+    def _pump(pipe):
+        try:
+            while True:
+                data = pipe.read(65536)
+                if not data:
+                    break
+                chunks.put(data)
+        finally:
+            chunks.put(None)
+
+    with log.open("w", encoding="utf-8", errors="replace") as log_file:
+        live = _LiveLog(label, log_file=log_file, on_preview=on_preview)
+        with subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, creationflags=flags) as proc:
+            reader_t = threading.Thread(target=_pump, args=(proc.stdout,), daemon=True)
+            reader_t.start()
             started = last_report = last_beat = time.monotonic()
+            eof = False
             try:
                 while True:
                     now = time.monotonic()
-                    if live.forward(on_line=report):
+                    got = False
+                    while not eof:
+                        try:
+                            data = chunks.get_nowait()
+                        except queue.Empty:
+                            break
+                        if data is None:
+                            eof = True
+                            break
+                        if live.forward_bytes(data, on_line=report):
+                            got = True
+                    if got:
                         last_report = now
                     elif now - last_report >= 15:
                         _console_line(label, f"Tela 仍在运行，阶段已用 {now - started:.0f} 秒")
@@ -437,7 +565,12 @@ def _run(command, cwd, env, log, label, report=None, heartbeat=None):
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
-                live.forward(final=True, on_line=report)
+                reader_t.join(timeout=2)
+                while not chunks.empty():
+                    data = chunks.get_nowait()
+                    if data:
+                        live.forward_bytes(data, on_line=report)
+                live.forward_bytes(b"", final=True, on_line=report)
     if result:
         lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
         raise RuntimeError("Tela 执行失败，完整日志：%s\n%s" % (log, "\n".join(lines[-7:])))
@@ -910,6 +1043,8 @@ def _render_stages(settings, cfg, work, exe, log_dir, run, first_frame, last_fra
         key = _eta_key(frames, st_steps, est_w, est_h, sampler, scheduler, cfg["mode"],
                        spark_record["spark"], vram_record["vram_budget"], denoise, stage)
         run.set_estimate(stage, key, run.history.get(key))
+    preview_env = dict(env)
+    preview_env["TELA_PREVIEW_PROTO"] = "kitty"
     for stage in range(1, run.total + 1):
         is_final = stage == run.total
         use_latent = should_use_latent_relay(relay_mode, stage, run.total, bool(driver_wav))
@@ -919,7 +1054,8 @@ def _render_stages(settings, cfg, work, exe, log_dir, run, first_frame, last_fra
         codec_args = [] if use_latent else (["--crf", "10"] if is_final else ["--crf", "0", "--pix-fmt", "yuv444p"])
         cmd = [str(exe), "render", "--checkpoint", str(model), "--lora", "none",
                "--prompt", "@" + str(prompt_path), "--frames", str(frames), "--seed", str(seed),
-               "--cfg", "1", "--shift", scheduler, "--sampler", sampler, "--preview", "off",
+               "--cfg", "1", "--shift", scheduler, "--sampler", sampler,
+               "--preview", "on", "--preview-scale", "2",
                "--steps", str(st_steps), *spark_args, *vram_args, *extra_args, *opt_args,
                *codec_args, *asset_args]
         if st_sigmas:
@@ -955,10 +1091,30 @@ def _render_stages(settings, cfg, work, exe, log_dir, run, first_frame, last_fra
                   f"基础 {st_steps} 步 / 重绘强度 {denoise:g}{relay_note}")
         _console_line(label, detail)
         run.begin_stage(stage, detail)
+        preview_step = 0
+
+        def _push_preview(b64_jpeg, pw, ph):
+            nonlocal preview_step
+            preview_step += 1
+            if not run.server:
+                return
+            try:
+                run.server.send_sync("minimax_h3_preview_override", {
+                    "node_id": "cast",
+                    "image": b64_jpeg,
+                    "mime": "image/jpeg",
+                    "w": pw,
+                    "h": ph,
+                    "step": preview_step,
+                    "total": st_steps,
+                }, run.client_id)
+            except Exception:
+                pass
+
         try:
-            _run([*cmd, "--size", f"{width}x{height}", "-o", str(output)], work, env,
+            _run([*cmd, "--size", f"{width}x{height}", "-o", str(output)], work, preview_env,
                  log_dir / f"s{stage}.log", label, lambda line: run.emit("running", line),
-                 heartbeat=run.tick)
+                 heartbeat=run.tick, on_preview=_push_preview)
             if use_latent:
                 _verify_latent_file(output)
             else:
@@ -970,8 +1126,9 @@ def _render_stages(settings, cfg, work, exe, log_dir, run, first_frame, last_fra
                 fallback_cmd = [*cmd, "--crf", "0", "--pix-fmt", "yuv444p",
                                 "--size", f"{width}x{height}", "-o", str(fallback_out)]
                 try:
-                    _run(fallback_cmd, work, env, log_dir / f"s{stage}_fallback.log", label,
-                         lambda line: run.emit("running", line), heartbeat=run.tick)
+                    _run(fallback_cmd, work, preview_env, log_dir / f"s{stage}_fallback.log", label,
+                         lambda line: run.emit("running", line), heartbeat=run.tick,
+                         on_preview=_push_preview)
                     _verify_clip(fallback_out, verify_w, verify_h, frames)
                 except Exception as fb_exc:
                     raise RuntimeError(f"Tela {label}失败：{fb_exc}") from fb_exc
