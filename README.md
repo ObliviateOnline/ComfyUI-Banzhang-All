@@ -77,6 +77,14 @@ Three ready-to-use workflows live in [`workflows/`](workflows/) — download a J
 
 ## Changelog
 
+### v2.2.3 — 2026-12-18
+
+- New: **Tela live sampling preview** — Director Studio now shows real-time Tela preview frames while keeping console output and logs clean.
+- Improved: **automatic full-film push** carries the main-render elapsed time into the downstream video-merge node.
+- Updated: **Media Rack** reference states, independent reference-audio trim duration and versioned same-name previews.
+- Fixed: **Tail Ref** stale restore records after script edits or manual image replacement; opening-composition slot conflicts now respect the 9-image limit.
+- Updated: the Quark model-mirror link.
+
 ### 2026-12-15
 
 - New: **H3 acceleration profiles** — persists per-GPU / precision / 8K-sequence-bucket benchmark results so restarts and prompt tweaks no longer re-run online trials.
@@ -276,6 +284,14 @@ Please open a GitHub Issue and include your ComfyUI version plus the last lines 
 [`workflows/`](workflows/) 目录提供三个成品工作流，下载 JSON 直接拖进 ComfyUI 即可使用：标准三采、Tela 三采引擎、ACE Music 一键流。
 
 ## 更新日志
+
+### v2.2.3 — 2026-12-18
+
+- 新增：**Tela 实时采样预览** —— 三采运行时可把实时预览帧送到导演台监视器，控制台与日志保持干净。
+- 改进：**自动推送整片**会把主渲染累计耗时带入下游视频合并节点。
+- 更新：**媒体架**引用状态、参考音频独立截取时长与同名预览版本管理。
+- 修复：**参照图替换**在文案编辑或手动换图后仍被旧记录覆盖的问题；开场构图建栏冲突遵守 9 图限制。
+- 更新：夸克模型网盘链接。
 
 ### 2026-12-15
 
