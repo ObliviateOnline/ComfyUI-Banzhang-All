@@ -48,6 +48,12 @@ const ADV_FIELDS = {
   window_blend: "窗口接缝融合",
   ref_tokens: "参考编码压缩",
   ref_cache: "参考特征缓存",
+  facefix: "修脸增强（FaceFix）",
+  spectral: "谱扩散提速（Spectral）",
+  step_cache: "步缓存加速（Step Cache）",
+  guidance: "画质引导（Guidance）",
+  latent_upscaler: "潜空间放大（终采）",
+  video_codec: "成片编码器（NVENC）",
 };
 const SIGMA_PRESETS = [
   ["", "自动调度（留空跟随步数）"],
@@ -143,18 +149,35 @@ function installStyle() {
     margin-bottom:8px; }
   .bz-tela-card-t { font-size:12px; font-weight:700; color:var(--bz-ink); letter-spacing:.01em; }
   .bz-tela-card-sub { font-size:11px; color:var(--bz-ink3); }
-  .bz-tela-cols { display:grid; grid-template-columns:minmax(0,1.06fr) minmax(0,.94fr); gap:10px; align-items:start; }
-  .bz-tela-ui.is-narrow .bz-tela-cols { grid-template-columns:minmax(0,1fr); }
+  .bz-tela-cols { display:grid; grid-template-columns:minmax(0,1.06fr) minmax(0,.94fr); gap:10px; align-items:stretch; }
+  .bz-tela-ui.is-narrow .bz-tela-cols { grid-template-columns:minmax(0,1fr); align-items:start; }
   .bz-tela-col { display:flex; flex-direction:column; gap:10px; min-width:0; }
+  .bz-tela-ui:not(.is-narrow) .bz-tela-col > .bz-tela-card:last-child { flex:1; display:flex; flex-direction:column; }
+
+  /* 引擎与配置体检卡（呼应参考图右下角健康卡） */
+  .bz-tela-health-pill { display:inline-flex; align-items:center; padding:1px 8px; border-radius:999px;
+    font-size:10.5px; font-weight:700; white-space:nowrap;
+    background:var(--bz-deep); border:1px solid var(--bz-line2); color:var(--bz-ink2); }
+  .bz-tela-health-pill[data-tone="ok"] { background:var(--bz-lime); border-color:transparent; color:var(--bz-lime-ink); }
+  .bz-tela-health-pill[data-tone="warn"] { background:rgba(220,38,38,.14); border-color:rgba(220,38,38,.38); color:var(--bz-err); }
+  .bz-tela-health-rows { display:grid; gap:6px; }
+  .bz-tela-health-row { display:grid; grid-template-columns:auto minmax(0,1fr); align-items:baseline; gap:8px;
+    font-size:11.5px; line-height:1.4; }
+  .bz-tela-health-k { color:var(--bz-ink3); white-space:nowrap; }
+  .bz-tela-health-v { color:var(--bz-ink); font-weight:600; text-align:right; overflow:hidden;
+    text-overflow:ellipsis; white-space:nowrap; font-variant-numeric:tabular-nums; }
+  .bz-tela-health-v[data-tone="ok"] { color:var(--bz-ok); }
+  .bz-tela-health-v[data-tone="warn"] { color:var(--bz-err); }
+  .bz-tela-health-v[data-tone="muted"] { color:var(--bz-ink3); font-weight:500; }
+  .bz-tela-health-warn { margin-top:8px; padding:6px 8px; border-radius:8px; font-size:11px; line-height:1.45;
+    background:rgba(220,38,38,.10); border:1px solid rgba(220,38,38,.32); color:var(--bz-err); }
+  .bz-tela-health-foot { margin-top:auto; padding-top:8px; border-top:1px solid var(--bz-line);
+    font-size:10.5px; color:var(--bz-ink3); line-height:1.4; }
 
   /* 引擎管理抽屉 */
   .bz-tela-mgr { margin-bottom:10px; background:var(--bz-card); border:1px solid var(--bz-line2);
     border-radius:12px; padding:10px 11px; box-shadow:var(--bz-shadow); }
   .bz-tela-runtime-tools { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin:6px 0 4px; }
-  .bz-tela-runtime-path { display:grid; gap:6px; margin:6px 0; }
-  .bz-tela-runtime-path input, .bz-tela-runtime-path select {
-    width:100%; min-width:0; color:var(--bz-ink); background:var(--bz-deep);
-    border:1px solid var(--bz-line2); border-radius:7px; padding:5px 8px; font:inherit; }
   .bz-tela-runtime-info { color:var(--bz-ink2); font-size:11px; overflow-wrap:anywhere; }
   .bz-tela-runtime-info[data-error="true"] { color:var(--bz-err); }
   .bz-tela-runtime-progress { width:100%; height:6px; accent-color:var(--bz-accent); margin-top:4px; }
@@ -486,6 +509,29 @@ function shortTime(value) {
   return Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
 }
 
+function inspectModelFormat(name) {
+  const s = String(name || "").trim();
+  if (!s || s === "关闭" || s === "无") {
+    return { label: "未选择底模", tone: "muted", warn: "" };
+  }
+  const low = s.toLowerCase();
+  if (/(?:^|[_\-.])w6a8(?:$|[_\-.])|6bit/.test(low) || (/gptq/.test(low) && !/w4|int4|nvfp4/.test(low))) {
+    return {
+      label: "W6A8 · Tela 暂不支持",
+      tone: "warn",
+      warn: "当前底模为 W6A8 6-bit 打包格式，Tela 原生暂不支持，请更换 INT8 / BF16 / W4A8 / NVFP4 底模。",
+    };
+  }
+  if (/nvfp4a8/.test(low)) return { label: "NVFP4A8 · 原生兼容", tone: "ok", warn: "" };
+  if (/nvfp4/.test(low)) return { label: "NVFP4 · 原生兼容", tone: "ok", warn: "" };
+  if (/w4a8/.test(low)) return { label: "W4A8 · 原生兼容", tone: "ok", warn: "" };
+  if (/w4a4/.test(low)) return { label: "W4A4 · 原生兼容", tone: "ok", warn: "" };
+  if (/(?:^|[_\-.])int4(?:$|[_\-.])/.test(low)) return { label: "INT4 · 原生兼容", tone: "ok", warn: "" };
+  if (/(?:^|[_\-.])(int8|w8a8)(?:$|[_\-.])/.test(low)) return { label: "INT8 · 原生兼容", tone: "ok", warn: "" };
+  if (/(?:^|[_\-.])bf16(?:$|[_\-.])/.test(low)) return { label: "BF16 · 原生兼容", tone: "ok", warn: "" };
+  return { label: "自动识别（默认 INT8）", tone: "ok", warn: "" };
+}
+
 function parseCustomSigmas(raw) {
   const text = String(raw || "").trim();
   if (!text) return { mode: "auto", values: null, valid: true };
@@ -608,26 +654,8 @@ function engineManager() {
   const tools = element("div", "bz-tela-runtime-tools");
   const install = element("button", "bz-tela-action", "安装 Tela");
   const check = element("button", "bz-tela-action", "检查更新");
-  const rollback = element("button", "bz-tela-action", "切回上一版");
-  const switchVersion = element("button", "bz-tela-action", "切换");
-  const custom = element("button", "bz-tela-action", "使用已有引擎");
-  const versions = element("select", "bz-tela-action");
-  versions.setAttribute("aria-label", "选择已安装的 Tela 版本");
-  for (const button of [install, check, rollback, switchVersion, custom]) button.type = "button";
-  tools.append(install, check, versions, switchVersion, rollback, custom);
-
-  const paths = element("div", "bz-tela-runtime-path");
-  const folder = element("input");
-  folder.type = "text";
-  folder.placeholder = "粘贴 Tela 文件夹的完整路径";
-  folder.setAttribute("aria-label", "Tela 文件夹路径");
-  const scan = element("button", "bz-tela-action", "扫描文件夹");
-  scan.type = "button";
-  const found = element("select");
-  found.setAttribute("aria-label", "找到的 Tela 引擎");
-  const use = element("button", "bz-tela-action", "检查并启用");
-  use.type = "button";
-  paths.append(folder, scan, found, use);
+  for (const button of [install, check]) button.type = "button";
+  tools.append(install, check);
 
   const manual = element("section", "bz-tela-manual");
   const manualToggle = element("button", "bz-tela-disclose full");
@@ -641,14 +669,13 @@ function engineManager() {
   const manualMeta = element("div", "bz-tela-runtime-info");
   const manualTools = element("div", "bz-tela-manual-tools");
   const copy = element("button", "bz-tela-action", "复制地址");
-  const goScan = element("button", "bz-tela-action", "去「使用已有引擎」");
-  copy.type = goScan.type = "button";
-  manualTools.append(copy, goScan);
+  copy.type = "button";
+  manualTools.append(copy);
   const steps = element("ol", "bz-tela-manual-steps");
   for (const text of [
     "用浏览器或下载工具取这个官方安装包，下载工具能断点续传，比节点内下载更抗断网。",
-    "把 zip 解压到任意文件夹，得到含 bin/tela.exe 的目录。",
-    "点「使用已有引擎」，粘贴该文件夹路径 → 扫描文件夹 → 检查并启用。",
+    "把 zip 解压到上方「安装位置」目录里的版本号文件夹（例如 v0.5.25，内含 bin/tela.exe）。",
+    "点「检查更新」或刷新页面后即自动启用最新版。",
   ]) steps.append(element("li", "", text));
   manualBody.append(manualLink, manualMeta, manualTools, steps);
   manual.append(manualToggle, manualBody);
@@ -660,10 +687,10 @@ function engineManager() {
   installDir.setAttribute("aria-label", "引擎安装位置");
   const progress = element("progress", "bz-tela-runtime-progress");
   progress.setAttribute("aria-label", "Tela 安装进度");
-  view.append(installDir, tools, manual, paths, progress, status);
+  view.append(installDir, tools, manual, progress, status);
 
-  let data, busy = false, disposed = false, timer, error = "", note = "";
-  let showPaths = false, scanResult, expanded = false, lastAlarm = false;
+  let data, busy = false, disposed = false, timer, error = "";
+  let expanded = false, lastAlarm = false;
   let manualOpen = false, lastFailed = false, copyTimer;
 
   function setExpanded(value) {
@@ -686,12 +713,6 @@ function engineManager() {
     clearTimeout(copyTimer);
     copyTimer = setTimeout(() => { copy.textContent = "复制地址"; }, 1800);
   };
-  goScan.onclick = () => {
-    showPaths = true;
-    note = "";
-    paint();
-    folder.focus();
-  };
 
   function paint() {
     const active = data?.active;
@@ -700,53 +721,23 @@ function engineManager() {
     const installed = data?.installed || [];
     const target = active ? data?.release?.tag : installed.length ? null : RECOMMENDED_RUNTIME;
     const available = target && !installed.includes(target);
-    const tag = data?.local?.[active]?.label || active || "";
+    const tag = active || "";
     versionTag.textContent = tag;
     versionTag.hidden = !tag;
-    versionTag.title = data?.local?.[active]?.path || "";
+    versionTag.title = "";
     versionState.textContent = !data ? (error ? "读取失败" : "读取中")
-      : active ? (running ? "安装中" : "就绪") : "未安装";
+      : active ? (running ? "更新中" : "就绪") : "未安装";
     const alarm = running || Boolean(error) || job?.status === "error";
     if (alarm && !lastAlarm) setExpanded(true);
     lastAlarm = alarm;
     const dir = data?.install_dir || "";
     installDir.textContent = dir ? `安装位置：${dir}` : "";
-    installDir.title = dir ? "新安装的版本会放在此目录下的「版本号」文件夹里" : "";
+    installDir.title = dir ? "更新到最新版后会自动启用并清理旧版本目录" : "";
     installDir.hidden = !dir;
     install.hidden = !data || !available;
     install.disabled = busy || running;
-    install.textContent = active ? `下载 ${target}` : `安装 Tela ${target || ""}`;
+    install.textContent = active ? `更新到 ${target}` : `安装 Tela ${target || ""}`;
     check.disabled = busy || running;
-    const alternatives = installed.filter(t => t !== active);
-    const previousChoice = versions.value;
-    versions.replaceChildren(...alternatives.map(t => {
-      const entry = data?.local?.[t];
-      const file = entry?.path?.split(/[\\/]/);
-      const parent = file?.at(-2) === "bin" ? file.at(-3) : file?.at(-2);
-      const option = element("option", "", entry ? [entry.label, parent].filter(Boolean).join(" · ") : t);
-      option.value = t;
-      option.title = entry?.path || "";
-      return option;
-    }));
-    if (alternatives.includes(previousChoice)) versions.value = previousChoice;
-    versions.hidden = switchVersion.hidden = !alternatives.length;
-    rollback.hidden = !data?.previous;
-    switchVersion.disabled = rollback.disabled = busy || running;
-    custom.disabled = busy || running;
-    custom.setAttribute("aria-expanded", String(showPaths));
-    paths.hidden = !showPaths;
-    const matches = scanResult?.results || [];
-    scan.disabled = busy || running || !folder.value.trim();
-    folder.disabled = busy || running;
-    const oldCandidate = found.value;
-    found.replaceChildren(...matches.map(path => {
-      const option = element("option", "", path);
-      option.value = path;
-      return option;
-    }));
-    if (matches.includes(oldCandidate)) found.value = oldCandidate;
-    found.hidden = use.hidden = !matches.length;
-    use.disabled = busy || running;
     const download = running && job.total > 0 && job.received < job.total;
     progress.hidden = !download;
     if (download) {
@@ -755,8 +746,8 @@ function engineManager() {
     }
     const size = bytes => (bytes / 1024 ** 2).toFixed(0);
     const transfer = download ? ` · ${size(job.received)} / ${size(job.total)} MB` : "";
-    const releaseNote = target ? available ? `可安装 ${target}` : `已安装官方版本 ${target}` : "";
-    status.textContent = error || note || (running || job?.status === "error" || job?.status === "done"
+    const releaseNote = target ? available ? `可更新到 ${target}` : `已是最新版 ${target}` : "";
+    status.textContent = error || (running || job?.status === "error" || job?.status === "done"
       ? [job.message + transfer, running ? "" : releaseNote].filter(Boolean).join(" ") : releaseNote);
     status.dataset.error = String(Boolean(error || job?.status === "error"));
     status.hidden = !status.textContent;
@@ -782,7 +773,6 @@ function engineManager() {
     const mutate = Boolean(action);
     if (mutate) busy = true;
     error = "";
-    if (mutate) note = "";
     paint();
     try {
       const response = await api.fetchApi(RUNTIME_API + (mutate ? "/manage" : "/status"), mutate ? {
@@ -792,16 +782,7 @@ function engineManager() {
       if (response.status === 404) throw new Error("请重启 ComfyUI 载入 Tela 引擎管理。");
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "引擎管理请求失败");
-      if (action === "scan") {
-        scanResult = result;
-        note = result.results.length ? `找到 ${result.results.length} 个引擎，请选中后启用。` : "该文件夹下未找到 tela.exe。";
-      } else {
-        data = result;
-        if (action === "use_custom") {
-          showPaths = false;
-          note = result.note || "已启用已有的 Tela 引擎。";
-        }
-      }
+      data = result;
     } catch (cause) {
       error = String(cause.message || cause);
     } finally {
@@ -814,20 +795,6 @@ function engineManager() {
   }
 
   check.onclick = () => request("check");
-  switchVersion.onclick = () => request("activate", { version: versions.value });
-  rollback.onclick = () => request("activate", { version: data?.previous });
-  custom.onclick = () => {
-    showPaths = !showPaths;
-    note = "";
-    paint();
-    if (showPaths) folder.focus();
-  };
-  folder.oninput = () => { scanResult = undefined; note = ""; error = ""; paint(); };
-  scan.onclick = () => { scanResult = undefined; request("scan", { folder: folder.value }); };
-  use.onclick = () => {
-    if (scanResult && found.value) request("use_custom", { folder: scanResult.folder, relative: found.value });
-  };
-  folder.onkeydown = event => { if (event.key === "Enter" && !scan.disabled) scan.click(); };
   request();
   return { view, chip, dispose() { disposed = true; clearTimeout(timer); clearTimeout(copyTimer); } };
 }
@@ -1133,7 +1100,30 @@ function attachPanel(node) {
   };
   const loras = loraPanel(widgets, write, assetsToggle);
   assetCard.append(assetHead, model.view, loras.list, loras.bar, assetsBody);
-  colLeft.append(pipeCard, assetCard);
+
+  // 左栏卡 3：引擎与配置体检（消除左栏底部空洞，并与右栏底边对齐）
+  const healthCard = element("section", "bz-tela-card");
+  const healthHead = element("div", "bz-tela-card-h");
+  const healthPill = element("span", "bz-tela-health-pill", "待检查");
+  healthHead.append(element("span", "bz-tela-card-t", "引擎与配置体检"), healthPill);
+  const healthRows = element("div", "bz-tela-health-rows");
+  function makeHealthRow(label) {
+    const row = element("div", "bz-tela-health-row");
+    const val = element("span", "bz-tela-health-v", "—");
+    row.append(element("span", "bz-tela-health-k", label), val);
+    healthRows.append(row);
+    return val;
+  }
+  const healthModelVal = makeHealthRow("底模格式");
+  const healthPipeVal = makeHealthRow("管线规格");
+  const healthAssetVal = makeHealthRow("资产装载");
+  const healthAccelVal = makeHealthRow("加速精度");
+  const healthWarn = element("div", "bz-tela-health-warn");
+  healthWarn.hidden = true;
+  const healthFoot = element("div", "bz-tela-health-foot", "独立引擎子进程 · 任务结束自动释放显存");
+  healthCard.append(healthHead, healthRows, healthWarn, healthFoot);
+
+  colLeft.append(pipeCard, assetCard, healthCard);
 
   // 右栏卡 3：采样核心
   const sampleCard = element("section", "bz-tela-card");
@@ -1212,17 +1202,30 @@ function attachPanel(node) {
     const widget = widgets.get(key);
     const control = fieldControl(key, widget);
     controls.set(key, control);
-    control.onchange = () => {
+    const commitControl = () => {
       if (control.tagName === "SELECT" || control.type === "text") return write(key, control.value);
       const value = control.valueAsNumber;
       if (Number.isFinite(value) && control.checkValidity()) write(key, value);
       else refresh();
     };
+    control.onchange = commitControl;
+    if (control.tagName === "INPUT" && control.type === "number") {
+      // 未失焦直接按快捷键运行时，避免仍按旧种子/旧数值提交；不触发 refresh 以免打断输入光标。
+      control.oninput = () => {
+        const value = control.valueAsNumber;
+        if (!Number.isFinite(value) || !control.checkValidity()) return;
+        const w = widgets.get(key);
+        if (w.value === value) return;
+        w.value = value;
+        node.properties[KEY] = Object.fromEntries([...widgets].map(([name, item]) => [name, item.value]));
+        w.callback?.(value, app.canvas, node);
+      };
+    }
     if (control.tagName === "INPUT") {
       control.onkeydown = e => {
         if (e.key === "Enter") {
           e.preventDefault();
-          control.onchange();
+          commitControl();
           control.blur();
         }
       };
@@ -1299,7 +1302,13 @@ function attachPanel(node) {
       || (widgets.has("quant_dit") && widgets.get("quant_dit").value !== "自动")
       || (widgets.has("window_frames") && Number(widgets.get("window_frames").value) > 0)
       || (widgets.has("ref_tokens") && widgets.get("ref_tokens").value !== "full")
-      || (widgets.has("ref_cache") && widgets.get("ref_cache").value !== "auto");
+      || (widgets.has("ref_cache") && widgets.get("ref_cache").value !== "auto")
+      || (widgets.has("facefix") && widgets.get("facefix").value !== "关闭")
+      || (widgets.has("spectral") && widgets.get("spectral").value !== "关闭")
+      || (widgets.has("step_cache") && widgets.get("step_cache").value !== "关闭")
+      || (widgets.has("guidance") && widgets.get("guidance").value !== "关闭")
+      || (widgets.has("latent_upscaler") && widgets.get("latent_upscaler").value !== "关闭")
+      || (widgets.has("video_codec") && widgets.get("video_codec").value !== "自动");
     advLabel.textContent = advCustom ? "高级引擎选项 · 已自定义" : "高级引擎选项 · 自动";
     if (fieldRows.has("window_overlap") && fieldRows.has("window_blend")) {
       const winOn = widgets.has("window_frames") && Number(widgets.get("window_frames").value) > 0;
@@ -1333,12 +1342,57 @@ function attachPanel(node) {
     presetSelect.value = matchedPreset;
     const stepsCtrl = controls.get("steps");
     stepsCtrl.disabled = Boolean(custom);
+    let effectiveSteps = Number(widgets.get("steps").value) || 0;
+    let sigmaErr = "";
     if (custom) {
       const parsed = parseCustomSigmas(custom);
       stepsCtrl.value = parsed.valid ? String(parsed.values.length - 1) : "";
       stepsCtrl.title = parsed.valid ? "步数由自定义 Sigma 曲线决定" : "请检查自定义 Sigma";
+      if (parsed.valid) effectiveSteps = parsed.values.length - 1;
+      else sigmaErr = "自定义 Sigma 须严格递减并以 0 结尾，请检查数值格式。";
     }
     chart.paint(custom, widgets.get("steps").value, widgets.get("scheduler").value);
+
+    // 同步左栏底部「引擎与配置体检」卡
+    const fmt = inspectModelFormat(widgets.get("model").value);
+    healthModelVal.textContent = fmt.label;
+    healthModelVal.dataset.tone = fmt.tone;
+    healthModelVal.title = String(widgets.get("model").value || "");
+
+    const totalScale = cut === 1 ? ""
+      : cut === 2 ? ` ×${widgets.get("scale_2").value}`
+      : ` ×${Number((Number(widgets.get("scale_2").value) * Number(widgets.get("scale_3").value)).toFixed(2))}`;
+    const vram = widgets.get("vram_budget")?.value || "自动";
+    healthPipeVal.textContent = `${STAGES[cut - 1]}${totalScale} · ${effectiveSteps}步 · ${vram}`;
+    healthPipeVal.dataset.tone = "";
+
+    let loraCount = 0;
+    try {
+      const parsedLoras = JSON.parse(widgets.get("lora_stack")?.value || "[]");
+      if (Array.isArray(parsedLoras)) loraCount = parsedLoras.filter(r => r && r.on && r.file && r.file !== "无").length;
+    } catch { /* ignore */ }
+    const encCustom = ASSETS.some(([key]) => widgets.get(key).value !== "自动");
+    healthAssetVal.textContent = `LoRA ${loraCount} 条 · 编码器${encCustom ? "自定义" : "自动"}`;
+    healthAssetVal.dataset.tone = "";
+
+    const topkPct = Math.round((Number(widgets.get("spark_topk")?.value) || 0) * 100);
+    const quantDit = widgets.get("quant_dit")?.value || "自动";
+    healthAccelVal.textContent = `${sparkOn ? `稀疏 Spark ${topkPct}%` : "密集注意力"} · DiT ${quantDit}`;
+    healthAccelVal.dataset.tone = "";
+
+    const warnMsg = fmt.warn || sigmaErr;
+    healthWarn.hidden = !warnMsg;
+    healthWarn.textContent = warnMsg ? `⚠ ${warnMsg}` : "";
+    if (warnMsg) {
+      healthPill.textContent = "存在告警";
+      healthPill.dataset.tone = "warn";
+    } else if (fmt.tone === "muted") {
+      healthPill.textContent = "待选底模";
+      healthPill.dataset.tone = "";
+    } else {
+      healthPill.textContent = "全部就绪";
+      healthPill.dataset.tone = "ok";
+    }
   }
 
   function write(key, value) {

@@ -3,15 +3,20 @@
 import { detectStages } from "./bz_group_detect.js";
 import { nodeList } from "./bz_group_utils.js";
 
-const NW = 140, NH = 44, GAPX = 38, PADX = 16, TOP = 10;
+const NW = 132, NH = 44, GAPX = 48, PADX = 12, TOP = 8;
 const LANE_DY = 12, BEND = 10;
 const SVG_NS = "http://www.w3.org/2000/svg";
 const TYPE_LABELS = { IMAGE: "图像", VIDEO: "视频", AUDIO: "音频", LATENT: "潜空间",
-  MODEL: "模型", CLIP: "文本编码器", VAE: "编解码器", CONDITIONING: "条件",
+  MODEL: "模型", CLIP: "文本", VAE: "VAE", CONDITIONING: "条件",
   MASK: "遮罩", STRING: "文本", INT: "整数", FLOAT: "数值", BOOLEAN: "开关" };
 function typeLabel(type) {
-  return String(type || "").split(/\s*\/\s*|,/).map((t) => TYPE_LABELS[t.toUpperCase()]
-    || (/^[\u3400-\u9fff\s]+$/.test(t) ? t : "其他数据")).join("／");
+  const parts = String(type || "").split(/\s*\/\s*|,/).filter(Boolean).map((t) => TYPE_LABELS[t.toUpperCase()]
+    || (/^[\u3400-\u9fff\s]+$/.test(t) ? t : "数据"));
+  if (!parts.length) return "";
+  if (parts.length === 1) return parts[0];
+  /* 复合连线类型在 48px 间距下压缩显示，完整类型留给 tooltip，避免压框截断 */
+  if (parts.includes("潜空间") && parts.includes("音频")) return "潜+音";
+  return parts.map((p) => p.slice(0, 2)).join("+");
 }
 
 function el(tag, attrs = {}) {
@@ -273,13 +278,23 @@ function edgeD(e, pos, cy) {
 function drawEdges(svg, stages, lay) {
   lay.edges.forEach((e) => {
     const info = edgeD(e, lay.pos, lay.cy);
-    const path = el("path", { class: `edge ${e.isVideo ? "video" : ""}${e.inferred ? " inferred" : ""}`, d: info.d });
-    if (e.inferred) {
-      const tip = el("title");
-      tip.textContent = `${typeLabel(e.type)} · 无真实连线，按标题序号推断`;
-      path.appendChild(tip);
-    }
+    const cls = `edge ${e.isVideo ? "video" : ""}${e.inferred ? " inferred" : ""}`;
+    const path = el("path", { class: cls, d: info.d });
+    const tip = el("title");
+    tip.textContent = e.inferred
+      ? `${String(e.type || "数据")} · 无真实连线，按标题序号推断`
+      : String(e.type || "");
+    path.appendChild(tip);
     svg.appendChild(path);
+    /* 直线边右端补简洁方向箭头，视觉流向更清晰 */
+    if (e.laneY === null || e.laneY === lay.cy) {
+      const tx = lay.pos[e.to].x - 1;
+      const ty = lay.cy;
+      svg.appendChild(el("polygon", {
+        class: `earrow ${e.isVideo ? "video" : ""}${e.inferred ? " inferred" : ""}`,
+        points: `${tx - 5},${ty - 3.2} ${tx},${ty} ${tx - 5},${ty + 3.2}`,
+      }));
+    }
     const mx = (lay.pos[e.from].x + NW + lay.pos[e.to].x) / 2;
     const t = el("text", { class: `elabel ${e.isVideo ? "video" : ""}${e.inferred ? " inferred" : ""}`, x: mx, y: info.labelY });
     t.textContent = e.inferred ? "推断" : typeLabel(e.type);

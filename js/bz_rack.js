@@ -36,6 +36,13 @@ export function beginProjectSwitch() { _switchDepth++; }
 export function endProjectSwitch() { _switchDepth = Math.max(0, _switchDepth - 1); }
 export function isProjectSwitching() { return _switchDepth > 0; }
 
+/* 拖入视频还原瞬时预览窗口：告知视频合并等节点跳过 3 秒空闲排队，立即还原画面。 */
+let _videoRestoreUntil = 0;
+export function markVideoRestoreWindow(ms = 8000) {
+  _videoRestoreUntil = Math.max(_videoRestoreUntil, Date.now() + Number(ms || 8000));
+}
+export function isVideoRestoreWindow() { return Date.now() < _videoRestoreUntil; }
+
 /** 真正的媒体架节点：带 rack_data widget（或已挂 gmr）的那个。
  *  文案台只是透传 H3_REFS，两样都没有 —— 不能拿它当媒体架。 */
 function isRackNode(n) {
@@ -223,11 +230,32 @@ export function castProject(node) {
   const p = c.properties && c.properties.gcast_project;
   if (!p || !Array.isArray(p.shots)) { console.warn("[联动] castProject 失败: 导演台 properties.gcast_project 为空或无 shots"); return null; }
   const cur = p.shots[p.idx];
-  if (!cur) return { name: p.name || "", shot: "", clip: "", index: p.idx,
+  const uid = String(p.uid || "");
+  if (!cur) return { name: p.name || "", uid, shot: "", clip: "", index: p.idx,
                      gen: p.gen || 0, cast: c };
   if (!cur.id) cur.id = Math.random().toString(36).slice(2, 9);
-  return { name: p.name || "", shot: cur.id, clip: cur.clip || "", index: p.idx,
+  return { name: p.name || "", uid, shot: cur.id, clip: cur.clip || "", index: p.idx,
            gen: p.gen || 0, cast: c };
+}
+
+/**
+ * 统一工程身份键（第一性原理：避免裸 clip_0001 跨工程撞车）。
+ * 优先用不可变 project_uid；老工程尚无 uid 时退回按工程名比对。
+ */
+export function projectKeyOf(proj) {
+  if (!proj || typeof proj !== "object") return "";
+  const uid = String(proj.uid || proj.project_uid || "").trim();
+  if (uid) return "uid:" + uid;
+  const name = String(proj.name || "").trim();
+  return name ? "name:" + name : "";
+}
+
+/** 判断两个工程身份键是否一致；任一方为空（老存档未打标）时返回 true 保持兼容。 */
+export function sameProjectKey(a, b) {
+  const sa = String(a || "").trim();
+  const sb = String(b || "").trim();
+  if (!sa || !sb) return true;
+  return sa === sb;
 }
 
 /* ---- 共享的「当前段」 ------------------------------------------------

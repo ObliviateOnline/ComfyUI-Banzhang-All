@@ -757,11 +757,21 @@ def _run_upscale(video, param, out_device=None):
         raise ValueError("请先将模型文件放入 latent_upscale_models 目录")
     mode = param["mode_code"]
     device = param.get("device", "cuda")
-    force_unload = param.get("force_unload", True)
-
     orig_dtype = video.dtype
     orig_device = video.device
     dev = _resolve_device(device)
+
+    force_unload = param.get("force_unload", "auto")
+    if force_unload == "auto":
+        # 优化 1：显存充裕（≥6GB 空闲）时留 ComfyUI 账本自然托管与多段热复用，吃紧时再立即卸载
+        if dev.type == "cuda":
+            try:
+                _free_u = comfy.model_management.get_free_memory(dev)
+                force_unload = (_free_u < 6 * 1024 ** 3)
+            except Exception:
+                force_unload = True
+        else:
+            force_unload = False
 
     # C1：加载 658MB 权重之前不把整条 latent 搬上显卡，只读形状。
     b, c, t, h_in, w_in = video.shape
@@ -856,8 +866,8 @@ def _run_upscale(video, param, out_device=None):
         finally:
             if force_unload:
                 _release_patcher(patcher)
-            if calc_dev.type == "cuda":
-                comfy.model_management.soft_empty_cache()
+                if calc_dev.type == "cuda":
+                    comfy.model_management.soft_empty_cache()
 
     if dev.type == "cuda":
         # 峰值 ≈ 权重 + 单块激活：整条输入 / 输出 latent 留在内存，峰值与片长解耦。
@@ -908,14 +918,14 @@ def _run_upscale(video, param, out_device=None):
         del s
         out.mul_(norm_std).add_(norm_mean)
     if force_unload:
-        # 用完即焚：从 ComfyUI 账本里摘掉 + 确保权重留在 CPU，不留在显存里跟扩散模型抢地方。
+        # 显存吃紧时立即从 ComfyUI 账本摘掉，避免跟扩散模型抢显存
         _release_patcher(patcher)
         print("[H3放大] ✅ 放大模型已移出显存（权重留在 CPU 缓存供复用）。")
-    # 不卸载时**故意留在账本里**：后面扩散模型要显存时，ComfyUI 会自己把它换出，
-    # 这正是包 ModelPatcher 换来的好处 —— 换之前它只是个谁也看不见的裸模块。
-    if dev.type == "cuda":
-        comfy.model_management.soft_empty_cache()
-        gc.collect()
+        if dev.type == "cuda":
+            comfy.model_management.soft_empty_cache()
+            gc.collect()
+    else:
+        print("[H3放大] ⚡ 显存充裕，放大模型交由 ComfyUI 账本热复用（显存紧张时自动换出）。")
 
     # 放大器移出显存之后才把成品搬回目标设备，避免「权重 + 整条输出」同时占卡；
     # 若调用方指定 out_device=cpu（如后续开启时间分块），则直接留在内存不再上卡。
@@ -1814,11 +1824,14 @@ def _sample_synchronized_euler(model, cond, full_nested, full_noise, seed, sampl
     disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
     original_extra = dict(getattr(sampler, "extra_options", {}) or {})
     original_inpaint = dict(getattr(sampler, "inpaint_options", {}) or {})
+    _is_dmad_sync = getattr(getattr(sampler, "sampler_function", None), "__name__", "") == "sample_dmad_renoise"
+    _dmad_s_noise = float(original_extra.get("s_noise", 1.0))
 
     @torch.no_grad()
     def synchronized_euler(model_k, x, step_sigmas, extra_args=None, callback=None, disable=None,
                            s_churn=0.0, s_tmin=0.0, s_tmax=float("inf"), s_noise=1.0, **_unused):
         extra_args = {} if extra_args is None else extra_args
+        _dmad_gen = None
         # denoise_mask=None 时 KSamplerX0Inpaint 不会访问 latent_image/noise，
         # 立即释放这两份由 outer_sample 搬上卡的整幅 FP32 显存。
         model_k.latent_image = None
@@ -1965,9 +1978,27 @@ def _sample_synchronized_euler(model, cond, full_nested, full_noise, seed, sampl
                 if callback is not None:
                     callback({"x": x, "i": step_idx, "sigma": step_sigmas[step_idx],
                               "sigma_hat": sigma_hat, "denoised": denoised})
-                d = to_d(x, sigma_hat, denoised)
-                x = x + d * (step_sigmas[step_idx + 1] - sigma_hat)
-                del denoised, d
+                if _is_dmad_sync:
+                    _sn = float(step_sigmas[step_idx + 1].item())
+                    if _sn <= 0.0:
+                        x = denoised
+                    else:
+                        if _dmad_gen is None:
+                            try:
+                                _dmad_gen = torch.Generator(device=denoised.device).manual_seed(int(seed) + 1337)
+                            except Exception:
+                                _dmad_gen = None
+                        if _dmad_gen is not None:
+                            _n_step = torch.randn(denoised.shape, dtype=denoised.dtype, device=denoised.device, generator=_dmad_gen)
+                        else:
+                            _n_step = torch.randn_like(denoised)
+                        x = (1.0 - _sn) * denoised + (_sn * _dmad_s_noise) * _n_step
+                        del _n_step
+                    del denoised
+                else:
+                    d = to_d(x, sigma_hat, denoised)
+                    x = x + d * (step_sigmas[step_idx + 1] - sigma_hat)
+                    del denoised, d
             return x
         finally:
             del video_denoised, audio_denoised
@@ -2128,7 +2159,8 @@ def _sample_spatial_tiled(chunk_v, chunk_a, cond, model, seed, sampler, sigmas,
     #    的跨设备报错）；两者同设备时保持原样，交给 ComfyUI 按需搬 —— 小显存卡靠
     #    「整条 latent 留在 cpu、只让当前这段上卡」省显存。
     need_dev = comfy.model_management.get_torch_device()
-    euler = getattr(getattr(sampler, "sampler_function", None), "__name__", "") == "sample_euler"
+    _sampler_fn_name = getattr(getattr(sampler, "sampler_function", None), "__name__", "")
+    euler = _sampler_fn_name in ("sample_euler", "sample_dmad_renoise")
     will_sync_euler = (n_tiles > 1 and euler and not has_hard_kf)
     dev_v, dev_a = chunk_v.device, chunk_a.device
     # 仅「逐步同步 Euler」或「音视频跨设备」时才在入口统一到 GPU；
@@ -2351,12 +2383,15 @@ def _sample_temporal_sync(video, audio, cond, model, seed, sampler, sigmas,
     disable_pbar = not comfy.utils.PROGRESS_BAR_ENABLED
     original_extra = dict(getattr(sampler, "extra_options", {}) or {})
     original_inpaint = dict(getattr(sampler, "inpaint_options", {}) or {})
+    _is_dmad_t_sync = getattr(getattr(sampler, "sampler_function", None), "__name__", "") == "sample_dmad_renoise"
+    _dmad_t_s_noise = float(original_extra.get("s_noise", 1.0))
     result_holder = [None, None]
 
     @torch.no_grad()
     def temporal_sync_euler(model_k, x, step_sigmas, extra_args=None, callback=None, disable=None,
                             s_churn=0.0, s_tmin=0.0, s_tmax=float("inf"), s_noise=1.0, **_unused):
         extra_args = {} if extra_args is None else extra_args
+        _dmad_t_gen = None
         # 立即释放哑占位挂在 KSamplerX0Inpaint 上的 GPU 引用
         model_k.latent_image = None
         model_k.noise = None
@@ -2509,21 +2544,41 @@ def _sample_temporal_sync(video, audio, cond, model, seed, sampler, sigmas,
                     except Exception:
                         pass
 
-                # 分片原地 Euler 更新：不再构造整条 pack_latents 的 denoised_cpu 和全长 d，
-                # CPU 内存峰值再降一半以上。
-                dt = float((step_sigmas_cpu[step_idx + 1] - sigma_hat_cpu).item())
-                inv_s = 1.0 / max(1e-8, float(sigma_hat_cpu.item()))
-                step_k = dt * inv_s
-                for t0 in range(0, T, 32):
-                    t1 = min(T, t0 + 32)
-                    xv_s = x_v[:, :, t0:t1].float()
-                    xv_s.add_(xv_s - v_den[:, :, t0:t1], alpha=step_k)
-                    x_v[:, :, t0:t1].copy_(xv_s.to(x_orig_dtype))
-                    del xv_s
-                xa_f = x_a.float()
-                xa_f.add_(xa_f - a_den, alpha=step_k)
-                x_a.copy_(xa_f.to(x_orig_dtype))
-                del xa_f
+                # 分片原地更新：同时支持 Euler 与 DMAD 重加噪（共享确定性噪声，零跨块接缝）
+                if _is_dmad_t_sync:
+                    _sn_t = float(step_sigmas_cpu[step_idx + 1].item())
+                    if _sn_t <= 0.0:
+                        for t0 in range(0, T, 32):
+                            t1 = min(T, t0 + 32)
+                            x_v[:, :, t0:t1].copy_(v_den[:, :, t0:t1].to(x_orig_dtype))
+                        x_a.copy_(a_den.to(x_orig_dtype))
+                    else:
+                        if _dmad_t_gen is None:
+                            _dmad_t_gen = torch.Generator(device=cpu).manual_seed(int(seed) + 1337)
+                        _keep = 1.0 - _sn_t
+                        _ns = _sn_t * _dmad_t_s_noise
+                        for t0 in range(0, T, 32):
+                            t1 = min(T, t0 + 32)
+                            _nv = torch.randn(v_den[:, :, t0:t1].shape, dtype=torch.float32, device=cpu, generator=_dmad_t_gen)
+                            x_v[:, :, t0:t1].copy_((_keep * v_den[:, :, t0:t1] + _ns * _nv).to(x_orig_dtype))
+                            del _nv
+                        _na = torch.randn(a_den.shape, dtype=torch.float32, device=cpu, generator=_dmad_t_gen)
+                        x_a.copy_((_keep * a_den + _ns * _na).to(x_orig_dtype))
+                        del _na
+                else:
+                    dt = float((step_sigmas_cpu[step_idx + 1] - sigma_hat_cpu).item())
+                    inv_s = 1.0 / max(1e-8, float(sigma_hat_cpu.item()))
+                    step_k = dt * inv_s
+                    for t0 in range(0, T, 32):
+                        t1 = min(T, t0 + 32)
+                        xv_s = x_v[:, :, t0:t1].float()
+                        xv_s.add_(xv_s - v_den[:, :, t0:t1], alpha=step_k)
+                        x_v[:, :, t0:t1].copy_(xv_s.to(x_orig_dtype))
+                        del xv_s
+                    xa_f = x_a.float()
+                    xa_f.add_(xa_f - a_den, alpha=step_k)
+                    x_a.copy_(xa_f.to(x_orig_dtype))
+                    del xa_f
 
             # 在 CPU 上完成 process_latent_out，结果写入闭包，哑占位留在返回路径
             prepared_model.latent_shapes = saved_shapes
@@ -2592,7 +2647,8 @@ def _sample_temporal_windows(video, audio, cond, model, seed, sampler, sigmas,
     # 分派：euler + 单空间块时走「整条共享轨迹」。下面这条逐段接力在段边界是硬切
     # （段 N 已收敛到成片、段 N+1 从同一去噪强度重新起噪），两条轨迹的中间态不同，
     # 拼接处就是画面突变 —— 锁定前若干帧只能对齐数值，对不齐中间态。
-    _is_euler = getattr(getattr(sampler, "sampler_function", None), "__name__", "") == "sample_euler"
+    _sampler_fn_name = getattr(getattr(sampler, "sampler_function", None), "__name__", "")
+    _is_euler = _sampler_fn_name in ("sample_euler", "sample_dmad_renoise")
     if len(windows) > 1 and _is_euler and n_tiles <= 1:
         return _sample_temporal_sync(video, audio, cond, model, seed, sampler, sigmas,
                                      noise_v, noise_a, windows, prev_mask=prev_mask)
@@ -2964,6 +3020,9 @@ class BanZhang_MMH3_Upscale:
     @classmethod
     def INPUT_TYPES(cls):
         from ..core.h3_temporal_core import list_temporal_models
+        _samplers = list(comfy.samplers.KSampler.SAMPLERS)
+        if "dmad_renoise" not in _samplers:
+            _samplers.append("dmad_renoise")
         return {
             "required": {
                 "模型": ("MODEL", {"tooltip": "用于重采样每个分块/瓦片的扩散模型。"}),
@@ -2975,7 +3034,7 @@ class BanZhang_MMH3_Upscale:
                 # 默认 euler：逐步同步分块路径只认 sample_euler（见 _sample_spatial_tiled
                 # 的判定）。其它采样器会退化成「逐块独立跑完整条 sigma 曲线」，
                 # 小瓦片下各块各自为政，容易出现分身小人 / 接缝。
-                "采样器": (list(comfy.samplers.KSampler.SAMPLERS) + ["dmad_renoise"], {"default": "euler"}),
+                "采样器": (_samplers, {"default": "euler"}),
                 "调度器": (_bz_sched.schedulers(), {"default": "simple"}),
                 "步数": ("INT", {"default": 1, "min": 1, "max": 10000, "step": 1}),
                 "去噪强度": ("FLOAT", {"default": 0.2, "min": 0.0, "max": 1.0, "step": 0.01}),
@@ -3142,6 +3201,9 @@ class BanZhang_MMH3_Upscale:
             out_dev = comfy.model_management.intermediate_device()
             latent_skip = {"samples": comfy.nested_tensor.NestedTensor(
                 (video.to(device=out_dev), audio.to(device=out_dev)))}
+            # Bug 1 修复：仅放大不去噪提前返回时同步透传 _bz_desmeared，防止三采重复去拖影
+            if desmeared_flag:
+                latent_skip["_bz_desmeared"] = True
             if prev_video_mask is not None:
                 pm_fit = _fit_prev_mask(prev_video_mask, video)
                 latent_skip["noise_mask"] = comfy.nested_tensor.NestedTensor(
@@ -3197,6 +3259,12 @@ class BanZhang_MMH3_Upscale:
         # 2. 分块规划：时间分块（外层，可选）与空间分块（内层，可选）彼此独立。
         #    两者都连时先切时间、每段内再切空间；只连一个就只切那一维。
         #    放大先用自身的时间感受野处理整条，再划分重绘窗口，避免在窗口边缘重复填充。
+        # Bug 3 修复：统一以实际 sigmas[0] 为有效去噪强度真相源，避免外接/自定义 Sigma 时误读界面残留去噪值
+        effective_denoise = (
+            float(sigmas[0].item())
+            if (sigmas is not None and sigmas.numel() > 0)
+            else float(去噪强度)
+        )
         temporal_windows = None
         if 时间分块参数 is not None:
             temporal_windows, _ov = _h3_temporal_windows(
@@ -3205,7 +3273,7 @@ class BanZhang_MMH3_Upscale:
             if len(temporal_windows) <= 1:
                 print("[H3时间] 全片短于一个时间块 —— 不切时间块，整条一次性采样")
                 temporal_windows = None
-        elif float(去噪强度) < 0.99:
+        elif effective_denoise < 0.99:
             # 未连时间分块参数时，自动检测整幅激活是否超显存，超限则优先切时间块（无画面接缝）
             temporal_windows = _auto_temporal_windows_for_vram(
                 T, H, W, comfy.model_management.get_torch_device())
@@ -3213,7 +3281,7 @@ class BanZhang_MMH3_Upscale:
         if temporal_windows:
             print(f"[H3时间] {len(temporal_windows)} 个时间块 × 每块 {chunk_t} latent 步"
                   f"（总 {T} 步）；块间靠上一段真实输出锁定接力")
-            if float(去噪强度) >= 0.99:
+            if effective_denoise >= 0.99:
                 print("[H3时间] ⚠ 去噪强度=1.00（一采 / 从零生成）时不建议用时间分块：\n"
                       "        每段的核心区都是从噪声重新生成，而块内时间相位都从片头算起，\n"
                       "        模型容易每段都生成相似的「开头运动」→ 画面按块循环（像 GIF 循环）。\n"
@@ -3262,7 +3330,7 @@ class BanZhang_MMH3_Upscale:
         # 自由生成；去噪强度越高（越接近从噪声重来），核心区越不受底图约束，分身越明显。
         # 真正能压住的是图像锚：接了首帧参考图（keyframe）后分块会按块裁切，每块只看到
         # 自己那一段画面（见 _sample_spatial_tiled 的 has_hard_kf 分支）。
-        if n_tiles > 1 and float(去噪强度) >= 0.99:
+        if n_tiles > 1 and effective_denoise >= 0.99:
             print("[H3空间] ⚠ 去噪强度=1.00（一采 / 从零生成）且已开启空间分块：\n"
                   "        每块只看得见自己那一条，却都面对完整的提示词 ——\n"
                   "        「一个人在说话」会被每块各生成一遍，出来就是好几个人在说话。\n"
@@ -3415,11 +3483,180 @@ class BanZhang_MMH3_Upscale:
         return (latent_out,)
 
 
+def _parse_custom_sigmas_str(raw_text):
+    """解析自定义 Sigma 文本（支持逗号/空格/分号/换行或 JSON 数组），返回 1D float32 Tensor。
+    空文本返回 None（交由自动调度）；单值 0 或仅放大返回空 Tensor 触发跳过重采样。"""
+    text = str(raw_text or "").strip()
+    if not text:
+        return None
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    tokens = [tok.strip() for tok in re.split(r"[\s,，;；、|/]+", text) if tok.strip()]
+    if not tokens:
+        return None
+    vals = []
+    for tok in tokens:
+        try:
+            v = float(tok)
+        except ValueError as exc:
+            raise ValueError(f"自定义 Sigmas 含无效数值：{tok}") from exc
+        if not math.isfinite(v):
+            raise ValueError(f"自定义 Sigmas 含非有限数值：{tok}")
+        vals.append(max(0.0, min(1.0, v)))
+    if len(vals) == 1 and vals[0] <= 0.0:
+        return torch.FloatTensor([])
+    if vals[-1] > 0.0:
+        vals.append(0.0)
+    if len(vals) < 2:
+        return torch.FloatTensor([])
+    for i in range(1, len(vals)):
+        if vals[i] >= vals[i - 1]:
+            raise ValueError(f"自定义 Sigmas 必须严格递减（第 {i} 项 {vals[i - 1]} -> {vals[i]}）")
+    return torch.tensor(vals, dtype=torch.float32)
+
+
+def _emit_h3up_status(unique_id, state, progress=0.0, message="", elapsed=0.0, vram_gb=None):
+    """轻量推送节点执行遥测给前端白瓷双栏控制台，推送失败静默跳过不影响采样。"""
+    if unique_id is None:
+        return
+    try:
+        from server import PromptServer
+        srv = getattr(PromptServer, "instance", None)
+        if srv is not None:
+            payload = {
+                "node": str(unique_id),
+                "state": str(state),
+                "progress": float(progress),
+                "message": str(message),
+                "elapsed": float(elapsed),
+            }
+            if vram_gb is not None:
+                payload["vram_gb"] = round(float(vram_gb), 2)
+            srv.send_sync("banzhang.h3up.status", payload)
+    except Exception:
+        pass
+
+
+class BanZhang_MMH3_UpscalePro:
+    """🎬 H3 终极放大 Pro（三合一一体化节点）：
+    将「自定义 Sigmas + 终极放大参数 + 终极放大主执行」融合为 4 进 1 出节点，
+    复用既有底层放大/时空分块引擎，旧节点完整保留以兼容历史工作流与模板。"""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        from ..core.h3_temporal_core import list_temporal_models
+        _samplers = list(comfy.samplers.KSampler.SAMPLERS)
+        if "dmad_renoise" not in _samplers:
+            _samplers.append("dmad_renoise")
+        return {
+            "required": {
+                "模型": ("MODEL", {"tooltip": "用于重采样每个分块/瓦片的扩散模型。"}),
+                "条件": ("CONDITIONING", {"tooltip": "用于生成该潜变量的 conditioning。"}),
+                "潜空间": ("LATENT", {"tooltip": "待增强的 MiniMax H3 AV 潜变量。"}),
+                "放大模型": (scan_models(), {"tooltip": "latent_upscale_models 目录下的 H3 放大模型。"}),
+                "放大倍数": ("FLOAT", {"default": 1.20, "min": 1.0, "max": 4.0, "step": 0.05}),
+                "去拖影": (["关闭", "智能去拖影（推荐）", "强力去拖影"], {"default": "关闭"}),
+                "去拖影模型": (list_temporal_models(),),
+                "Sigma模式": (["自定义序列", "自动调度"], {"default": "自定义序列"}),
+                "自定义Sigmas": ("STRING", {"default": "0.636, 0.318, 0.000"}),
+                "采样器": (_samplers, {"default": "dmad_renoise"}),
+                "调度器": (_bz_sched.schedulers(), {"default": "beta"}),
+                "步数": ("INT", {"default": 2, "min": 1, "max": 10000, "step": 1}),
+                "去噪强度": ("FLOAT", {"default": 0.50, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "随机种子": ("INT", {"default": 0, "min": 0, "max": 18446744073709551615,
+                                    "control_after_generate": True}),
+                "空间分块": ("BOOLEAN", {"default": True, "label_on": "开启", "label_off": "关闭"}),
+                "显存预设": (list(_VRAM_PRESETS.keys()), {"default": "12 GB"}),
+                "时间分块": ("BOOLEAN", {"default": True, "label_on": "开启", "label_off": "关闭"}),
+                "每块帧数": ("INT", {"default": 124, "min": 5, "max": 2000, "step": 17}),
+                "重叠帧数": ("INT", {"default": 22, "min": 5, "max": 1000, "step": 17}),
+                "音频重绘强度": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "潜空间锐化": ("FLOAT", {"default": 0.10, "min": 0.0, "max": 0.5, "step": 0.02}),
+            },
+            "optional": {
+                "🔗 顺序等待": ("*", {"tooltip": "可选：接前一阶段最后完成的节点，强制等它跑完再执行本节点。"}),
+            },
+            "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"},
+        }
+
+    RETURN_TYPES = ("LATENT",)
+    RETURN_NAMES = ("潜空间",)
+    FUNCTION = "run"
+    CATEGORY = "👨‍🏫班长/MiniMax H3"
+
+    @classmethod
+    def VALIDATE_INPUTS(cls, 放大模型=None, 去拖影模型=None):
+        return BanZhang_MMH3_UpscaleParams.VALIDATE_INPUTS(放大模型=放大模型, 去拖影模型=去拖影模型)
+
+    def run(self, 模型, 条件, 潜空间, 放大模型, 放大倍数=1.20, 去拖影="关闭", 去拖影模型="",
+            Sigma模式="自定义序列", 自定义Sigmas="0.636, 0.318, 0.000",
+            采样器="dmad_renoise", 调度器="beta", 步数=2, 去噪强度=0.50, 随机种子=0,
+            空间分块=True, 显存预设="12 GB", 时间分块=True, 每块帧数=124, 重叠帧数=22,
+            音频重绘强度=0.0, 潜空间锐化=0.10, prompt=None, unique_id=None, **kwargs):
+        import time as _time
+        _ = kwargs.get("🔗 顺序等待")
+        t0 = _time.perf_counter()
+
+        def _vram_now():
+            try:
+                dev = comfy.model_management.get_torch_device()
+                if getattr(dev, "type", "") == "cuda":
+                    return torch.cuda.memory_allocated(dev) / (1024 ** 3)
+            except Exception:
+                pass
+            return None
+
+        _emit_h3up_status(unique_id, "running", 0.15,
+                          f"准备 {float(放大倍数):.2f}× 放大与分块规划...", 0.0, _vram_now())
+        try:
+            params_builder = BanZhang_MMH3_UpscaleParams()
+            up_param, sp_param, tm_param = params_builder.build(
+                放大模型=放大模型,
+                放大倍数=放大倍数,
+                显存预设=显存预设,
+                每块帧数=每块帧数,
+                重叠帧数=重叠帧数,
+                去拖影=去拖影,
+                去拖影模型=去拖影模型,
+            )
+            eff_sigmas = _parse_custom_sigmas_str(自定义Sigmas) if Sigma模式 == "自定义序列" else None
+            _emit_h3up_status(unique_id, "running", 0.45,
+                              f"执行放大与 {采样器} 重绘...", _time.perf_counter() - t0, _vram_now())
+            runner = BanZhang_MMH3_Upscale()
+            res = runner.enhance(
+                潜空间=潜空间,
+                条件=条件,
+                模型=模型,
+                sigmas=eff_sigmas,
+                随机种子=随机种子,
+                采样器=采样器,
+                调度器=调度器,
+                步数=步数,
+                去噪强度=去噪强度,
+                放大参数=up_param,
+                空间分块参数=(sp_param if 空间分块 else None),
+                时间分块参数=(tm_param if 时间分块 else None),
+                音频重绘强度=音频重绘强度,
+                潜空间锐化=潜空间锐化,
+                prompt=prompt,
+                unique_id=unique_id,
+            )
+            _emit_h3up_status(unique_id, "success", 1.0,
+                              f"已完成 {float(放大倍数):.2f}× 终极放大", _time.perf_counter() - t0, _vram_now())
+            return res
+        except Exception as exc:
+            _emit_h3up_status(unique_id, "error", 0.25,
+                              f"运行失败：{exc}", _time.perf_counter() - t0, _vram_now())
+            raise
+
+
 NODE_CLASS_MAPPINGS = {
     "BanZhang_MMH3_UpscaleParams": BanZhang_MMH3_UpscaleParams,
     "BanZhang_MMH3_Upscale": BanZhang_MMH3_Upscale,
+    "BanZhang_MMH3_UpscalePro": BanZhang_MMH3_UpscalePro,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
     "BanZhang_MMH3_UpscaleParams": "🎬 H3 终极放大参数",
     "BanZhang_MMH3_Upscale": "🎬 H3 终极放大",
+    "BanZhang_MMH3_UpscalePro": "🎬 H3 终极放大 Pro",
 }

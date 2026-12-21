@@ -11,6 +11,10 @@ const resizeControls = {
         mode: "缩放方式", scaleMode: "按倍数放大",
         scale: "放大倍数", width: "输出宽度", height: "输出高度",
     },
+    BanZhang_RTX_MultiStagePipeline: {
+        mode: "缩放方式", scaleMode: "按倍数放大",
+        scale: "放大倍数", width: "输出宽度", height: "输出高度",
+    },
 };
 const labels = {
     images: "🖼️ 图像",

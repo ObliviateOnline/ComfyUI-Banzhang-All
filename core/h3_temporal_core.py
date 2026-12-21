@@ -23,7 +23,10 @@ import comfy.model_patcher
 import comfy.ops
 import comfy.samplers
 import comfy.utils
-from comfy.nested_tensor import NestedTensor
+try:
+    from comfy.nested_tensor import NestedTensor
+except ImportError:
+    NestedTensor = None
 
 LEGAL_STEP = 17  # H3 合法帧长满足 17k + 5（对应 5k + 2 个视频潜空间 token）
 AUDIO_LATENT_FPS = 40.0
@@ -327,14 +330,14 @@ def latent_norm_preserving_unsharp(video, strength=0.0):
 # ============================================================
 
 def _dmad_blend_renoise(denoised, noise, sigma_next, s_noise=1.0):
-    if getattr(denoised, "is_nested", False):
+    if NestedTensor is not None and getattr(denoised, "is_nested", False):
         return NestedTensor(tuple(_dmad_blend_renoise(d, n, sigma_next, s_noise) for d, n in zip(denoised.unbind(), noise.unbind())))
     s = float(sigma_next)
     return (1.0 - s) * denoised + (s * float(s_noise)) * noise
 
 
 def _dmad_randn_like(x, generator):
-    if getattr(x, "is_nested", False):
+    if NestedTensor is not None and getattr(x, "is_nested", False):
         return NestedTensor(tuple(_dmad_randn_like(t, generator) for t in x.unbind()))
     if generator is None:
         return torch.randn_like(x)
@@ -371,6 +374,27 @@ def sample_dmad_renoise(model, x, sigmas, extra_args=None, callback=None, disabl
 
 def build_dmad_renoise_sampler(s_noise=1.0):
     return comfy.samplers.KSAMPLER(sample_dmad_renoise, extra_options={"s_noise": float(s_noise)})
+
+
+def register_dmad_renoise_sampler():
+    """纯插件内运行时注册 dmad_renoise，不修改任何 ComfyUI 官方文件。
+
+    注册后，官方 KSampler / KSamplerSelect 与所有引用 KSampler.SAMPLERS 的节点
+    均可直接识别并调用 dmad_renoise；函数完全幂等，可安全重复调用。
+    """
+    from comfy.k_diffusion import sampling as k_diffusion_sampling
+
+    if getattr(k_diffusion_sampling, "sample_dmad_renoise", None) is not sample_dmad_renoise:
+        setattr(k_diffusion_sampling, "sample_dmad_renoise", sample_dmad_renoise)
+
+    for container in (
+        getattr(comfy.samplers, "KSAMPLER_NAMES", None),
+        getattr(comfy.samplers, "SAMPLER_NAMES", None),
+        getattr(getattr(comfy.samplers, "KSampler", None), "SAMPLERS", None),
+    ):
+        if isinstance(container, list) and "dmad_renoise" not in container:
+            container.append("dmad_renoise")
+    return True
 
 
 # ============================================================
@@ -515,7 +539,7 @@ def load_temporal_resizer(checkpoint_path):
     has_deghost = "deghost_bridge.in_proj.weight" in sd
     sample_t_k = 5
     for k, v in sd.items():
-        if k.startswith("in_blocks.") and k.endswith(".in_layers.2.weight") and v.ndim == 5:
+        if k.endswith(".dwconv.weight") and v.ndim == 5:
             sample_t_k = int(v.shape[2])
             break
     dtype = sd["conv_in.weight"].dtype
@@ -670,10 +694,23 @@ def run_temporal_dilate(video, holds, checkpoint_path):
     patcher = load_temporal_resizer(checkpoint_path)
     device = comfy.model_management.get_torch_device()
     comfy.model_management.load_models_gpu([patcher])
-    model = patcher.model
-    x = video.to(device=device, dtype=model.conv_in.weight.dtype)
-    out = model.forward_temporal(x, ratio=ratio, source_times=source_times, target_times=target_times)
-    return out.to(device=video.device, dtype=video.dtype).contiguous(), snapped, plan
+    try:
+        model = patcher.model
+        x = video.to(device=device, dtype=model.conv_in.weight.dtype)
+        with torch.inference_mode():
+            out = model.forward_temporal(x, ratio=ratio, source_times=source_times, target_times=target_times)
+        result = out.to(device=video.device, dtype=video.dtype).contiguous()
+    finally:
+        # 用完立即摘出显存账本并归位 CPU（权重留在内存缓存供复用），避免与后续主模型抢 DynamicVRAM
+        comfy.model_management.unload_model_and_clones(patcher, unload_additional_models=False)
+        if not patcher.is_dynamic():
+            patcher.model.to("cpu")
+        elif any((not getattr(p, "is_meta", False)) and p.device.type != "cpu"
+                 for p in patcher.model.parameters()):
+            patcher.model.to("cpu")
+        if device.type == "cuda":
+            comfy.model_management.soft_empty_cache()
+    return result, snapped, plan
 
 
 # ============================================================
@@ -868,7 +905,7 @@ def _run_dmad_crop_repair(model, conditioning, dilated_video, dilated_audio,
     sampler = build_dmad_renoise_sampler(s_noise=1.0)
 
     guider = comfy.samplers.CFGGuider(model)
-    guider.set_conds(crop_cond, None)
+    guider.set_conds(crop_cond or [], [])
     guider.set_cfg(1.0)
 
     inter_dev = comfy.model_management.intermediate_device()

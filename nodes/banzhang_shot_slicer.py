@@ -245,7 +245,7 @@ def _to_u8_numpy(frames: torch.Tensor) -> np.ndarray:
 
 
 class BanZhang_ShotSlicer:
-    CATEGORY = "🎬 班长视频/H3"
+    CATEGORY = "👨‍🏫班长/MiniMax H3"
     FUNCTION = "slice_shots"
     RETURN_TYPES = ("IMAGE", "AUDIO", "SHOT_MANIFEST", "INT", "STRING")
     RETURN_NAMES = ("🖼️ 当前段画面", "🎵 当前段音频", "📦 分镜清单", "🔢 总段数", "📋 分镜报告")
@@ -470,7 +470,7 @@ def _reentry_prefix(path, prompt, slicer_id, frame_shape, max_frames):
 
 
 class BanZhang_ShotMerger:
-    CATEGORY = "🎬 班长视频/H3"
+    CATEGORY = "👨‍🏫班长/MiniMax H3"
     FUNCTION = "merge_shots"
     RETURN_TYPES = ("IMAGE", "AUDIO", "STRING")
     RETURN_NAMES = ("🖼️ 合并画面", "🎵 完整音频", "📋 合并状态")

@@ -97,7 +97,7 @@ async def _asset_upload(request: web.Request) -> web.Response:
         if resolve == "auto":
             return web.json_response({"status": "conflict", "name": fname,
                                       "subfolder": sub})
-        if resolve == "new":
+        if resolve in ("new", "hash"):
             stem, ext = os.path.splitext(fname)
             new_name = f"{stem}.{incoming[:8]}{ext}"
             new_path = _resolve_inside(directory, new_name)

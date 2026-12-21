@@ -2959,11 +2959,13 @@ class BanZhang_H3MemoryOptimizerSimple:
         from ..selflift import h3_mem
         from .banzhang_sla_attention import apply_h3_accel_preset, SLA_PRESET_OFF, _SPARK_PRESETS
         from ..core import h3_prefetch_policy as prefetch
+        from ..core.banzhang_fast_terminate import attach_fast_interrupt
 
         if 显存档位 in _SIMPLE_MODES:
             from ..core import h3_auto_memory
             from .banzhang_sla_attention import select_attention
             out = 模型.clone()
+            attach_fast_interrupt(out)
             attached = h3_auto_memory.attach(out, 显存档位 == "显存优先", mode=显存档位,
                                              selector=select_attention)
             return (h3_memory_status.attach(out, unique_id, 显存档位, "自动" if attached else "沿用上游"),)
@@ -2971,6 +2973,7 @@ class BanZhang_H3MemoryOptimizerSimple:
         if 显存档位 in (_VRAM_SMART, _VRAM_SMALL):
             from ..core import h3_auto_memory
             out = 模型.clone()
+            attach_fast_interrupt(out)
             h3_auto_memory.attach(out, 显存档位 == _VRAM_SMALL)
             before_accel = out
             out = apply_h3_accel_preset(out, SLA加速档位)
@@ -2985,6 +2988,7 @@ class BanZhang_H3MemoryOptimizerSimple:
                  tier, ff, heads, "开" if grouped else "关",
                  f"{budget} MiB" if budget else "原生")
         out = h3_mem.apply(模型.clone(), ff, 4096, heads, grouped_proj=grouped)
+        attach_fast_interrupt(out)
         before_accel = out
         out = apply_h3_accel_preset(out, SLA加速档位)
         failed = (SLA加速档位 and SLA加速档位 != SLA_PRESET_OFF and out is before_accel)

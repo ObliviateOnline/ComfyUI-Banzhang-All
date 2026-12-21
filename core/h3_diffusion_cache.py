@@ -53,13 +53,11 @@ def _pause_malloc_graph():
     try:
         import comfy.model_prefetch as _mp
         ctx = getattr(_mp, "pause_malloc_graph", None)
-        if callable(ctx):
-            with ctx():
-                yield
-            return
-    except Exception:
-        pass
-    yield
+    except ImportError:
+        ctx = None
+    # 不拦截 with 内部的异常，否则内存不足会被二次 yield 的异常覆盖。
+    with ctx() if callable(ctx) else contextlib.nullcontext():
+        yield
 
 
 class H3DiffusionCache:
@@ -106,17 +104,92 @@ class H3DiffusionCache:
         self.temporal_guard = bool(cfg["temporal_guard"])
         self.max_patch_l1 = float(cfg.get("max_patch_l1", 0.0))
         self.enabled = True
+        self.memory_guard = None
         self.reset()
 
     def reset(self):
         self.windows = {}
         self.run_count = 0
         self.skip_count = 0
+        self.pressure_count = 0
+
+    def _admit(self, key, size, *, after=False):
+        if self.memory_guard is None:
+            return True
+        ram = self.memory_guard()
+        # 本次输入和残差各一份，另留分片计算临时空间。宿主可能在前向中新增锁页。
+        need = size * (1 if after else 2) + 64 * 1024**2
+        if need > ram.spare * 1024**2 or 2 * size > ram.total * 1024**2 // 8:
+            self.windows.clear()
+            self.pressure_count += 1
+            if self.pressure_count == 1:
+                log.info("智能显存：系统内存余量不足，释放步间缓存，保留完整计算。")
+            return False
+        if not after:
+            # 按实际张量字节限制多窗口总量，优先淘汰最久未访问的窗口。
+            remaining = ram.total * 1024**2 // 8 - 2 * size
+            for k in reversed(tuple(self.windows)):
+                if k == key:
+                    continue
+                st = self.windows[k]
+                cost = sum(x.numel() * x.element_size() for x in (st["prev_in"], st["prev_res"])
+                           if x is not None)
+                if cost > remaining:
+                    del self.windows[k]
+                else:
+                    remaining -= cost
+        return True
+
+    def _optional_cpu(self, fn, *args):
+        """预算检查后别的程序仍可能抢占内存。仅在缓存自身的 CPU 分配失败时退让。"""
+        try:
+            return fn(*args)
+        except (MemoryError, RuntimeError) as exc:
+            if self.memory_guard is None:
+                raise
+            msg = str(exc).lower()
+            if not isinstance(exc, MemoryError) and not (
+                    "defaultcpuallocator" in msg and ("allocat" in msg or "memory" in msg)):
+                raise
+            self.windows.clear()
+            self.pressure_count += 1
+            log.warning("智能显存：步间缓存临时内存不足，已放弃本次缓存。")
+            return None
 
     @staticmethod
     def _pack_ranges(h, ranges):
-        parts = [h[s:e] for s, e in ranges] if ranges else [h]
-        return torch.cat(parts, dim=0).detach().cpu() if len(parts) > 1 else parts[0].detach().cpu()
+        # 直接拷入最终 CPU 缓冲，避免在 GPU 上再拼出整条音视频序列。
+        ranges = ranges or ((0, h.shape[0]),)
+        out = torch.empty((sum(e-s for s, e in ranges), *h.shape[1:]), dtype=h.dtype, device="cpu")
+        off = 0
+        for s, e in ranges:
+            out[off:off+e-s].copy_(h[s:e].detach())
+            off += e-s
+        return out
+
+    @staticmethod
+    def _slices(x):
+        # 单个 FP32 工作张量约 8 MiB，避免长视频上同时展开多份整段 FP32。
+        step = max(1, 8 * 1024**2 // (x.shape[-1] * 4))
+        for start in range(0, x.shape[0], step):
+            yield slice(start, start + step)
+
+    @classmethod
+    def _errors(cls, cur, prev):
+        diff = torch.empty(cur.shape[0], dtype=torch.float32, device="cpu")
+        ref = torch.empty_like(diff)
+        for part in cls._slices(cur):
+            prev_f = prev[part].float()
+            diff[part] = (cur[part].float() - prev_f).abs_().mean(dim=-1)
+            ref[part] = prev_f.abs().mean(dim=-1)
+        return diff, ref
+
+    @classmethod
+    def _residual(cls, out, ranges, cur_in):
+        cur_out = cls._pack_ranges(out, ranges)
+        for part in cls._slices(cur_out):
+            cur_out[part].copy_(cur_out[part].float() - cur_in[part].float())
+        return cur_out
 
     @staticmethod
     def _video_span(layout):
@@ -135,7 +208,7 @@ class H3DiffusionCache:
         return None
 
     def _get_state(self, key):
-        st = self.windows.get(key)
+        st = self.windows.pop(key, None)
         if st is None:
             st = {
                 "prev_in": None,
@@ -146,7 +219,7 @@ class H3DiffusionCache:
                 "last_sigma": None,
                 "layout_sig": None,
             }
-            self.windows[key] = st
+        self.windows[key] = st
         return st
 
     def run_blocks(self, dm, run_core, h, t_emb, mod_segments, layout, transformer_options):
@@ -158,7 +231,12 @@ class H3DiffusionCache:
         sigma = float(ts.flatten()[0].item()) if torch.is_tensor(ts) else (float(ts) if ts is not None else 1.0)
         shift_v = float(transformer_options.get("minimax_h3_sigma_shift_video", getattr(dm, "sigma_shift_video", 12.0)))
         t_base = sigma / max(1e-6, shift_v + sigma * (1.0 - shift_v))
-        st = self._get_state(self._window_key(transformer_options))
+        key = self._window_key(transformer_options)
+        size = sum(e - s for s, e in target_ranges) * h.shape[1] * h.element_size()
+        if not self._admit(key, size):
+            self.run_count += 1
+            return run_core(dm, h, t_emb, mod_segments, layout, transformer_options)
+        st = self._get_state(key)
         layout_sig = (tuple(h.shape), h.dtype, target_ranges)
         if st["layout_sig"] != layout_sig or (st["last_sigma"] is not None and sigma > st["last_sigma"] + 1e-4):
             st.update(
@@ -173,7 +251,11 @@ class H3DiffusionCache:
         st["last_sigma"] = sigma
 
         with _pause_malloc_graph():
-            cur_in = self._pack_ranges(h, target_ranges)
+            cur_in = self._optional_cpu(self._pack_ranges, h, target_ranges)
+        if cur_in is None:
+            st.clear()
+            self.run_count += 1
+            return run_core(dm, h, t_emb, mod_segments, layout, transformer_options)
 
         in_phase = self.detail_protection <= t_base <= self.composition_cutoff
         can_skip = False
@@ -185,9 +267,14 @@ class H3DiffusionCache:
             and st["consec"] < self.max_consecutive
         ):
             noise_delta = abs((st["cached_sigma"] if st["cached_sigma"] is not None else t_base) - t_base)
-            cur_f = cur_in.float()
-            prev_f = st["prev_in"].float()
-            rel_l1 = float((cur_f - prev_f).abs().mean().item() / (prev_f.abs().mean().item() + 1e-6))
+            errors = self._optional_cpu(self._errors, cur_in, st["prev_in"])
+            if errors is None:
+                st.clear()
+                del cur_in
+                self.run_count += 1
+                return run_core(dm, h, t_emb, mod_segments, layout, transformer_options)
+            diff, ref = errors
+            rel_l1 = float(diff.mean().item() / (ref.mean().item() + 1e-6))
             eff_l1 = rel_l1
             patch_rel = 0.0
             if self.temporal_guard:
@@ -196,18 +283,16 @@ class H3DiffusionCache:
                 latent_t = int(sig[1]) if len(sig) > 1 else 0
                 if vspan is not None and latent_t > 1 and (vspan[1] - vspan[0]) % latent_t == 0:
                     rpf = (vspan[1] - vspan[0]) // latent_t
-                    cv = cur_f[vspan[0]:vspan[1]].view(latent_t, rpf, -1)
-                    pv = prev_f[vspan[0]:vspan[1]].view(latent_t, rpf, -1)
-                    t_rel = float(
-                        ((cv - pv).abs().mean(dim=(1, 2)) / pv.abs().mean(dim=(1, 2)).clamp(min=1e-6)).max().item()
-                    )
+                    cv = diff[vspan[0]:vspan[1]].view(latent_t, rpf)
+                    pv = ref[vspan[0]:vspan[1]].view(latent_t, rpf)
+                    t_rel = float((cv.mean(1) / pv.mean(1).clamp(min=1e-6)).max().item())
                     eff_l1 = max(eff_l1, t_rel)
                     if self.max_patch_l1 > 0.0 and len(sig) >= 4:
                         hp = (int(sig[2]) + 1) // 2
                         wp = (int(sig[3]) + 1) // 2
                         if hp * wp == rpf and hp >= 3 and wp >= 3:
-                            tok_diff = (cv - pv).abs().mean(dim=-1).view(latent_t, 1, hp, wp)
-                            tok_ref = pv.abs().mean(dim=-1).view(latent_t, 1, hp, wp)
+                            tok_diff = cv.view(latent_t, 1, hp, wp)
+                            tok_ref = pv.view(latent_t, 1, hp, wp)
                             p_diff = F.avg_pool2d(tok_diff, kernel_size=3, stride=1)
                             p_ref = F.avg_pool2d(tok_ref, kernel_size=3, stride=1).clamp(min=1e-6)
                             patch_rel = float((p_diff / p_ref).max().item())
@@ -233,11 +318,17 @@ class H3DiffusionCache:
                 off += ln
             return out
 
+        # 已确定本步不跳，旧残差无需在完整前向期间继续占用内存。
+        st["prev_in"] = st["prev_res"] = None
         out = run_core(dm, h, t_emb, mod_segments, layout, transformer_options)
         self.run_count += 1
+        if not self._admit(key, size, after=True):
+            return out
         with _pause_malloc_graph():
-            cur_out = self._pack_ranges(out, target_ranges)
-            st["prev_res"] = (cur_out.float() - cur_in.float()).to(cur_out.dtype)
+            cur_out = self._optional_cpu(self._residual, out, target_ranges, cur_in)
+            if cur_out is None:
+                return out
+            st["prev_res"] = cur_out
             st["prev_in"] = cur_in
             st["cached_sigma"] = t_base
             st["accum_l1"] = 0.0

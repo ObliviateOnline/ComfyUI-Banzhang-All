@@ -198,7 +198,10 @@ def chain_dir(name):
     return store.chain_dir(name)
 
 
-def unique_chain_name(base):
+_UNIQUE_NAME_LOCK = threading.Lock()
+
+
+def unique_chain_name(base, reserve=False):
     """给一个还没被占用的片名：base 没目录就用它，否则 base 2 / base 3 ……
     「新建整片」自动命名用，避免重名把新片写进旧片档案。
 
@@ -206,6 +209,9 @@ def unique_chain_name(base):
     名字」—— 改过名的工程会把旧目录留给新名字，于是**旧片名虽然从索引里抹掉
     了，按老规则拼出来却仍指向那个已被占用的目录**（方案 G，20261020）。此时
     用旧片名开新片照样会写进别人的档案，所以必须判成"已占用"并跳号。
+
+    reserve=True（新建工程用）：在同一把锁下立即建目录 + 初始化空 project.db +
+    签发不可变 project_uid，杜绝多标签页先后/并发点「新建工程」拿到同一个工程名。
     """
     base = (base or "未命名整片").strip() or "未命名整片"
 
@@ -214,12 +220,20 @@ def unique_chain_name(base):
         # 硬拼会拼出一个不存在的目录 → 判成"没被占用" → 新片写进旧片档案。
         return os.path.exists(chain_dir(cand))
 
-    if not taken(base):
-        return base
-    i = 2
-    while taken("%s %d" % (base, i)):
-        i += 1
-    return "%s %d" % (base, i)
+    with _UNIQUE_NAME_LOCK:
+        if not taken(base):
+            cand = base
+        else:
+            i = 2
+            while taken("%s %d" % (base, i)):
+                i += 1
+            cand = "%s %d" % (base, i)
+        if reserve:
+            d = chain_dir(cand)
+            os.makedirs(d, exist_ok=True)
+            store.ensure_db(d)
+            store.ensure_project_uid(d)
+        return cand
 
 
 def _last_path():
@@ -4941,14 +4955,36 @@ def copy_chain(name, new_name, snapshot=None):
         return {"copied": False, "code": "exists",
                 "reason": "已经有一条片子叫「%s」了，换一个名字" % dst_name}
 
+    _LINKABLE_EXTS = (
+        ".mp4", ".mov", ".m4v", ".mkv", ".webm",
+        ".wav", ".flac", ".ogg", ".mp3",
+        ".cont", ".safetensors", ".pt",
+        ".png", ".jpg", ".jpeg", ".webp",
+    )
+
+    def _fast_copy_or_link(src_file, dst_file):
+        """只读大文件（成片/潜空间/音频/缩略图）优先 NTFS 硬链接，跨盘或失败回退 copy2。
+        可变文件（.json/.db/.txt 等）一律独立 copy2，保证副本与原工程物理隔离。"""
+        ext = os.path.splitext(src_file)[1].lower()
+        if ext in _LINKABLE_EXTS:
+            try:
+                os.link(src_file, dst_file)
+                return dst_file
+            except OSError:
+                pass
+        return shutil.copy2(src_file, dst_file)
+
     try:
-        # 除库文件外一律照拷（含子目录）：段落 json、各版本 mp4、cont、波形全在里面。
+        # 除库文件外一律照拷（含子目录）：大只读产物走硬链接秒拷，其余走 copy2。
         if source_exists:
             shutil.copytree(src, dst,
-                            ignore=shutil.ignore_patterns("project.db*", "_preview.*"))
+                            ignore=shutil.ignore_patterns("project.db*", "_preview.*"),
+                            copy_function=_fast_copy_or_link)
             store.copy_db(src, dst)
         else:
             os.makedirs(dst)
+        if store.has_db(dst):
+            store.ensure_project_uid(dst, force_new=True)
         if snapshot:
             _restore_video_segment(dst_name, snapshot)
     except Exception as e:
@@ -5596,7 +5632,15 @@ try:
             body = await request.json()
         except Exception:
             body = {}
-        return _json({"name": await _io(unique_chain_name, body.get("base"))})
+        reserve = bool(body.get("reserve"))
+        name = await _io(unique_chain_name, body.get("base"), reserve)
+        uid = ""
+        if reserve:
+            try:
+                uid = await _io(store.ensure_project_uid, chain_dir(name))
+            except Exception:
+                uid = ""
+        return _json({"name": name, "project_uid": uid})
 
     @PromptServer.instance.routes.get("/cglide/chain/clip")
     async def _route_clip(request):

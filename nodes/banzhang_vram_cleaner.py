@@ -9,7 +9,10 @@ import sys
 import time
 
 from ..core.banzhang_sysinfo import get_gpu_info
-from ..core.banzhang_fast_terminate import _check_interrupt, _safe_force_clear_vram, get_vram_breakdown, aimdo_enabled
+from ..core.banzhang_fast_terminate import (
+    _check_interrupt, _safe_force_clear_vram, get_vram_breakdown, aimdo_enabled,
+    attach_fast_interrupt, _patch_h3_block_interrupt,
+)
 
 # --------------------------------------------------------------------------------
 #  👨‍🏫 显存与系统节点
@@ -902,50 +905,19 @@ class BanZhang_VRAM_Guard_Node:
     DESCRIPTION = """放在采样器（KSampler）之前：让模型管理器尽量留出指定显存，同时加快点停止的响应。沿用更高的已有预算；设 0 可还原预算，仅保留快速中断。"""
 
     def _apply_intrinsic_guard(self, input_data):
-        """中断守护：入口检测 + 标准 UNet 的 block 级 patch。
+        """中断守护：入口检测 + 标准 UNet / H3 的块级 patch（与多 LoRA/H3 显存优化共用幂等实现）。
 
         返回 (透传后的对象, 中断能力描述)。描述必须如实反映实际挂上了什么，
         否则日志会报告「已挂上」但实际没生效。
         """
-        try:
-            _check_interrupt()
-        except Exception:
-            _safe_force_clear_vram()
-            raise
-
-        is_model = (
-            input_data is not None
-            and hasattr(input_data, "get_model_object")
-            and hasattr(input_data, "add_object_patch")
-        )
-        if not is_model:
+        patched_model, kind = attach_fast_interrupt(input_data, clone=True, check_entry=True)
+        if kind == "not_model":
             hint = ("未接模型，本次不启用" if input_data is None
                     else "输入不是模型，本次不启用")
             return input_data, hint
 
-        patched_model = input_data.clone()
-
-        def _block_input_patch(h, _transformer_options):
-            try:
-                _check_interrupt()
-            except Exception:
-                _safe_force_clear_vram()
-                raise
-            return h
-
-        block_patched = False
-        h3_patched = False
-        try:
-            # 只有标准 UNet（openaimodel）会真正读取 input_block_patch，
-            # 用 input_blocks 属性精确判定，避免给 FLUX/H3 挂永不触发的 patch。
-            if hasattr(patched_model.model, "input_blocks"):
-                patched_model.set_model_input_block_patch(_block_input_patch)
-                block_patched = True
-            else:
-                h3_patched = BanZhang_VRAM_Guard_Node._patch_h3_block_interrupt(patched_model)
-        except Exception:
-            block_patched = False
-            h3_patched = False
+        block_patched = (kind == "unet")
+        h3_patched = (kind == "h3")
 
         if not BanZhang_VRAM_Guard_Node._patch_notified:
             if block_patched:
@@ -965,39 +937,8 @@ class BanZhang_VRAM_Guard_Node:
 
     @staticmethod
     def _patch_h3_block_interrupt(patched_model):
-        """H3 块级中断：走原生 patches_replace 的 double_block 通道。
-
-        不占 blocks.*.forward 的 object patch 键，与显存优化/SLA 的块补丁分层共存；
-        该键已有替换者（其它补丁）时链在它外面，不覆盖。
-        已知限制：CUDA Graph 回放段不执行 Python 钩子，那些段靠入口检测兜底。
-        """
-        try:
-            dm = patched_model.get_model_object("diffusion_model")
-        except Exception:
-            return False
-        if "minimax" not in type(dm).__module__ or not getattr(dm, "blocks", None):
-            return False
-        existing = (patched_model.model_options.get("transformer_options", {})
-                    .get("patches_replace", {}).get("dit", {}))
-
-        def _make_wrap(inner):
-            def _guard_block(args, extra):
-                try:
-                    _check_interrupt()
-                except Exception:
-                    _safe_force_clear_vram()
-                    raise
-                return inner(args, extra) if inner is not None else extra["original_block"](args)
-            # 标记纯中断检测壳（未替换注意力），避免被下游 H3 智能加速误判为外部注意力补丁。
-            _guard_block._bz_interrupt_only = (
-                inner is None or bool(getattr(inner, "_bz_interrupt_only", False))
-            )
-            return _guard_block
-
-        for i in range(len(dm.blocks)):
-            patched_model.set_model_patch_replace(
-                _make_wrap(existing.get(("double_block", i))), "dit", "double_block", i)
-        return True
+        """保留静态方法签名以兼容外部调用，内部复用 core.banzhang_fast_terminate 实现。"""
+        return _patch_h3_block_interrupt(patched_model)
 
     def execute_guard(self, 预留容量_GB, **kwargs):
         input_data = kwargs.get("🔣 任意输入", None)

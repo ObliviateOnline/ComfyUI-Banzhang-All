@@ -1,6 +1,9 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import { emitCastChange } from "./bz_rack.js";
+import { emitCastChange, beginProjectSwitch, endProjectSwitch } from "./bz_rack.js";
+import { projectStore } from "./bz_project_store.js";
+import { clearProjectCache } from "./bz_project_sync.js";
+import { invalidateSeg } from "./bz_seg.js";
 import { blankState } from "./csglide_cast_core.js";
 import { el } from "./csglide_ui_kit.js";
 
@@ -186,49 +189,67 @@ export function installConflict(ui) {
     /* 拿一个**不冲突**的默认片名 —— 段要登记进档案才上轴，重名会把新片写进
        旧片档案（20261107「新建后画面还是上一个工程的词」就是这么来的）。
        名字**只能由后端发号**：要不到就**不建工程**，绝不本地编名兜底。 */
-    let name = "";
-    /* 60s 才放弃：本地后端在渲染高峰会排队，6s 会把正常请求判成失败；
-       但也不能无限等，否则「新建工程」点了永远没反馈。超时同样按失败停。 */
+    /* 全程持有切工程写守卫：在拿到唯一新名、清空旧状态并登记新首段之前，
+       物理禁止媒体架/文案台/参照图替换把旧状态防抖写回新工程名下。 */
+    beginProjectSwitch();
     try {
-      const _uc = new AbortController();
-      const _ut = setTimeout(() => _uc.abort(), 60000);
-      try {
-        const res = await api.fetchApi("/cglide/chain/unique_name", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ base: "未命名工程" }),
-          signal: _uc.signal,
-        });
-        const d = await res.json().catch(() => ({}));
-        if (res.ok && d.name) name = String(d.name);
-      } finally {
-        clearTimeout(_ut);
+      if (oldName) {
+        try { await projectStore.flushWrites(oldName); } catch (_) {}
+        try { invalidateSeg(oldName); } catch (_) {}
       }
-    } catch (_) { /* 失败即停，下面统一报错 */ }
-    if (!name) {
-      ui.lanesFlash("没能向后台要到工程名（后台可能正在渲染）。工程没有创建，请稍后重试。");
-      return;
+      try { clearProjectCache(); } catch (_) {}
+      let name = "";
+      let uid = "";
+      /* 60s 才放弃：本地后端在渲染高峰会排队，6s 会把正常请求判成失败；
+         但也不能无限等，否则「新建工程」点了永远没反馈。超时同样按失败停。 */
+      try {
+        const _uc = new AbortController();
+        const _ut = setTimeout(() => _uc.abort(), 60000);
+        try {
+          const res = await api.fetchApi("/cglide/chain/unique_name", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ base: "未命名工程", reserve: true }),
+            signal: _uc.signal,
+          });
+          const d = await res.json().catch(() => ({}));
+          if (res.ok && d.name) {
+            name = String(d.name);
+            uid = String(d.project_uid || "");
+          }
+        } finally {
+          clearTimeout(_ut);
+        }
+      } catch (_) { /* 失败即停，下面统一报错 */ }
+      if (!name) {
+        ui.lanesFlash("没能向后台要到工程名（后台可能正在渲染）。工程没有创建，请稍后重试。");
+        return;
+      }
+      /* 全新工程：**代际 gen +1** —— 文案台 / 媒体架 / 参照图替换收到新工程事件
+         会把各自的提示词 / 素材 / 尾帧彻底清空，并绑定新工程 uid。
+         重置后立刻补一个空白第一段，时间轴永远保底一段（用户定的逻辑）。 */
+      const gen = (p.gen || 0) + 1;
+      ui.node.properties.gcast_project = { name, uid, shots: [], idx: -1, gen };
+      /* 通知 ComfyUI 当前工作流已变更，确保切工作流标签页时记住新工程名。 */
+      try { app.graph?.change?.(); } catch (_) {}
+      /* 面板所有参数归位到空白默认（档位 / 锚点 / 钉帧 / 时长 / 画布 / 参考） */
+      ui.st = blankState();
+      ui.commit();
+      ui.render();
+      paintSegTools();
+      /* 时间轴归零、清掉旧片缓存（含音频轴与分镜轨）；第一段登记完 registerShot 会
+         自己 refresh，这里不重复 refresh。 */
+      try { if (ui.monitor) ui.monitor.reset(); } catch { /* 已销毁 */ }
+      /* 新代际即时广播：媒体架 / 文案台 / 参照图替换立刻清空，不再等 1~3 秒轮询（20261012）。 */
+      try { emitCastChange({ name, uid, gen, clip: "", reason: "project" }); } catch (_) {}
+      /* 自动建一个空白第一段：不继承班底 / 素材 / 提示词 */
+      if (!(await ui.restoreDefaultShot())) return;
+      ui.lanesFlash(n
+        ? `已新建「${name}」—— 旧工程「${oldName || "当前工程"}」的 ${n} 段已关闭（不可恢复）`
+        : `已新建「${name}」`);
+    } finally {
+      endProjectSwitch();
     }
-    /* 全新工程：**代际 gen +1** —— 文案台 / 媒体架轮询到新代际会把各自的
-       提示词 / 素材彻底清空（用户报的「新建后联动节点还是旧内容」）。
-       重置后立刻补一个空白第一段，时间轴永远保底一段（用户定的逻辑）。 */
-    const gen = (p.gen || 0) + 1;
-    ui.node.properties.gcast_project = { name, shots: [], idx: -1, gen };
-    /* 面板所有参数归位到空白默认（档位 / 锚点 / 钉帧 / 时长 / 画布 / 参考） */
-    ui.st = blankState();
-    ui.commit();
-    ui.render();
-    paintSegTools();
-    /* 时间轴归零、清掉旧片缓存（含音频轴）；第一段登记完 registerShot 会
-       自己 refresh，这里不重复 refresh。 */
-    try { if (ui.monitor) ui.monitor.reset(); } catch { /* 已销毁 */ }
-    /* 新代际即时广播：媒体架 / 文案台立刻清空，不再等 1~3 秒轮询（20261012）。 */
-    try { emitCastChange({ name, gen, clip: "", reason: "project" }); } catch (_) {}
-    /* 自动建一个空白第一段：不继承班底 / 素材 / 提示词 */
-    if (!(await ui.restoreDefaultShot())) return;
-    ui.lanesFlash(n
-      ? `已新建「${name}」—— 旧工程「${oldName || "当前工程"}」的 ${n} 段已关闭（不可恢复）`
-      : `已新建「${name}」`);
   }
 
   /** 拖进来的视频 → 按它当时的现场开一个独立新工程。
@@ -242,6 +263,17 @@ export function installConflict(ui) {
       点开能播、能续、能重抽，旧工程一个字节都没动。
       源片没有档案（别的机器 / 已删）时退回老行为：只登记第 1 段，轴不空着。 */
   async function restoreVideoAsNewProject(fileName, snapshot) {
+    /* 全程持有切工程写守卫：在拿到唯一新名、完成档案复制并改名落稳之前，
+       禁止文案台/媒体架向原工程名写入任何数据（物理消除同名覆盖窗口）。 */
+    beginProjectSwitch();
+    try {
+      return await _restoreVideoAsNewProjectInner(fileName, snapshot);
+    } finally {
+      endProjectSwitch();
+    }
+  }
+
+  async function _restoreVideoAsNewProjectInner(fileName, snapshot) {
     const p = ui.proj();
     ui.node._bzVideoSnap = true;
     const oldName = (p && p.name) || "未命名工程";

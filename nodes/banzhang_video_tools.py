@@ -294,6 +294,23 @@ if HAS_SERVER:
         print(f"[Banzhang] 调色导出 → {结果.get('path', '')} | {结果.get('msg', '')}".strip())
         return web.json_response(结果)
 
+    @PromptServer.instance.routes.get("/banzhang_api/grade_luts")
+    async def 读取调色LUT列表接口(request):
+        return web.json_response({"luts": _list_lut_files()})
+
+    @PromptServer.instance.routes.get("/banzhang_api/grade_lut_file")
+    async def 读取调色LUT内容接口(request):
+        name = request.rel_url.query.get("name", "")
+        path = _resolve_lut_path(name)
+        if not path:
+            return web.Response(status=404, text="LUT not found")
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                data = f.read()
+            return web.Response(status=200, text=data, content_type="text/plain")
+        except Exception as e:
+            return web.Response(status=500, text=str(e))
+
 
     # ==========================================
     # 工作流元数据嵌入（拖入 ComfyUI 画布可还原工作流）
@@ -499,178 +516,19 @@ def _has_nvenc(codec="h264_nvenc"):
     return ok
 
 
-# 调色参数的键名与默认值：调色台「应用并导出」走 bake 接口，节点上已无这些控件，
-# 仅供接口解析与烘焙成片报告使用（改名会同时影响前端面板的提交字段，勿单侧修改）
-TUNE_DEFAULTS = {
-    "🎨 饱和度": 1.0,
-    "✨ 泛光强度": 0.0, "✨ 泛光起点": 0.75, "✨ 泛光范围": 4.0,
-    "🌫️ 柔雾强度": 0.0, "🌫️ 柔焦范围": 4.0, "🌫️ 灰雾浓度": 0.30,
-    "🔥 暖晕强度": 0.0, "🔥 暖晕起点": 0.70, "🔥 暖晕范围": 5.0,
-}
-
-
-def _read_tune(kwargs):
-    """从 kwargs 读全部调色参数：旧工作流缺控件时取默认值，缺一个也不报错"""
-    tune = {}
-    for name, d in TUNE_DEFAULTS.items():
-        try:
-            v = float(kwargs.get(name, d))
-        except Exception:
-            v = d
-        if not (v == v):      # NaN
-            v = d
-        tune[name] = v
-    tune["🎨 饱和度"] = min(2.0, max(0.0, tune["🎨 饱和度"]))
-    tune["✨ 泛光强度"] = min(1.0, max(0.0, tune["✨ 泛光强度"]))
-    tune["✨ 泛光起点"] = min(0.95, max(0.0, tune["✨ 泛光起点"]))
-    tune["✨ 泛光范围"] = min(10.0, max(1.0, tune["✨ 泛光范围"]))
-    tune["🌫️ 柔雾强度"] = min(1.0, max(0.0, tune["🌫️ 柔雾强度"]))
-    tune["🌫️ 柔焦范围"] = min(10.0, max(1.0, tune["🌫️ 柔焦范围"]))
-    tune["🌫️ 灰雾浓度"] = min(1.0, max(0.0, tune["🌫️ 灰雾浓度"]))
-    tune["🔥 暖晕强度"] = min(1.0, max(0.0, tune["🔥 暖晕强度"]))
-    tune["🔥 暖晕起点"] = min(0.95, max(0.0, tune["🔥 暖晕起点"]))
-    tune["🔥 暖晕范围"] = min(10.0, max(1.0, tune["🔥 暖晕范围"]))
-    return tune
-
-
-def _tune_text(tune):
-    """详情面板的调色行：只列出真正生效的项"""
-    t = ""
-    if abs(tune["🎨 饱和度"] - 1.0) > 1e-4:
-        t += f"🎨 饱和度 : {tune['🎨 饱和度']:g}\n"
-    if tune["✨ 泛光强度"] > 1e-4:
-        t += f"✨ 泛光 : {tune['✨ 泛光强度']:g} / 起点 {tune['✨ 泛光起点']:g} / 范围 {tune['✨ 泛光范围']:g}\n"
-    if tune["🌫️ 柔雾强度"] > 1e-4:
-        t += f"🌫️ 柔雾 : {tune['🌫️ 柔雾强度']:g} / 范围 {tune['🌫️ 柔焦范围']:g} / 灰雾 {tune['🌫️ 灰雾浓度']:g}\n"
-    if tune["🔥 暖晕强度"] > 1e-4:
-        t += f"🔥 暖晕 : {tune['🔥 暖晕强度']:g} / 起点 {tune['🔥 暖晕起点']:g} / 范围 {tune['🔥 暖晕范围']:g}\n"
-    return t
-
-
-def _blur_direct(x, s):
-    """原尺寸可分离高斯：横向一遍、纵向一遍。x: NCHW"""
-    r = max(1, int(3 * s))
-    k = torch.arange(-r, r + 1, dtype=x.dtype, device=x.device)
-    kern = torch.exp(-0.5 * (k / s) ** 2)
-    kern = kern / kern.sum()
-    n, c, h, w = x.shape
-    t = x.reshape(n * c, 1, h, w)
-    t = F.conv2d(F.pad(t, (r, r, 0, 0), mode="replicate"), kern.view(1, 1, 1, -1))
-    t = F.conv2d(F.pad(t, (0, 0, r, r), mode="replicate"), kern.view(1, 1, -1, 1))
-    return t.reshape(n, c, h, w)
-
-
-def _blur(x, s, ds_min=6.0, short_min=192):
-    """高斯模糊，replicate 填充避免边缘发黑。x: NCHW
-
-    sigma 是按画面宽度算出来的（见 _apply_tuning 的 rad * 0.00x * w），4K 下
-    涨到 90 以上、核宽近 600 像素，逐帧六次这种卷积——这是调色导出慢的主因。
-    模糊是纯低频操作，放到 1/ds 的小图上算完再放大回来，像素量与核宽同时
-    缩小。实测（3090）：4K 13~16 倍、1080p 5 倍，与全尺寸结果平均差 0.07
-    灰阶（0-255），肉眼不可分辨。
-
-    sigma 小时 ds 落到 1，走原尺寸路径，不引入额外插值误差；short_min 保证
-    小图短边不低于 192，低分辨率素材不会为了省算力而糊过头。
-    """
-    ds = max(1, int(s // ds_min))
-    ds = min(ds, max(1, min(x.shape[-2], x.shape[-1]) // short_min))
-    h, w = x.shape[-2] // ds, x.shape[-1] // ds
-    if ds > 1 and h >= 2 and w >= 2:
-        small = F.interpolate(x, size=(h, w), mode="area")
-        small = _blur_direct(small, s / ds)
-        return F.interpolate(small, size=(x.shape[-2], x.shape[-1]),
-                             mode="bilinear", align_corners=False)
-    return _blur_direct(x, s)
-
-
-def _bright_pass(x, thr):
-    """提取亮部：用亮度做 mask 但保留原色，低于 thr 的全部压成 0。x: NCHW"""
-    lum = x[:, 0:1] * 0.299 + x[:, 1:2] * 0.587 + x[:, 2:3] * 0.114
-    mask = torch.clamp((lum - thr) / max(1e-4, 1.0 - thr), 0.0, 1.0)
-    return x * mask
-
-
-@torch.inference_mode()
-def _apply_tuning(images, tune):
-    """合并调色：饱和度 + 泛光 + 暖晕 + 柔雾 在单次遍历内完成。
-
-    四种效果各自单独实现过时，一次调色要经历 4 次 NHWC↔NCHW 转置、4 次分批
-    循环、4 次显存回退判定；合并后只需一次遍历，并全程 inference_mode 关掉
-    autograd 记录——显著降低「调好参数后生成偏慢」的开销。
-    处理顺序：饱和度 → 泛光 → 暖晕 → 柔雾。
-    """
-    sat = tune["🎨 饱和度"]
-    bloom_i, bloom_t, bloom_r = tune["✨ 泛光强度"], tune["✨ 泛光起点"], tune["✨ 泛光范围"]
-    warm_i, warm_t, warm_r = tune["🔥 暖晕强度"], tune["🔥 暖晕起点"], tune["🔥 暖晕范围"]
-    soft_i, soft_r, haze = tune["🌫️ 柔雾强度"], tune["🌫️ 柔焦范围"], tune["🌫️ 灰雾浓度"]
-
-    need_sat = abs(sat - 1.0) > 1e-4
-    need_bloom = bloom_i > 1e-4
-    need_warm = warm_i > 1e-4
-    need_soft = soft_i > 1e-4
-    if not (need_sat or need_bloom or need_warm or need_soft):
-        return images
-
-    # 参数预归一化（写代码时保持与单独实现版取值一致，避免手滑改错）
-    bloom_thr = min(0.99, max(0.0, float(bloom_t)))
-    bloom_rad = min(10.0, max(1.0, float(bloom_r)))
-    warm_thr = min(0.99, max(0.0, float(warm_t)))
-    warm_rad = min(10.0, max(1.0, float(warm_r)))
-    warm_tint = (1.35, 0.60, 0.28)
-    soft_mix = soft_i * 0.5
-    soft_rad = min(10.0, max(1.0, float(soft_r)))
-    soft_hz = min(1.0, max(0.0, float(haze)))
-    soft_contrast = 1.0 - soft_hz * 0.18
-    soft_lift = soft_hz * 0.055
-
-    def _batch(t):
-        n, h, w, _ = t.shape
-        # 批次上限：CUDA 上按实时可用显存算，CPU 上固定 4 帧。
-        # 旧口径写死 400 万像素预算，4K（829 万）一除就是 0，兜底成 1——
-        # 等于逐帧跑，显卡完全吃不饱。每帧峰值按 6 份 float32 估（输入 /
-        # 输出 / 中间量），只取四成可用显存，别把生成模型的位置挤掉。
-        step = 4
-        if t.is_cuda:
-            try:
-                free, _ = torch.cuda.mem_get_info()
-                step = max(1, min(16, int(free * 0.4) // max(1, h * w * 3 * 4 * 6)))
-            except Exception:
-                pass
-        # 预分配输出、逐块写回：不再把每块结果攒在列表里最后 torch.cat。
-        # 攒列表 + cat 会再申请一份与整段等大的连续内存，长片开启调色时
-        # 就是这一份把内存顶爆的。写回式只多一份输出，峰值与块大小无关。
-        out = torch.empty((n, h, w, 3), dtype=t.dtype, device=t.device)
-        for s in range(0, n, step):
-            e = min(s + step, n)
-            x = t[s:e, :, :, :3].permute(0, 3, 1, 2)          # NHWC → NCHW
-            if need_sat:
-                gray = x[:, 0:1] * 0.299 + x[:, 1:2] * 0.587 + x[:, 2:3] * 0.114
-                x = torch.clamp(gray + (x - gray) * sat, 0.0, 1.0)
-            if need_bloom:
-                glow = _blur(_bright_pass(x, bloom_thr), max(1.0, bloom_rad * 0.005 * w))
-                x = torch.clamp(x + glow * bloom_i, 0.0, 1.0)
-            if need_warm:
-                glow = _blur(_bright_pass(x, warm_thr), max(1.0, warm_rad * 0.005 * w))
-                glow = torch.cat([glow[:, 0:1] * warm_tint[0],
-                                  glow[:, 1:2] * warm_tint[1],
-                                  glow[:, 2:3] * warm_tint[2]], dim=1)
-                x = torch.clamp(x + glow * warm_i, 0.0, 1.0)
-            if need_soft:
-                x = x * (1 - soft_mix) + _blur(x, max(0.5, soft_rad * 0.0022 * w)) * soft_mix
-                x = torch.clamp((x - 0.5) * soft_contrast + 0.5 + soft_lift, 0.0, 1.0)
-            out[s:e, :, :, :] = x.permute(0, 2, 3, 1)          # NCHW → NHWC，就地写回
-        return out
-
-    try:
-        return _batch(images)
-    except Exception as e:
-        print(f"[Banzhang] 调色 GPU 处理失败，回退 CPU: {e}")
-        try:
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
-        return _batch(images.detach().cpu())
+# 调色管线已抽离至 core/banzhang_video_grade.py（一级校色 + 3D LUT + 光学氛围 + 电影质感）
+# 此处保留原符号名供内部与旧调用兼容
+from ..core.banzhang_video_grade import (  # noqa: E402
+    TUNE_DEFAULTS,
+    read_tune as _read_tune,
+    tune_text as _tune_text,
+    apply_tuning as _apply_tuning,
+    list_lut_files as _list_lut_files,
+    resolve_lut_path as _resolve_lut_path,
+    _blur_direct,
+    _blur,
+    _bright_pass,
+)
 
 
 def _build_encode_candidates(fmt_str, w_ext, h_ext, n_frames, ext, fps=24.0):
@@ -1088,7 +946,7 @@ def _bake_video_tuned(src_path, tune, save_dir, out_fps=None):
                 proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                         stdout=subprocess.DEVNULL, stderr=err_f)
 
-                def _tune_batch(arrs):
+                def _tune_batch(arrs, frame_offset=0):
                     """一批已解码的 RGB uint8 帧 → torch 调色 → 转回 uint8。
 
                     GPU 可用时在显卡上调色（卷积快几十倍），显存不足等异常整批
@@ -1105,7 +963,7 @@ def _bake_video_tuned(src_path, tune, save_dir, out_fps=None):
                             # 1.6GB float32 的分配与写（实测省一半耗时）
                             t = t.cuda(non_blocking=True)
                         t = t.float().div_(255.0)
-                        t = _apply_tuning(t, tune)
+                        t = _apply_tuning(t, tune, frame_offset=frame_offset)
                         return t.mul(255).round_().clamp_(0, 255).to(torch.uint8)
 
                     u8 = None
@@ -1170,12 +1028,12 @@ def _bake_video_tuned(src_path, tune, save_dir, out_fps=None):
                             raise item
                         buf.append(item)
                         if len(buf) >= batch_max:
-                            write_q.put(_tune_batch(buf))
+                            write_q.put(_tune_batch(buf, frames_written))
                             frames_written += len(buf)
                             _bake_progress(src_path, frames_written, n_frames)
                             buf = []
                     if buf:
-                        write_q.put(_tune_batch(buf))
+                        write_q.put(_tune_batch(buf, frames_written))
                         frames_written += len(buf)
                         _bake_progress(src_path, frames_written, n_frames)
                     write_q.put(None)

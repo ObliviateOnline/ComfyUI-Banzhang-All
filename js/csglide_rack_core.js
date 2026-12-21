@@ -19,7 +19,7 @@ export const SUBFOLDER = "cglide";
    JSON.stringify 与 renderImages 遍历都随张数线性变长 —— 再往上就得先做
    虚拟列表（只渲视口内卡片），否则切段编辑会明显迟钝。 */
 export const MAX_SLOTS = 200;
-export const MIN_W = 620, MIN_H = 560;
+export const MIN_W = 640, MIN_H = 620;
 
 /* 与导演台同一帧率口径：修剪窗口的帧数读出与 17k+5 网格都按它算 */
 export const FPS = 24;
@@ -110,7 +110,9 @@ export async function uploadAsset(file, subfolder, resolve) {
   const body = new FormData();
   body.append("image", file, file.name);
   body.append("subfolder", subfolder || SUBFOLDER);
-  body.append("resolve", resolve || "auto");
+  /* 默认内容哈希隔离（hash）：同名同内容去重，同名不同内容自动加 8 位内容哈希并存，
+     彻底杜绝同工程反复换图或复制工程共享目录时原地覆写旧参考图。 */
+  body.append("resolve", resolve || "hash");
   const res = await api.fetchApi("/cglide/asset_upload", { method: "POST", body });
   if (res.status === 413) throw new Error("413");
   if (res.status !== 200) throw new Error(`上传失败 (${res.status})`);
@@ -123,10 +125,18 @@ export function pickFile(accept) {
   return new Promise((resolve) => {
     const inp = document.createElement("input");
     inp.type = "file"; inp.accept = accept;
+    let settled = false;
+    const finish = (file) => {
+      if (settled) return;
+      settled = true;
+      inp.onchange = inp.oncancel = null;
+      resolve(file);
+    };
     inp.onchange = () => {
       const list = inp.files ? Array.from(inp.files) : [];
-      resolve(list[0] || null);
+      finish(list[0] || null);
     };
+    inp.oncancel = () => finish(null);
     inp.click();
   });
 }
@@ -135,8 +145,13 @@ export function probeDuration(url, isVideo) {
   return new Promise((resolve) => {
     const m = document.createElement(isVideo ? "video" : "audio");
     m.preload = "metadata";
-    m.onloadedmetadata = () => resolve(Number.isFinite(m.duration) ? m.duration : 0);
-    m.onerror = () => resolve(0);
+    const done = (dur) => {
+      m.onloadedmetadata = m.onerror = null;
+      try { m.pause?.(); m.removeAttribute("src"); m.load?.(); } catch (_) {}
+      resolve(dur);
+    };
+    m.onloadedmetadata = () => done(Number.isFinite(m.duration) ? m.duration : 0);
+    m.onerror = () => done(0);
     m.src = url;
   });
 }

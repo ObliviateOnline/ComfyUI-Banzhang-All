@@ -76,13 +76,26 @@ export function installCmdBar(ui) {
   /* 「工程库」按钮与面板已于 20261012 应要求移除（csglide_cast_library.js
      及后端 /library/* 路由整体删除）。 */
 
+  const btnTheme = el("button", "gcast-btn ghost gcast-theme-btn", "☾ 暗室");
+  btnTheme.type = "button";
+  btnTheme.title = "一键切换白瓷 / 暗室主题（随工作流自动保存）";
+  btnTheme.onclick = (e) => {
+    e.stopPropagation();
+    ui.toggleTheme?.();
+  };
+  function paintThemeBtn(dark) {
+    btnTheme.textContent = dark ? "☀ 白瓷" : "☾ 暗室";
+    btnTheme.title = dark ? "切换为白瓷明亮工作台" : "切换为暗室专业校色台";
+  }
+  ui.paintThemeBtn = paintThemeBtn;
+
   /* 元信息组：段号 / 时长 / 权重 收进同一个浅底容器，等高、竖线分隔、
      同字号 —— 原来三项一个紫胶囊、两串裸文字，视觉各说各话。 */
   const metaWrap = el("div", "gcast-meta");
   metaWrap.append(segChip, cmdTime, need);
 
   cmdBar.append(projNameEl, saveDot, metaWrap, seg,
-                el("div", "spacer"), btnNewProj);
+                el("div", "spacer"), btnNewProj, btnTheme);
 
   /* ---- 工程名：什么时候它是空的、怎么改 ----
      片名不是必填项了。没有就自动起一个（见 ensureProjectName）—— 档案按片名
@@ -99,7 +112,7 @@ export function installCmdBar(ui) {
        不动，改名只改索引里的一条记录。所以这里不能再写「档案在 h3_chain/<片名>/」，
        那个路径改完名就不对了 —— 想看档案目录用面板上「打开工程文件夹」。 */
     projNameEl.title = nm
-      ? `工程名（= 片名）：${nm}\n改名只改名字，档案目录不动。点一下直接改。`
+      ? `工程名（= 片名）：${nm}\n点击仅重命名当前工程（原有分段、素材与续接画面全部保留）；\n要开全新空白项目请点右侧「＋ 新建工程」。`
       : "点一下给这条片起个名字";
   }
   /** 把新名字落到工程上。
@@ -130,7 +143,7 @@ export function installCmdBar(ui) {
       if (!res.ok || data.error || !data.renamed) {
         throw new Error(data.error || data.reason || `HTTP ${res.status}`);
       }
-      ui.lanesFlash(`片子已改名为「${v}」（档案目录不动，改名不会再失败）`);
+      ui.lanesFlash(`已将当前工程重命名为「${v}」（原有分段与画面全部保留；开新项目请点右侧「＋ 新建工程」）`);
     } catch (e) {
       p.name = old;
       ui.commit();

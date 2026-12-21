@@ -306,16 +306,18 @@ export function installRefs(ui) {
     }
     const n = paintGrid(ui.audGrid, ui.refUsed.audios, "audios", ui.refKnown, short);
     markLabel(ui.audGrid, LABEL_BASE.audios, n, ui.refKnown, short.size);
+    return n;
   }
 
   function paintRefMarks() {
     const u = ui.refUsed || emptySets();
     const known = !!ui.refKnown;
-    for (const [k, grid] of [["images", ui.imgGrid], ["videos", ui.vidGrid]]) {
-      const n = paintGrid(grid, u[k], k, known);
-      markLabel(grid, LABEL_BASE[k], n, known);
-    }
-    paintAudioMarks();
+    const nImg = paintGrid(ui.imgGrid, u.images, "images", known);
+    markLabel(ui.imgGrid, LABEL_BASE.images, nImg, known);
+    const nVid = paintGrid(ui.vidGrid, u.videos, "videos", known);
+    markLabel(ui.vidGrid, LABEL_BASE.videos, nVid, known);
+    const nAud = paintAudioMarks();
+    ui.updateRefSummary?.({ images: nImg, videos: nVid, audios: nAud, known });
   }
 
   ui.paintAudioMarks = paintAudioMarks;

@@ -16,10 +16,11 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { rackSlotsOf, rackNodeOf, castProject, currentOf, currentClipOf,
-         onCastChange, onRackChange, emitDeskChange, BZ_BAG_VERSION } from "./bz_rack.js";
+         onCastChange, onRackChange, emitDeskChange, BZ_BAG_VERSION,
+         isProjectSwitching, projectKeyOf, sameProjectKey } from "./bz_rack.js";
 import { bzStore } from "./bz_store.js";
 import { saveDesk } from "./bz_project_sync.js";
-import { pullSeg, pushSegText, segPushBroken, isRealCid, tempKeyOf, isTempKey } from "./bz_seg.js";
+import { pullSeg, pushSegText, hasPendingSegWrite, segPushBroken, segRev, isRealCid, tempKeyOf, isTempKey } from "./bz_seg.js";
 import { projectStore } from "./bz_project_store.js";
 import { CUR_SEG, CUR_SEG_DIM } from "./csglide_film.js";
 /* 提示词检查规则。词在这边写，检查就在这边跑 —— 搬到导演台去只会让人看到
@@ -39,181 +40,420 @@ import { effectiveTags } from "./csglide_ref_text.js";
 const NODE_ID = "CSGlideDeskCS";
 /* 与媒体架同一套缩放口径：floor 是报给框架的最小高度（不是内容高），
    节点实际高度靠 setSize + fit 给一个能装下内容的起点。 */
-const MIN_W = 460, MIN_H = 520, MIN_FLOOR_H = 120;
+const MIN_W = 540, MIN_H = 560, MIN_FLOOR_H = 120, MIN_SAFE_W = 340;
 
 const CSS_ID = "bz-desk-css";
 const CSS = `
+/* ============================================================
+ * H3 文案台 · 方案 A（Director Studio 白瓷默认 + 暗室双模）
+ * ============================================================ */
 .bzdesk {
-  --bz-bg:#191919; --bz-panel:#212121; --bz-raise:#2b2b2b; --bz-line:#3b3b3b;
-  --bz-well:#131313;
-  --bz-txt:#e3e3e3; --bz-dim:#979797;
-  --bz-accent:#58d1ff; --bz-accent-dim:#58d1ff26;
-  /* 「当前段」的规范色从成片监视器导入，不在本文件另抄一份 —— 三个节点必须
-     用同一个值，手抄副本迟早会漂。 */
-  --bz-violet:${CUR_SEG}; --bz-violet-dim:${CUR_SEG_DIM};
-  font-family: ui-sans-serif, system-ui, "Segoe UI", sans-serif;
-  color: var(--bz-txt); font-size: 12px; line-height: 1.35;
+  --bzd-bg: #F2F4F9;
+  --bzd-card: #FFFFFF;
+  --bzd-well: #F7F8FC;
+  --bzd-raise: #F1F3F9;
+  --bzd-line: #E2E6F0;
+  --bzd-line-strong: #CBD2E1;
+  --bzd-txt: #16181F;
+  --bzd-muted: #5A6378;
+  --bzd-dim: #8A93A7;
+  --bzd-accent: #5B6BFF;
+  --bzd-accent-txt: #4A59F5;
+  --bzd-accent-bg: rgba(91, 107, 255, 0.11);
+  --bzd-accent-bd: rgba(91, 107, 255, 0.42);
+  --bzd-lime: #A3E635;
+  --bzd-lime-txt: #1A2E05;
+  --bzd-cta-bg: #16181F;
+  --bzd-cta-txt: #FFFFFF;
+  --bzd-cta-hover: #272B38;
+  --bzd-console-bg: #EAEFF8;
+  --bzd-warn-bg: rgba(245, 158, 11, 0.14);
+  --bzd-warn-txt: #B45309;
+  --bzd-bad-bg: rgba(239, 68, 68, 0.12);
+  --bzd-bad-bd: rgba(239, 68, 68, 0.36);
+  --bzd-bad-txt: #B91C1C;
+  --bzd-shadow: 0 1px 3px rgba(15, 23, 42, 0.045);
+  /* 「当前段」规范色从成片监视器导入，三节点保持同源 */
+  --bz-violet: ${CUR_SEG};
+  --bz-violet-dim: ${CUR_SEG_DIM};
+  font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  color: var(--bzd-txt); font-size: 12px; line-height: 1.4;
   pointer-events: auto; position: relative; width: 100%; min-width: 0;
-  background: var(--bz-bg); border: 1px solid var(--bz-line); border-radius: 10px;
-  padding: 8px; box-sizing: border-box;
-  display: flex; flex-direction: column; gap: 7px;
+  background: var(--bzd-bg); border: 1px solid var(--bzd-line); border-radius: 14px;
+  padding: 0; box-sizing: border-box;
+  display: flex; flex-direction: column;
   user-select: none; -webkit-user-select: none;
-  /* 填满节点主体、内容超出时在面板内滚动 —— 与媒体架同一机制：节点拖短
-     不会把内容挤到框外，而是这里出滚动条。 */
   height: 100%; overflow: auto; overflow-x: hidden;
+  scrollbar-width: thin; scrollbar-color: var(--bzd-line-strong) transparent;
+}
+.bzdesk.is-dark {
+  --bzd-bg: #13161E;
+  --bzd-card: #1B1F2B;
+  --bzd-well: #12151E;
+  --bzd-raise: #232838;
+  --bzd-line: #283044;
+  --bzd-line-strong: #39445F;
+  --bzd-txt: #EEF1F8;
+  --bzd-muted: #A3ACC2;
+  --bzd-dim: #747E96;
+  --bzd-accent: #6E7BFF;
+  --bzd-accent-txt: #9AA6FF;
+  --bzd-accent-bg: rgba(110, 123, 255, 0.18);
+  --bzd-accent-bd: rgba(110, 123, 255, 0.48);
+  --bzd-lime: #A3E635;
+  --bzd-lime-txt: #142204;
+  --bzd-cta-bg: #6E7BFF;
+  --bzd-cta-txt: #FFFFFF;
+  --bzd-cta-hover: #7F8BFF;
+  --bzd-console-bg: #0F1219;
+  --bzd-warn-bg: rgba(245, 158, 11, 0.16);
+  --bzd-warn-txt: #FBBF24;
+  --bzd-bad-bg: rgba(239, 68, 68, 0.18);
+  --bzd-bad-bd: rgba(239, 68, 68, 0.45);
+  --bzd-bad-txt: #FCA5A5;
+  --bzd-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
 }
 .bzdesk * { box-sizing: border-box; }
 
+/* ---- 吸顶顶栏（窄宽自动换行零裁切） ---- */
 .bzdesk-bar {
-  display: flex; align-items: center; gap: 8px; min-width: 0; flex: none;
-  font-size: 11.5px; color: var(--bz-dim); white-space: nowrap; overflow: hidden;
+  position: sticky; top: 0; z-index: 6; flex: none;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0;
+  padding: 9px 11px;
+  background: var(--bzd-card);
+  border-bottom: 1px solid var(--bzd-line);
 }
-.bzdesk-bar .d-title { color: var(--bz-txt); font-weight: 500; flex: none; }
-/* 当前段指示 —— 与时间轴上那一段的紫环、媒体架上那颗胶囊是**同一个信号**的
-   三种画法：同一个规范色，同一个"锁定加发光"的加强方式。 */
+.bzdesk-bar .d-brand {
+  display: inline-flex; align-items: center; gap: 7px; flex: none;
+}
+.bzdesk-bar .d-icon {
+  width: 22px; height: 22px; border-radius: 7px; flex: none;
+  background: linear-gradient(135deg, #5B6BFF 0%, #7C6BFF 100%);
+  color: #FFFFFF; font-size: 12px; display: grid; place-items: center;
+  box-shadow: 0 2px 6px rgba(91, 107, 255, 0.28);
+}
+.bzdesk-bar .d-title {
+  color: var(--bzd-txt); font-weight: 600; font-size: 13px; letter-spacing: -0.01em; flex: none;
+}
 .bzdesk-bar .d-segchip {
-  padding: 1px 7px; border-radius: 4px; background: var(--bz-violet-dim);
-  border: 1px solid var(--bz-violet); color: var(--bz-violet); font-size: 11px;
-  overflow: hidden; text-overflow: ellipsis; flex: none;
+  padding: 2px 8px; border-radius: 999px;
+  background: var(--bzd-accent-bg);
+  border: 1px solid var(--bzd-accent-bd);
+  color: var(--bzd-accent); font-size: 11px; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none;
 }
+.bzdesk.is-dark .bzdesk-bar .d-segchip { color: #C4B5FD; }
 .bzdesk-bar .d-segchip.locked {
-  box-shadow: 0 0 7px 1px var(--bz-violet-dim);
-  border-width: 2px; padding: 0 6px;
+  box-shadow: 0 0 8px 1px var(--bz-violet-dim);
+  border-color: var(--bz-violet);
 }
-.bzdesk-bar .d-sp { flex: 1 1 auto; min-width: 4px; }
-.bzdesk-bar .d-btn {
+.bzdesk-bar .d-refpill {
+  padding: 2px 9px; border-radius: 999px; flex: none;
+  background: var(--bzd-lime); color: var(--bzd-lime-txt);
+  font-size: 11px; font-weight: 600; white-space: nowrap;
+}
+.bzdesk-bar .d-refpill.idle {
+  background: var(--bzd-raise); color: var(--bzd-muted);
+  border: 1px solid var(--bzd-line); font-weight: 500;
+}
+.bzdesk-bar .d-sp { flex: 1 1 8px; min-width: 4px; }
+.bzdesk-bar .d-actions { display: inline-flex; align-items: center; gap: 5px; flex: none; }
+.bzdesk .d-btn {
   all: unset; cursor: pointer; flex: none; font-family: inherit;
-  padding: 2px 8px; border-radius: 4px; background: var(--bz-raise);
-  border: 1px solid var(--bz-line); font-size: 11px; color: var(--bz-txt);
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 3px 9px; border-radius: 999px;
+  background: var(--bzd-raise); border: 1px solid var(--bzd-line);
+  font-size: 11px; font-weight: 500; color: var(--bzd-txt);
+  transition: border-color .14s, background .14s, color .14s;
+  white-space: nowrap;
 }
-.bzdesk-bar .d-btn:hover { border-color: var(--bz-accent); color: var(--bz-accent); }
-.bzdesk-bar .d-btn:disabled { opacity: .4; cursor: default; }
+.bzdesk .d-btn:hover { border-color: var(--bzd-accent-bd); color: var(--bzd-accent); }
+.bzdesk .d-btn.on {
+  background: var(--bzd-accent-bg); border-color: var(--bzd-accent-bd);
+  color: var(--bzd-accent-txt); font-weight: 600;
+}
+.bzdesk .d-btn:disabled { opacity: .45; cursor: default; }
 
-/* ---- @标签 chips ---- */
+/* ---- 主内容区 ---- */
+.bzdesk-body {
+  flex: 1 1 auto; min-height: 0;
+  padding: 9px 10px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+
+/* ---- 白瓷 / 暗室圆角卡片 ---- */
+.bzdesk-card {
+  background: var(--bzd-card);
+  border: 1px solid var(--bzd-line);
+  border-radius: 12px;
+  padding: 9px 10px;
+  box-shadow: var(--bzd-shadow);
+  display: flex; flex-direction: column; gap: 7px;
+  flex: none; min-width: 0;
+}
+.bzdesk-card-head {
+  display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap;
+}
+.bzdesk-card-title {
+  font-size: 11.5px; font-weight: 600; color: var(--bzd-txt);
+  display: inline-flex; align-items: center; gap: 5px;
+}
+.bzdesk-card-hint {
+  font-size: 10.5px; color: var(--bzd-dim);
+}
+.bzdesk-card-sp { flex: 1 1 auto; min-width: 4px; }
+
+/* ---- 参考素材芯片条 ---- */
 .bzdesk-chips {
   display: flex; flex-wrap: wrap; gap: 5px; flex: none;
-  padding: 5px; background: var(--bz-well);
-  border: 1px solid var(--bz-line); border-radius: 6px;
-  max-height: 170px; overflow: auto;
+  max-height: 128px; overflow: auto;
+  padding: 1px 0;
 }
-/* 逐条照搬导演台 .gcast-chip：圆形 18px 缩略图、等宽 10.5px、别名为主 /
-   规范 token 缩小作副标；.on = 提示词里提到了 = 真的会送进参考。 */
 .bzdesk-chip {
   all: unset; cursor: pointer;
   display: inline-flex; align-items: center; gap: 5px;
-  padding: 2px 9px 2px 2px; border-radius: 20px;
-  background: var(--bz-raise); border: 1px solid var(--bz-line);
+  padding: 3px 9px 3px 3px; border-radius: 999px;
+  background: var(--bzd-well); border: 1px solid var(--bzd-line);
   font-family: ui-monospace, Consolas, monospace; font-size: 10.5px;
-  color: var(--bz-txt); max-width: 190px; transition: .13s;
+  color: var(--bzd-txt); max-width: 210px;
+  transition: border-color .13s, background .13s, color .13s;
 }
-.bzdesk-chip:hover { border-color: var(--bz-accent); }
-.bzdesk-chip.on { border-color: var(--bz-accent); background: var(--bz-accent-dim); }
-.bzdesk-chip.on .lbl, .bzdesk-chip.on .sub { color: var(--bz-accent); }
-.bzdesk-chip .sub { opacity: .5; font-size: 9.5px; letter-spacing: .2px; }
-.bzdesk-chip img, .bzdesk-chip video {
-  width: 18px; height: 18px; border-radius: 50%; object-fit: cover;
-  background: #0d0d0d; flex: none;
+.bzdesk-chip:hover { border-color: var(--bzd-accent-bd); }
+.bzdesk-chip.on {
+  border-color: var(--bzd-accent);
+  background: var(--bzd-accent-bg);
+}
+.bzdesk-chip.on .lbl { color: var(--bzd-accent-txt); font-weight: 600; }
+.bzdesk-chip.on .sub { color: var(--bzd-accent-txt); opacity: .82; }
+.bzdesk-chip .sub { opacity: .58; font-size: 9.5px; letter-spacing: .1px; flex: none; }
+.bzdesk-chip img {
+  width: 20px; height: 20px; border-radius: 50%; object-fit: cover;
+  background: var(--bzd-raise); flex: none;
 }
 .bzdesk-chip .glyph {
-  width: 18px; height: 18px; border-radius: 50%; flex: none;
-  display: grid; place-items: center; background: var(--bz-bg);
-  font-size: 9px; color: var(--bz-accent);
+  width: 20px; height: 20px; border-radius: 50%; flex: none;
+  display: grid; place-items: center;
+  background: var(--bzd-raise); border: 1px solid var(--bzd-line);
+  font-size: 9.5px; color: var(--bzd-accent); font-weight: 700;
 }
+.bzdesk-chip .glyph.vid { color: #8B5CF6; }
+.bzdesk-chip.on .glyph { background: var(--bzd-accent); color: #FFFFFF; border-color: transparent; }
 .bzdesk-chip .lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bzdesk-empty { color: var(--bz-dim); font-size: 11px; padding: 2px 4px; }
+.bzdesk-empty { color: var(--bzd-dim); font-size: 11px; padding: 3px 2px; }
 
-/* ---- 编辑区 ---- */
-.bzdesk-sec { display: flex; flex-direction: column; gap: 3px; flex: none; }
-.bzdesk-sec .d-lab {
-  font-size: 9.5px; letter-spacing: .13em; text-transform: uppercase;
-  color: var(--bz-dim); display: flex; align-items: center; gap: 6px;
+/* ---- 预设折叠抽屉 ---- */
+.d-preset-drawer {
+  border-top: 1px dashed var(--bzd-line);
+  padding-top: 7px;
+  display: flex; flex-direction: column; gap: 5px;
 }
-.bzdesk-sec .d-lab .hint { text-transform: none; letter-spacing: 0; opacity: .7; }
-/* 提示词检查。每条一行，只报不拦 —— 它不是校验门，是"写的时候顺手看一眼"。
-   告警用琥珀（有事没做），不用红色：这些都不是错误，不会让渲染失败。 */
-.bzdesk-sec .d-check {
-  display: flex; flex-direction: column; gap: 3px;
-  background: var(--bz-well); border: 1px solid var(--bz-line);
-  border-radius: 7px; padding: 5px 7px;
-}
-.bzdesk-sec .d-crow { display: flex; align-items: baseline; gap: 7px; font-size: 11px; }
-.bzdesk-sec .d-crow b { color: var(--bz-accent); font-weight: 500; min-width: 34px;
-  flex: 0 0 auto; }
-.bzdesk-sec .d-crow.warn span { color: #e0a34a; }
-.bzdesk-sec .d-crow.ok span { color: var(--bz-dim); }
-/* ---- 提示词编辑器（makePromptEditor，自带 @ 补全 / 高亮 / 悬停预览） ----
-   编辑器节点必须是 .gcast-pwrap > .gcast-ed（基础样式在导演台 CAST_CSS），
-   这里只把外观对齐文案台：深井底色、青色主色、圆角；高度片子级矮、本段吃满。
-   不再有 textarea 透明文字 + 高亮层的双层结构（那套没有 @ 补全、还会错位）。 */
-.bzdesk-sec .gcast-pwrap {
-  width: 100%; box-sizing: border-box;
-  background: var(--bz-well); border: 1px solid var(--bz-line); border-radius: 6px;
-}
-.bzdesk-sec .gcast-pwrap:focus-within { border-color: var(--bz-accent); }
-.bzdesk-sec .gcast-pwrap > .gcast-ed {
-  width: 100%; box-sizing: border-box;
-  background: transparent; border: none; border-radius: 6px;
-  padding: 6px 7px; font-family: inherit; font-size: 12px; line-height: 1.5;
-  /* 把编辑器内部用的 --h3-* 变量重指到文案台主题，高亮/占位符/主色就与
-     本面板一致，不必在 CAST_CSS 里另抄一份颜色。 */
-  --h3-bg: var(--bz-well); --h3-txt: var(--bz-txt); --h3-dim: var(--bz-dim);
-  --h3-accent: var(--bz-accent); --h3-accent-dim: var(--bz-accent-dim);
-  --h3-line: var(--bz-line);
-}
-/* 片子级：固定矮框，内容多了在框内滚动 */
-.bzdesk-sec.global .gcast-pwrap > .gcast-ed { min-height: 46px; max-height: 140px; }
-/* 本段吃满剩余高度：节点拖高就多显示几行，不必手动拉输入框 */
-.bzdesk-sec.d-segsec { flex: 1 1 auto; min-height: 0; }
-.bzdesk-sec.d-segsec .gcast-pwrap { flex: 1 1 auto; min-height: 120px; display: flex; }
-.bzdesk-sec.d-segsec .gcast-pwrap > .gcast-ed {
-  flex: 1 1 auto; min-height: 120px; max-height: none;
-}
-
-/* ---- 预设 ---- */
+.d-preset-drawer.collapsed { display: none; }
 .bzdesk-presets { display: flex; flex-wrap: wrap; gap: 5px; flex: none; }
 .bzdesk-preset {
   all: unset; cursor: pointer; font-family: inherit; font-size: 11px;
   display: inline-flex; align-items: center; gap: 2px;
-  padding: 2px 3px 2px 8px; border-radius: 999px; background: var(--bz-raise);
-  border: 1px solid var(--bz-line); color: var(--bz-txt); max-width: 240px;
+  padding: 3px 4px 3px 9px; border-radius: 999px;
+  background: var(--bzd-well); border: 1px solid var(--bzd-line);
+  color: var(--bzd-txt); max-width: 250px;
+  transition: border-color .13s, color .13s;
 }
 .bzdesk-preset .lbl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bzdesk-preset:hover { border-color: var(--bz-violet); color: var(--bz-violet); }
-/* ✕ 必须有实心可点区域：裸 span 小字点不中，点偏就落在胶囊上变成"追加" */
+.bzdesk-preset:hover { border-color: var(--bzd-accent-bd); color: var(--bzd-accent); }
 .bzdesk-preset .x {
-  flex: none; cursor: pointer; padding: 0 6px; border-radius: 999px;
-  color: var(--bz-dim);
+  flex: none; cursor: pointer; padding: 0 5px; border-radius: 999px;
+  color: var(--bzd-dim); font-size: 10px;
 }
-.bzdesk-preset .x:hover { color: #f09595; }
-/* 拖文档进来时的落点提示 + 读入结果提示条（20261022） */
-.bzdesk.dropping { outline: 2px dashed var(--bz-accent, #58d1ff); outline-offset: -3px; }
-.bzdesk.dropping .d-segwrap { outline: 1px dashed var(--bz-accent, #58d1ff); outline-offset: -2px; }
-/* 改写行：开关与系统提示词同一行，不额外占高度；留空走内置默认指令 */
-.bzdesk .d-rwrow { display: flex; align-items: center; gap: 8px; }
-.bzdesk .d-rwcb { display: flex; align-items: center; gap: 5px; font-size: 12px;
-  white-space: nowrap; cursor: pointer; color: var(--bz-txt, #d8d8d8); }
-.bzdesk .d-rwcb input { margin: 0; accent-color: var(--bz-accent, #58d1ff); }
-.bzdesk .d-rwsys { flex: 1 1 auto; min-width: 0; box-sizing: border-box;
-  font: inherit; font-size: 12px; padding: 3px 8px; border-radius: 6px;
-  border: 1px solid var(--bz-line, #333); background: var(--bz-well, #171717);
-  color: var(--bz-txt, #d8d8d8); outline: none; }
-.bzdesk .d-rwsys:focus { border-color: var(--bz-accent, #58d1ff); }
-.bzdesk .d-rwsys::placeholder { color: var(--bz-dim, #777); }
-.bzdesk .d-rwmodel { all: unset; box-sizing: border-box; flex: 0 1 auto; max-width: 36%;
-  font: inherit; font-size: 12px; padding: 3px 6px; border-radius: 6px;
-  border: 1px solid var(--bz-line, #333); background: var(--bz-well, #171717);
-  color: var(--bz-txt, #d8d8d8); cursor: pointer; white-space: nowrap; }
-.bzdesk .d-rwmodel option { background: var(--bz-well, #171717); color: var(--bz-txt, #d8d8d8); }
-.bzdesk .d-rwbtn { all: unset; cursor: pointer; font-size: 12px; padding: 3px 10px;
-  border-radius: 6px; border: 1px solid var(--bz-accent, #58d1ff);
-  color: var(--bz-accent, #58d1ff); white-space: nowrap; }
-.bzdesk .d-rwbtn:hover { background: var(--bz-accent, #58d1ff); color: #111; }
-.bzdesk .d-rwbtn[disabled] { opacity: .45; cursor: default; }
-.d-toast { margin: 4px 0 0; padding: 4px 7px; border-radius: 6px; font-size: 10px;
-  line-height: 1.5; background: var(--bz-raise); border: 1px solid var(--bz-line);
-  color: var(--bz-txt); word-break: break-all; }
-.d-toast.bad { background: #3a1e1e; border-color: #a05252; color: #ffb3b3; }
-.d-toast .d-btn { margin-left: 6px; font-size: 10px; }
+.bzdesk-preset .x:hover { color: var(--bzd-bad-txt); }
+
+/* ---- 核心创作卡（片子级折叠条 + 本段大画幅编辑器） ---- */
+.bzdesk-card.d-editor-card {
+  flex: 1 1 auto; min-height: 220px; padding: 0; overflow: hidden; gap: 0;
+}
+.d-global-bar {
+  display: flex; align-items: center; gap: 7px; min-width: 0;
+  padding: 7px 10px; cursor: pointer;
+  background: var(--bzd-well);
+  border-bottom: 1px solid var(--bzd-line);
+  transition: background .13s;
+}
+.d-global-bar:hover { background: var(--bzd-raise); }
+.d-global-tag {
+  flex: none; padding: 2px 7px; border-radius: 6px;
+  background: var(--bzd-card); border: 1px solid var(--bzd-line);
+  font-size: 10.5px; font-weight: 600; color: var(--bzd-muted);
+}
+.d-global-preview {
+  flex: 1 1 auto; min-width: 0;
+  font-size: 11px; color: var(--bzd-muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.d-global-preview.empty { color: var(--bzd-dim); font-style: italic; }
+.d-global-toggle {
+  flex: none; font-size: 10.5px; color: var(--bzd-dim); font-weight: 500;
+}
+.d-global-body {
+  padding: 7px 10px; background: var(--bzd-well);
+  border-bottom: 1px solid var(--bzd-line);
+}
+.d-global-body.collapsed { display: none; }
+
+.d-seg-area {
+  flex: 1 1 auto; min-height: 150px;
+  padding: 9px 10px 10px;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.d-seg-head {
+  display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap;
+}
+.d-charcnt {
+  flex: none; font-family: ui-monospace, Consolas, monospace;
+  font-size: 10.5px; color: var(--bzd-dim);
+  padding: 1px 6px; border-radius: 999px;
+  background: var(--bzd-well); border: 1px solid var(--bzd-line);
+}
+
+/* ---- 通用提示词编辑器双主题适配（makePromptEditor） ---- */
+.bzdesk .gcast-pwrap {
+  width: 100%; box-sizing: border-box;
+  background: var(--bzd-well); border: 1px solid var(--bzd-line); border-radius: 9px;
+  transition: border-color .14s, box-shadow .14s;
+}
+.bzdesk .gcast-pwrap:focus-within {
+  border-color: var(--bzd-accent);
+  box-shadow: 0 0 0 2px var(--bzd-accent-bg);
+}
+.bzdesk .gcast-pwrap > .gcast-ed {
+  width: 100%; box-sizing: border-box;
+  background: transparent; border: none; border-radius: 9px;
+  padding: 7px 9px; font-family: inherit; font-size: 12.5px; line-height: 1.6;
+  color: var(--bzd-txt);
+  --h3-bg: var(--bzd-well); --h3-txt: var(--bzd-txt); --h3-dim: var(--bzd-dim);
+  --h3-accent: var(--bzd-accent); --h3-accent-dim: var(--bzd-accent-bg);
+  --h3-line: var(--bzd-line);
+}
+.bzdesk .gcast-pwrap > .gcast-ed .tok.has {
+  background: var(--bzd-accent-bg);
+  color: var(--bzd-accent-txt);
+  border-radius: 5px;
+  padding: 0 4px;
+  font-weight: 500;
+}
+.bzdesk .gcast-pwrap > .gcast-ed .tok.miss {
+  background: var(--bzd-bad-bg);
+  color: var(--bzd-bad-txt);
+  border-radius: 5px;
+  padding: 0 4px;
+  text-decoration: underline wavy var(--bzd-bad-txt);
+}
+.bzdesk .d-global-body .gcast-pwrap { background: var(--bzd-card); }
+.bzdesk .d-global-body .gcast-pwrap > .gcast-ed { min-height: 46px; max-height: 120px; }
+.bzdesk .d-seg-area .gcast-pwrap {
+  flex: 1 1 auto; min-height: 130px; display: flex;
+  background: var(--bzd-card); border-color: var(--bzd-line);
+}
+.bzdesk .d-seg-area .gcast-pwrap > .gcast-ed {
+  flex: 1 1 auto; min-height: 130px; max-height: none;
+}
+
+/* ---- AI 导演级改写卡（窄宽自动换行不挤压） ---- */
+.bzdesk .d-rw-card { padding: 8px 10px; }
+.bzdesk .d-rwrow {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0;
+}
+.bzdesk .d-rwmodel {
+  all: unset; box-sizing: border-box; flex: 0 1 170px; min-width: 110px; max-width: 100%;
+  font: inherit; font-size: 11.5px; padding: 5px 8px; border-radius: 8px;
+  border: 1px solid var(--bzd-line); background: var(--bzd-well);
+  color: var(--bzd-txt); cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.bzdesk .d-rwmodel:focus { border-color: var(--bzd-accent); }
+.bzdesk .d-rwmodel option { background: var(--bzd-card); color: var(--bzd-txt); }
+.bzdesk .d-rwsys {
+  flex: 1 1 170px; min-width: 140px; box-sizing: border-box;
+  font: inherit; font-size: 11.5px; padding: 5px 9px; border-radius: 8px;
+  border: 1px solid var(--bzd-line); background: var(--bzd-well);
+  color: var(--bzd-txt); outline: none;
+}
+.bzdesk .d-rwsys:focus { border-color: var(--bzd-accent); background: var(--bzd-card); }
+.bzdesk .d-rwsys::placeholder { color: var(--bzd-dim); }
+.bzdesk .d-rwbtn {
+  all: unset; cursor: pointer; flex: none;
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  font-size: 11.5px; font-weight: 600; padding: 5px 12px;
+  border-radius: 9px; background: var(--bzd-cta-bg); color: var(--bzd-cta-txt);
+  white-space: nowrap; transition: background .14s, opacity .14s;
+}
+.bzdesk .d-rwbtn:hover { background: var(--bzd-cta-hover); }
+.bzdesk .d-rwbtn[disabled] { opacity: .5; cursor: default; }
+
+/* ---- 拖放高亮 ---- */
+.bzdesk.dropping { outline: 2px dashed var(--bzd-accent); outline-offset: -3px; }
+.bzdesk.dropping .d-segwrap { border-color: var(--bzd-accent); background: var(--bzd-accent-bg); }
+
+/* ---- 吸底 >_ 规范体检与状态控制台 ---- */
+.bzdesk-console {
+  position: sticky; bottom: 0; z-index: 7; flex: none;
+  background: var(--bzd-console-bg);
+  border-top: 1px solid var(--bzd-line);
+  display: flex; flex-direction: column;
+}
+.d-checksec {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--bzd-line);
+  background: var(--bzd-card);
+  display: flex; flex-direction: column; gap: 4px;
+  max-height: 140px; overflow: auto;
+}
+.d-checksec.collapsed { display: none; }
+.d-check-head {
+  display: flex; align-items: center; justify-content: space-between;
+  font-size: 10.5px; color: var(--bzd-dim);
+}
+.d-check { display: flex; flex-direction: column; gap: 3px; }
+.d-crow { display: flex; align-items: baseline; gap: 7px; font-size: 11px; }
+.d-crow b { color: var(--bzd-accent-txt); font-weight: 600; min-width: 34px; flex: 0 0 auto; }
+.d-crow.warn span { color: var(--bzd-warn-txt); }
+.d-crow.ok span { color: var(--bzd-muted); }
+
+.d-console-bar {
+  display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap;
+  padding: 6px 10px;
+  font-family: ui-monospace, Consolas, "SFMono-Regular", monospace;
+  font-size: 10.5px; color: var(--bzd-muted);
+}
+.d-console-btn {
+  all: unset; cursor: pointer; flex: none;
+  display: inline-flex; align-items: center; gap: 5px;
+  color: var(--bzd-txt); font-weight: 600;
+}
+.d-console-btn:hover { color: var(--bzd-accent); }
+.d-status-pill {
+  padding: 1px 7px; border-radius: 999px; font-size: 10px; font-weight: 700;
+  font-family: ui-sans-serif, system-ui, sans-serif; flex: none;
+}
+.d-status-pill.ok { background: var(--bzd-lime); color: var(--bzd-lime-txt); }
+.d-status-pill.warn { background: var(--bzd-warn-bg); color: var(--bzd-warn-txt); }
+.d-status-pill.idle { background: var(--bzd-raise); color: var(--bzd-dim); }
+.d-console-msg {
+  flex: 1 1 120px; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--bzd-muted);
+}
+.d-console-msg.bad { color: var(--bzd-bad-txt); font-weight: 600; }
+.d-console-meta {
+  flex: none; color: var(--bzd-dim); white-space: nowrap;
+}
+.d-toast {
+  padding: 5px 10px; font-size: 11px; line-height: 1.45;
+  background: var(--bzd-card); border-bottom: 1px solid var(--bzd-line);
+  color: var(--bzd-txt); word-break: break-all;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+}
+.d-toast.bad {
+  background: var(--bzd-bad-bg); border-bottom-color: var(--bzd-bad-bd);
+  color: var(--bzd-bad-txt);
+}
 `;
 
 function injectCSS() {
@@ -318,59 +558,194 @@ app.registerExtension({
       root.className = "bzdesk";
       root.innerHTML = `
         <div class="bzdesk-bar">
-          <span class="d-title">✍️ 文案台</span>
+          <span class="d-brand">
+            <span class="d-icon" aria-hidden="true">✍</span>
+            <span class="d-title">H3 文案台</span>
+          </span>
           <span class="d-segchip" style="display:none"></span>
+          <span class="d-refpill idle">未引用素材</span>
           <span class="d-sp"></span>
-          <button class="d-btn d-alias" type="button"
-            title="别名模式：媒体架登记过的名字（小明 / @小明）直接当引用，在本段里高亮，点标签插进去的也是名字而不是 @图片N">别名：关</button>
-          <button class="d-btn d-save" type="button"
-            title="把当前这句话存成预设">存预设</button>
+          <span class="d-actions">
+            <button class="d-btn d-alias" type="button"
+              title="别名模式：媒体架登记过的名字（小明 / @小明）直接当引用，在本段里高亮，点标签插进去的也是名字而不是 @图片N">别名：关</button>
+            <button class="d-btn d-theme" type="button" title="切换白瓷 / 暗室主题">☾ 暗室</button>
+          </span>
         </div>
-        <div class="bzdesk-chips"></div>
-        <div class="d-toast" style="display:none"></div>
-        <div class="bzdesk-sec">
-          <div class="d-lab">预设 <span class="hint">点一下追加到本段末尾</span></div>
-          <div class="bzdesk-presets"></div>
-        </div>
-        <div class="bzdesk-sec global">
-          <div class="d-lab">片子级 <span class="hint">全片基调，每段都带 · 写 @ 也会送，引用建议写在本段</span></div>
-          <div class="gcast-pwrap d-global-pwrap"></div>
-        </div>
-        <div class="bzdesk-sec d-segsec">
-          <div class="d-lab">本段 <span class="hint">这一段要发生的事 · 输入 @ 弹出素材补全 · 提示词文档（.txt）可直接拖进来</span></div>
-          <div class="gcast-pwrap d-segwrap"></div>
-        </div>
-        <div class="bzdesk-sec d-rwsec">
-          <div class="d-rwrow">
-            <select class="d-rwmodel" title="改写用的编码器模型：加载几秒，切一次换一次"></select>
-            <input type="text" class="d-rwsys" placeholder="系统提示词（留空 = 导演级：结构一字不动，只润色描述句）">
-            <button type="button" class="d-rwbtn">立即改写</button>
+        <div class="bzdesk-body">
+          <div class="bzdesk-card d-asset-card">
+            <div class="bzdesk-card-head">
+              <span class="bzdesk-card-title">参考素材 · 点选插入</span>
+              <span class="bzdesk-card-sp"></span>
+              <button class="d-btn d-preset-toggle" type="button" title="展开或收起快捷预设短语">预设 3 ▾</button>
+              <button class="d-btn d-save" type="button" title="把本段当前文案存成预设">+ 存预设</button>
+            </div>
+            <div class="bzdesk-chips"></div>
+            <div class="d-preset-drawer collapsed">
+              <div class="bzdesk-card-hint">点击预设追加到本段末尾</div>
+              <div class="bzdesk-presets"></div>
+            </div>
+          </div>
+
+          <div class="bzdesk-card d-editor-card">
+            <div class="d-global-bar" role="button" tabindex="0" title="点击展开或收起片子级基调（全片通用）">
+              <span class="d-global-tag">片子级基调</span>
+              <span class="d-global-preview empty">未设置全片基调（点击展开填写）</span>
+              <span class="d-global-toggle">展开 ▾</span>
+            </div>
+            <div class="d-global-body collapsed">
+              <div class="gcast-pwrap d-global-pwrap"></div>
+            </div>
+            <div class="d-seg-area">
+              <div class="d-seg-head">
+                <span class="bzdesk-card-title">本段分镜提示词</span>
+                <span class="bzdesk-card-sp"></span>
+                <span class="bzdesk-card-hint">输入 @ 补全 · 拖入 .txt 剧本</span>
+                <span class="d-charcnt">0 字</span>
+              </div>
+              <div class="gcast-pwrap d-segwrap"></div>
+            </div>
+          </div>
+
+          <div class="bzdesk-card d-rw-card">
+            <div class="d-rwrow">
+              <select class="d-rwmodel" title="改写用的编码器模型：加载几秒，切一次换一次"></select>
+              <input type="text" class="d-rwsys" placeholder="自定义改写指令（留空走导演级规范：结构不动，只润色描述）">
+              <button type="button" class="d-rwbtn">✦ 立即改写</button>
+            </div>
           </div>
         </div>
-        <div class="bzdesk-sec d-checksec" style="display:none">
-          <div class="d-lab">提示词检查 <span class="hint">只报不拦，改词就在上面</span></div>
-          <div class="d-check"></div>
+
+        <div class="bzdesk-console">
+          <div class="d-toast" style="display:none"></div>
+          <div class="d-checksec collapsed">
+            <div class="d-check-head">
+              <span>提示词规范体检明细（只报不拦）</span>
+              <button type="button" class="d-btn d-check-close">收起 ▾</button>
+            </div>
+            <div class="d-check"></div>
+          </div>
+          <div class="d-console-bar">
+            <button type="button" class="d-console-btn" title="点击展开或收起提示词规范体检明细">&gt;_ 规范体检</button>
+            <span class="d-status-pill idle">待填写</span>
+            <span class="d-console-msg">等待输入提示词…</span>
+            <span class="d-console-meta">未绑定工程</span>
+          </div>
         </div>
       `;
 
       const el = {
-        /* 两个编辑区是 .gcast-pwrap 容器，makePromptEditor 的 node 挂进去。
-           类名彼此区分开（片子级 .d-global-pwrap / 本段 .d-segwrap），
-           靠顺序活着的 querySelector 改一次 DOM 就翻车。 */
         segChip: root.querySelector(".d-segchip"),
+        refPill: root.querySelector(".d-refpill"),
         alias: root.querySelector(".d-alias"),
+        themeBtn: root.querySelector(".d-theme"),
+        presetToggle: root.querySelector(".d-preset-toggle"),
+        presetDrawer: root.querySelector(".d-preset-drawer"),
         save: root.querySelector(".d-save"),
         chips: root.querySelector(".bzdesk-chips"),
         toast: root.querySelector(".d-toast"),
+        globalBar: root.querySelector(".d-global-bar"),
+        globalPreview: root.querySelector(".d-global-preview"),
+        globalToggle: root.querySelector(".d-global-toggle"),
+        globalBody: root.querySelector(".d-global-body"),
         globalWrap: root.querySelector(".d-global-pwrap"),
         segWrap: root.querySelector(".d-segwrap"),
+        charCnt: root.querySelector(".d-charcnt"),
         rewriteModel: root.querySelector(".d-rwmodel"),
         rewriteSys: root.querySelector(".d-rwsys"),
         rewriteBtn: root.querySelector(".d-rwbtn"),
         presets: root.querySelector(".bzdesk-presets"),
         checkSec: root.querySelector(".d-checksec"),
+        checkClose: root.querySelector(".d-check-close"),
         check: root.querySelector(".d-check"),
+        consoleBtn: root.querySelector(".d-console-btn"),
+        statusPill: root.querySelector(".d-status-pill"),
+        consoleMsg: root.querySelector(".d-console-msg"),
+        consoleMeta: root.querySelector(".d-console-meta"),
       };
+
+      /* ---- 主题与折叠态持久化（白瓷默认，一键切暗室） ---- */
+      let destroyed = false;
+      const applyTheme = (mode, persist) => {
+        const dark = mode === "dark";
+        root.classList.toggle("is-dark", dark);
+        el.themeBtn.textContent = dark ? "☀ 白瓷" : "☾ 暗室";
+        if (persist) {
+          node.properties = node.properties || {};
+          node.properties.bzd_theme = dark ? "dark" : "light";
+          node.setDirtyCanvas(true, true);
+        }
+      };
+      applyTheme(node.properties?.bzd_theme === "dark" ? "dark" : "light", false);
+      el.themeBtn.addEventListener("click", () => {
+        applyTheme(root.classList.contains("is-dark") ? "light" : "dark", true);
+      });
+
+      let presetsOpen = false;
+      const setPresetsOpen = (open) => {
+        presetsOpen = !!open;
+        el.presetDrawer.classList.toggle("collapsed", !presetsOpen);
+        const cnt = (st.presets || []).length;
+        el.presetToggle.textContent = `预设 ${cnt} ${presetsOpen ? "▴" : "▾"}`;
+        el.presetToggle.classList.toggle("on", presetsOpen);
+      };
+      el.presetToggle.addEventListener("click", () => setPresetsOpen(!presetsOpen));
+
+      let globalOpen = false;
+      const setGlobalOpen = (open) => {
+        globalOpen = !!open;
+        el.globalBody.classList.toggle("collapsed", !globalOpen);
+        el.globalToggle.textContent = globalOpen ? "收起 ▴" : "展开 ▾";
+      };
+      const updateGlobalPreview = () => {
+        const g = (edGlobal ? edGlobal.getText() : (st.global || "")).trim();
+        if (g) {
+          el.globalPreview.textContent = g.replace(/\s+/g, " ");
+          el.globalPreview.classList.remove("empty");
+        } else {
+          el.globalPreview.textContent = "未设置全片基调（点击展开填写）";
+          el.globalPreview.classList.add("empty");
+        }
+      };
+      el.globalBar.addEventListener("click", () => {
+        setGlobalOpen(!globalOpen);
+        if (globalOpen) setTimeout(() => edGlobal?.focus?.(), 0);
+      });
+      el.globalBar.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          setGlobalOpen(!globalOpen);
+        }
+      });
+
+      let checkOpen = false;
+      const setCheckOpen = (open) => {
+        checkOpen = !!open;
+        el.checkSec.classList.toggle("collapsed", !checkOpen);
+      };
+      el.consoleBtn.addEventListener("click", () => setCheckOpen(!checkOpen));
+      el.checkClose.addEventListener("click", () => setCheckOpen(false));
+
+      const updateCharCount = () => {
+        const segLen = edSeg ? edSeg.getText().trim().length : 0;
+        const gLen = edGlobal ? edGlobal.getText().trim().length : 0;
+        el.charCnt.textContent = gLen > 0 ? `${segLen} 字（+全片 ${gLen}）` : `${segLen} 字`;
+      };
+
+      /* 编辑器 / 芯片条 / 面板可滚动区域内拦截滚轮，防止滚动长剧本时误缩放画布 */
+      root.addEventListener("wheel", (e) => {
+        if (e.ctrlKey || e.metaKey) return;
+        let cur = e.target;
+        while (cur && cur !== root.parentElement) {
+          if (cur.scrollHeight > cur.clientHeight + 2) {
+            const ov = getComputedStyle(cur).overflowY;
+            if (ov === "auto" || ov === "scroll") {
+              e.stopPropagation();
+              return;
+            }
+          }
+          cur = cur.parentElement;
+        }
+      }, { passive: true });
 
       let lastGen = null;      // 上次见到的导演台「代际」；变了 = 新建整片 → 清空
       let curKey = "";         // 当前本段写的是哪一段（段身份）
@@ -406,6 +781,8 @@ app.registerExtension({
          整份落 /cglide/store/desk。 */
       let deskSaveTimer = 0;
       function scheduleDeskSave() {
+        /* 切工程 / 拖入视频改名守卫期间严禁落库，防止旧快照写回原工程库。 */
+        if (isProjectSwitching()) return;
         const p = castProject(node);
         const name = (p && p.name) || (st.chain && st.chain.name) || "";
         if (!name) return;
@@ -612,16 +989,17 @@ app.registerExtension({
         return moved;
       }
 
-      const commit = () => {
+      const commit = (opts) => {
         /* 禁止在这里裸调 async syncFromCast()：不 await 会在切段/打字并发窗口里
            拿陈旧的 bzStore.current 异步回写 st.chain.clip，造成后段写回前段错乱。
            这里只同步补片名，段身份统一由串行化的 switchSeg 维护。 */
+        const persist = !(opts && opts.persist === false);
         const pSync = castProjectSafe();
-        if (pSync && pSync.name && !st.chain.name) st.chain.name = pSync.name;
+        if (pSync && pSync.name) st.chain.name = pSync.name;
         if (!dataWidget) dataWidget = node.widgets?.find((w) => w.name === "desk_data");
         if (dataWidget) dataWidget.value = JSON.stringify(st);
         node.setDirtyCanvas(true, true);
-        scheduleDeskSave();    // 防抖落工程库（老工程后端 409 静默，无副作用）
+        if (persist) scheduleDeskSave();    // 读写分离：仅用户编辑落工程库，浏览/切段/对账不写库
         /* 文本变了要广播（20261023）：媒体架上「这一格被本段文案引用没引用」的亮/灰
            靠它实时亮灭。文案台以前什么都不广播，媒体架只能等自己下一次重渲
            （切段 / 落图 / 提交）才知道文案变了 —— 表现是「刚写的 @图片3 不亮」。
@@ -676,6 +1054,8 @@ app.registerExtension({
       function refreshSegChip() {
         const p = castProject(node);
         const id = curKey || keyOf();
+        const nm = (p && p.name) || (st.chain && st.chain.name) || "";
+        el.consoleMeta.textContent = nm ? `${nm} · 已同步` : "独立模式";
         if (!id || !p) {
           el.segChip.style.display = "none";
           el.segChip.title = "";
@@ -781,13 +1161,17 @@ app.registerExtension({
           b.className = "bzdesk-chip";
           if (r.kind === "image") {
             const im = document.createElement("img");
+            im.loading = "lazy";
+            im.decoding = "async";
             im.src = previewURL(r.file);
             b.append(im);
           } else if (r.kind === "video") {
-            const v = document.createElement("video");
-            v.src = viewURL(r.file);
-            v.muted = true; v.preload = "metadata"; v.playsInline = true;
-            b.append(v);
+            /* 轻量化视频角标：不挂载常驻 <video preload="metadata">，
+               彻底消灭芯片重建/多视频时的浏览器解码通道占用与黑屏。 */
+            const g = document.createElement("span");
+            g.className = "glyph vid";
+            g.textContent = "▶";
+            b.append(g);
           } else {
             const g = document.createElement("span");
             g.className = "glyph";
@@ -891,13 +1275,43 @@ app.registerExtension({
         const all = [edGlobal.getText(), edSeg.getText()].join("\n");
         const { slots } = rackSlotsOf(node);
         const tags = effectiveTags(all, slots, st.alias);
+        let imgN = 0, vidN = 0, audN = 0;
         chipEls.forEach((b, token) => {
           const on = tags.has(token);
           b.classList.toggle("on", on);
+          if (on) {
+            if (token.startsWith("@图片")) imgN++;
+            else if (token.startsWith("@视频音频") || token.startsWith("@音频")) audN++;
+            else if (token.startsWith("@视频")) vidN++;
+          }
           b.title = on
             ? `${token} · 已在提示词里（点一下可在光标处再插一次；取消就删掉文本里的 ${token}）`
             : `${token} · 点一下插到光标处（同一素材可引用多次）`;
         });
+        const parts = [];
+        if (imgN) parts.push(`${imgN} 图`);
+        if (vidN) parts.push(`${vidN} 视`);
+        if (audN) parts.push(`${audN} 音`);
+        if (parts.length) {
+          el.refPill.textContent = `已用 ${parts.join(" · ")}`;
+          el.refPill.classList.remove("idle");
+        } else {
+          el.refPill.textContent = chipEls.size ? "未引用素材" : "未接媒体架";
+          el.refPill.classList.add("idle");
+        }
+      }
+
+      /* 高频打字防抖合批：字数与片子级预览即时刷新，全量正则扫描（paintChips / paintCheck）
+         合并到 120ms，消除长剧本快速敲键时的同步卡顿。 */
+      let auxPaintTimer = 0;
+      function scheduleAuxPaint() {
+        clearTimeout(auxPaintTimer);
+        auxPaintTimer = setTimeout(() => {
+          auxPaintTimer = 0;
+          if (destroyed) return;
+          paintChips();
+          paintCheck();
+        }, 120);
       }
 
       /* chip 点击只做「插入」（见上方绑定），同一张图可反复引用；
@@ -908,7 +1322,13 @@ app.registerExtension({
          高亮、@ 补全、悬停预览、纯文本回读都由 makePromptEditor 内置，文案台
          不再自绘高亮层、手写几何命中。词表共用 editorTokens（随媒体架/别名
          开关变化），onChange 直接拿纯文本；外部 setText 不回声。 */
-      const onGlobalChange = (t) => { st.global = t; paintChips(); paintCheck(); commit(); };
+      const onGlobalChange = (t) => {
+        st.global = t;
+        updateGlobalPreview();
+        updateCharCount();
+        scheduleAuxPaint();
+        commit();
+      };
       const onSegChange = (t) => {
         segEditVersion += 1;
         const editVersion = segEditVersion;
@@ -947,8 +1367,8 @@ app.registerExtension({
             }
           }).catch(() => {});
         }
-        paintChips();
-        paintCheck();
+        updateCharCount();
+        scheduleAuxPaint();
         commit();
       };
       /** 外部写入段词（切段装填 / 中央纠词 / 复制段 / 预设追加）。
@@ -962,6 +1382,7 @@ app.registerExtension({
         edSegKey = owner === undefined ? (curKey || "") : String(owner || "");
         if (caret == null) edSeg.setText(t);
         else edSeg.setText(t, caret);
+        updateCharCount();
       }
 
       const edGlobal = makePromptEditor({
@@ -979,8 +1400,21 @@ app.registerExtension({
 
       /* 提示词改写：开关与系统提示词都进 st，跟其它字段一起进 h3_data。
          系统提示词留空 = 后端用内置那段（钉住 <d> / [镜N] / 音效行 / @引用）。 */
+      function syncRewriteModelSelect() {
+        const want = st.rewrite_model || "";
+        if (want && !Array.from(el.rewriteModel.options).some((o) => o.value === want)) {
+          const base = want.replace(/\\/g, "/").split("/").pop();
+          el.rewriteModel.appendChild(
+            Object.assign(document.createElement("option"), {
+              value: want, textContent: base + "（存档所选）",
+            })
+          );
+        }
+        el.rewriteModel.value = want;
+      }
       function paintRewrite() {
         el.rewriteSys.value = st.rewrite_system || "";
+        syncRewriteModelSelect();
       }
       el.rewriteSys.oninput = () => { st.rewrite_system = el.rewriteSys.value; commit(); };
       el.rewriteModel.value = st.rewrite_model || "";
@@ -989,12 +1423,14 @@ app.registerExtension({
          改写照常可用，不让下拉拖垮主功能。 */
       (async () => {
         const put = (opts) => {
+          if (destroyed) return;
           el.rewriteModel.replaceChildren(...opts.map(([v, t]) =>
             Object.assign(document.createElement("option"), { value: v, textContent: t })));
-          el.rewriteModel.value = st.rewrite_model || "";
+          syncRewriteModelSelect();
         };
         try {
           const r = await api.fetchApi("/csglide_desk/models");
+          if (destroyed) return;
           const d = await r.json();
           const list = Array.isArray(d.models) ? d.models : [];
           const def = String(d.default || "");
@@ -1007,10 +1443,9 @@ app.registerExtension({
           put(opts);
         } catch (_) { put([["", "默认模型"]]); }
       })();
-      /* 改写结果/错误写进「提示词检查」框：toast 会被其它消息盖掉，
-         检查框常驻且用户本来就会往这里看。用户一打字就会被正常检查刷新掉。 */
+      /* 改写结果/错误写进「提示词检查」框，并同步到底部控制台摘要。 */
       function sayCheck(msg, bad) {
-        el.checkSec.style.display = "";
+        setCheckOpen(true);
         const item = document.createElement("div");
         item.className = "d-crow " + (bad ? "warn" : "ok");
         const b = document.createElement("b");
@@ -1019,6 +1454,8 @@ app.registerExtension({
         s.textContent = " " + msg;
         item.append(b, s);
         el.check.prepend(item);
+        el.consoleMsg.textContent = msg;
+        el.consoleMsg.classList.toggle("bad", !!bad);
       }
 
       /* 「立即改写」按钮：不走画布运行通道，直接调后端 HTTP 接口改写本段，
@@ -1069,6 +1506,8 @@ app.registerExtension({
           if (edSegKey === k) setSegText(d.text, null, k);
           const nm = projName();
           if (nm && k) pushSegText(nm, k, d.text, { allowEmpty: true, retryOnConflict: true });
+          paintChips();
+          paintCheck({ force: true });
           commit();
           /* 后端日志里的 ⚠（例如「本次没有参考图」）一并摆到检查框：
              这是改写质量的前置条件，用户不看日志就不知道。 */
@@ -1155,24 +1594,20 @@ app.registerExtension({
         if (!(st.presets || []).length) {
           const s = document.createElement("span");
           s.className = "bzdesk-empty";
-          s.textContent = "还没有预设 —— 写好一句话点「存预设」";
+          s.textContent = "还没有预设 —— 写好一句话点「+ 存预设」";
           el.presets.append(s);
         }
+        el.presetToggle.textContent = `预设 ${(st.presets || []).length} ${presetsOpen ? "▴" : "▾"}`;
       }
 
-      /* 打字收口已由两个编辑器的 onChange（onGlobalChange / onSegChange）负责，
-         不再需要 textarea 时代的 onEdit 轮询两个框。 */
-
-      /* ---- 提示词检查 ----
-         这一块原先挂在导演台。但词在哪，检查就该在哪：在导演台看到"台词超时 /
-         缺字段"却改不了词，只能记住警告再跑来改，警告等于白报。
-         规则也不抄第二份（共用 csglide_prompt_check.js）—— 抄了迟早两边算出
-         不一样的结论。
-         片段时长这里拿不到（画布与帧数在导演台），传 0：共享模块会跳过时长那
-         一项，不去报一个必然是红的"台词超出片段时长"。 */
-      function paintCheck() {
+      /* ---- 提示词检查（签名去重 + 吸底 >_ 状态胶囊同步） ---- */
+      let lastCheckSig = "";
+      function paintCheck(opts) {
         const text = [edGlobal.getText(), edSeg.getText()].join("\n").trim();
         const rows = promptCheck(text, 0);
+        const sig = rows.map((r) => `${r.state}:${r.label}:${r.text}`).join("|");
+        if (!opts?.force && sig === lastCheckSig) return;
+        lastCheckSig = sig;
         el.check.replaceChildren();
         rows.forEach((r) => {
           const item = document.createElement("div");
@@ -1184,9 +1619,24 @@ app.registerExtension({
           item.append(b, s);
           el.check.append(item);
         });
-        /* 没查出问题就整块收掉：空着一条边框占位比没有更糟，用户会以为
-           "有东西我没看见"。 */
-        el.checkSec.style.display = rows.length ? "" : "none";
+        el.consoleMsg.classList.remove("bad");
+        if (!rows.length) {
+          el.statusPill.className = "d-status-pill idle";
+          el.statusPill.textContent = "待填写";
+          el.consoleMsg.textContent = "等待输入提示词…";
+          setCheckOpen(false);
+          return;
+        }
+        const warns = rows.filter((r) => r.state === "warn");
+        if (warns.length) {
+          el.statusPill.className = "d-status-pill warn";
+          el.statusPill.textContent = `${warns.length} 项建议`;
+          el.consoleMsg.textContent = `${warns[0].label}：${warns[0].text}`;
+        } else {
+          el.statusPill.className = "d-status-pill ok";
+          el.statusPill.textContent = "全部通过";
+          el.consoleMsg.textContent = rows.map((r) => r.text).slice(0, 3).join(" · ");
+        }
       }
 
       /** 切段：把当前框里的词先存进旧段，再换上新段的词。
@@ -1235,8 +1685,9 @@ app.registerExtension({
             edReady = false;
             edSegDirty = false;
             edGlobal.setText("");
+            updateGlobalPreview();
             setSegText("", null, "");
-            commit();
+            commit({ persist: false });
             renderPresets();
           }
         }
@@ -1255,7 +1706,7 @@ app.registerExtension({
             if (curKey && edReady) {
               st.segs[curKey] = edSeg.getText();
               const nmO = projName();
-              if (nmO) pushSegText(nmO, curKey, st.segs[curKey]);
+              if (nmO && !isProjectSwitching()) pushSegText(nmO, curKey, st.segs[curKey]);
             }
             curKey = ok0;
             edReady = true;
@@ -1293,9 +1744,9 @@ app.registerExtension({
            正常路径存旧段。curKey===k 时再存一遍是无害重复，跳过。 */
         if (curKey && edReady && curKey !== k) {
           st.segs[curKey] = edSeg.getText();
-          /* 离开旧段：把旧段词补回中央（空不覆盖，防竞态抹词）。 */
+          /* 离开旧段：把旧段词补回中央（空不覆盖，防竞态抹词；切工程期禁写）。 */
           const nm0 = projName();
-          if (nm0) pushSegText(nm0, curKey, st.segs[curKey]);
+          if (nm0 && !isProjectSwitching()) pushSegText(nm0, curKey, st.segs[curKey]);
         }
         /* 编辑器先装填、段身份后就位 —— 顺序不能反（20261017 根因修复）。
            反过来的顺序是「先赋 curKey，再 await pullSegFor 网络往返填编辑器」，
@@ -1316,21 +1767,25 @@ app.registerExtension({
                 补回中央，否则一刷新又没了。 */
         const central = isRealCid(k) ? await pullSegFor(k) : null;
         if (editVersion !== segEditVersion) return;
-        /* 临时键（新段还没登记）不去问中央：它不是段身份，问了只会让后端给
-           一个不存在的 cid 现场补建 binding，反而造出一条假档案行。 */
-        /* 无条件打：以前只在"不一致"时打，一致就静默，用户根本看不出 B1 在跑。
-           这条是 B1 的**心跳** —— 控制台搜 "[B1]" 没有它，就是没生效。 */
+        /* 单调版本号 + 精确段级待写守卫：只检查本段是否真有在途 pushSegText，
+           绝不用全片整包键 projectStore.hasPendingWrite(nm, "desk")（它只存
+           global/alias/presets，每次 commit 都会挂 700ms，会误杀刷新后的段词回填）。 */
+        const nmCheck = projName();
+        const localRev = (nmCheck && k) ? segRev(nmCheck, k) : null;
+        const centralRev = (central && typeof central.desk_rev === "number") ? central.desk_rev : null;
+        const staleCentral = (localRev != null && centralRev != null && centralRev < localRev);
+        const pendingLocal = !!(edSegDirty || (nmCheck && k && hasPendingSegWrite(nmCheck, k)));
         console.log("[B1] 段词对账:", k,
                     "中央=" + (central ? ((central.desk_text || "").length + "字") : "没拿到"),
                     "本地=" + ((st.segs[k] || "").length + "字"));
-        if (central && typeof central.desk_text === "string" && central.desk_text) {
+        if (central && typeof central.desk_text === "string" && central.desk_text && !staleCentral && !pendingLocal) {
           if ((st.segs[k] || "") !== central.desk_text) {
             console.log("[B1] 段词以中央为准:", k,
                         "中央", central.desk_text.length, "字 / 本地",
                         (st.segs[k] || "").length, "字");
           }
           st.segs[k] = central.desk_text;
-        } else if (central && k && (st.segs[k] || "")) {
+        } else if (central && k && (st.segs[k] || "") && !staleCentral && !pendingLocal && !isProjectSwitching()) {
           const nm1 = projName();
           if (nm1) pushSegText(nm1, k, st.segs[k]);
         }
@@ -1349,11 +1804,9 @@ app.registerExtension({
         refreshSegChip();
         paintChips();
         paintCheck();        // 换段 = 换了一段词，检查跟着换
-        /* 切段必须落盘 desk_data：后端读的是 widget 里的 chain.clip 来认段，
-           只改内存 st 不写 widget，渲染提交（graphToPrompt）拿到的还是旧段
-           —— 三段渲染全用同一段的提示词（20261012 渲染日志铁证：
-           第 2 段渲染时文案台输出「段 clip_0003」）。 */
-        commit();
+        /* 切段必须更新 desk_data widget（后端读 chain.clip 认段），但不应写库（persist: false）：
+           只读切段/刷新/切网页回来绝不触发 scheduleDeskSave() 往后端写覆盖。 */
+        commit({ persist: false });
       }
 
       /** 中央工程状态层（projectStore）按段身份读本段段词。
@@ -1447,6 +1900,7 @@ app.registerExtension({
          这个开关只管文案台怎么显示和怎么写。 */
       const paintAlias = () => {
         el.alias.textContent = `别名：${st.alias ? "开" : "关"}`;
+        el.alias.classList.toggle("on", !!st.alias);
       };
       el.alias.addEventListener("click", () => {
         st.alias = !st.alias;
@@ -1493,16 +1947,60 @@ app.registerExtension({
         storeName = name;
         if (!name) return;
         offStore = bzStore.subscribe(name, (d) => {
-          if (node.flags?.collapsed || d.immediate) return;
+          if (!node.graph || node.flags?.collapsed || d.immediate) return;
           void enqueueSwitch();
         });
       };
       ensureSub();
       const offCast = onCastChange((d) => {
+        if (!node.graph) return;
         console.log("[联动] 文案台收到", d.reason || "?", "name=" + (d.name || ""), "clip=" + (d.clip || ""), "折叠=" + !!node.flags?.collapsed);
-        if (node.flags?.collapsed) { console.warn("[联动] 文案台跳过: 节点折叠"); return; }
         const cp = castProject(node);
         if (!cp || d.name !== cp.name) { console.warn("[联动] 文案台跳过: 名字不匹配 d.name=" + (d.name || "") + " cp.name=" + (cp && cp.name || "无")); return; }
+        const nextProjKey = projectKeyOf({ uid: d.uid || cp.uid, name: d.name || cp.name });
+        if (d.reason === "project" && d.name) {
+          /* 新建工程（数据层隔离，即使节点折叠也必须清零）：无条件同步片名与工程身份，清掉上个工程旧段词。 */
+          const keepPresets = st.presets;
+          st = blankState();
+          st.presets = keepPresets;
+          st.chain.name = String(d.name);
+          st.project_key = nextProjKey;
+          if (typeof d.gen === "number" && d.gen > 0) lastGen = d.gen;
+          paintRewrite();
+          curKey = "";
+          edSegKey = "";
+          reconciledKey = "";
+          edReady = false;
+          edSegDirty = false;
+          edGlobal.setText("");
+          updateGlobalPreview();
+          setSegText("", null, "");
+          commit({ persist: false });
+          renderPresets();
+          ensureSub();
+          return;
+        }
+        if (d.reason === "project_switch") {
+          if (nextProjKey) st.project_key = nextProjKey;
+          if (typeof d.gen === "number" && d.gen > 0) lastGen = d.gen;
+          ensureSub();
+          if (node.flags?.collapsed) return;
+        } else {
+          if (nextProjKey && st.project_key && !sameProjectKey(st.project_key, nextProjKey)) {
+            console.warn("[隔离] 文案台检测到工程身份变化，自动清空旧工程残留:", st.project_key, "→", nextProjKey);
+            const keepPresets = st.presets;
+            st = blankState();
+            st.presets = keepPresets;
+            st.chain.name = String(d.name || cp.name || "");
+            st.project_key = nextProjKey;
+            curKey = ""; edSegKey = ""; reconciledKey = ""; edReady = false; edSegDirty = false;
+            edGlobal.setText(""); updateGlobalPreview(); setSegText("", null, "");
+            commit({ persist: false });
+          } else if (nextProjKey && !st.project_key) {
+            st.project_key = nextProjKey;
+          }
+          if (node.flags?.collapsed) { console.warn("[联动] 文案台跳过: 节点折叠"); return; }
+        }
         ensureSub();
         /* 段没变 → pollOnce 里的 renderChips 会整条重建素材条（几十个 chip），
            而 switchSeg 进去也是空转早退。这一条广播没有新信息就跳过
@@ -1520,7 +2018,7 @@ app.registerExtension({
         void pollOnce(target);
       });
       const offRack = onRackChange((d) => {
-        if (node.flags?.collapsed) return;
+        if (!node.graph || node.flags?.collapsed) return;
         const w = rackNodeOf(node);
         if (w && d.node != null && w.id !== d.node) return;
         renderChips();
@@ -1672,9 +2170,12 @@ app.registerExtension({
 
       const onRemoved = nodeType.prototype.onRemoved;
       node.onRemoved = function () {
+        destroyed = true;
         if (offStore) { try { offStore(); } catch (_) {} offStore = null; }
         try { offCast(); offRack(); } catch (_) {}
-        /* 停掉素材条就绪兜底轮询，避免节点销毁后定时器残留 */
+        /* 停掉全部定时器，避免节点销毁后残留回调 */
+        if (deskSaveTimer) { clearTimeout(deskSaveTimer); deskSaveTimer = 0; }
+        if (auxPaintTimer) { clearTimeout(auxPaintTimer); auxPaintTimer = 0; }
         if (chipKickTimer) { clearTimeout(chipKickTimer); chipKickTimer = null; }
         if (segKickTimer) { clearTimeout(segKickTimer); segKickTimer = null; }
         if (toastTimer) { clearTimeout(toastTimer); toastTimer = 0; }
@@ -1686,17 +2187,33 @@ app.registerExtension({
       const w = node.addDOMWidget("desk_ui", "div", root, {
         serialize: false, hideOnZoom: false,
       });
-      /* 报固定小值 minHeight（不是内容高）：前端拖拽以 node.computeSize()
-         （各 widget minHeight 之和）做下限钳制，报内容峰值节点就永远拖不矮。
-         报小值 + maxHeight 无限，布局让面板填满节点主体，收短后内容在面板里
-         滚动、不塌陷。 */
       w.computeLayoutSize = () => ({ minHeight: MIN_FLOOR_H, maxHeight: void 0, minWidth: 0 });
 
-      /* 建节点/读档后长一次，给个装得下内容的起点（只增不减）；此后不再自动
-         改高，高度全归用户。scrollHeight 取内容实高，offsetHeight 兜底。 */
+      /* 铁律：onResize 宽度真值双写 + _bz_fixingW 防重入守护，防止 Alt 复制 / Vue 默认布局把宽度压窄 */
+      const origOnResize = node.onResize;
+      node.onResize = function (size) {
+        const ret = origOnResize?.apply(this, arguments);
+        if (this.flags?.collapsed || this._bz_fixingW) return ret;
+        const curW = Math.round(size?.[0] || this.size?.[0] || 0);
+        const curH = Math.round(size?.[1] || this.size?.[1] || MIN_H);
+        const isUser = typeof app !== "undefined" && app.canvas && app.canvas.resizing_node === this;
+        this.properties = this.properties || {};
+        if (isUser) {
+          if (curW >= MIN_SAFE_W) this.properties.bzd_w = curW;
+        } else {
+          const wantW = Math.max(MIN_SAFE_W, Number(this.properties.bzd_w) || MIN_W);
+          if (curW > 0 && Math.abs(curW - wantW) > 4) {
+            this._bz_fixingW = true;
+            try { this.setSize?.([wantW, Math.max(MIN_FLOOR_H + 60, curH)]); }
+            finally { this._bz_fixingW = false; }
+          }
+        }
+        return ret;
+      };
+
       const fit = () => {
         requestAnimationFrame(() => {
-          if (node.flags?.collapsed) return;
+          if (destroyed || node.flags?.collapsed) return;
           const contentH = Math.ceil(Math.max(root.scrollHeight || 0, root.offsetHeight || 0));
           if (!contentH) return;
           const head = (typeof LiteGraph !== "undefined" && LiteGraph.NODE_TITLE_HEIGHT) || 30;
@@ -1704,30 +2221,27 @@ app.registerExtension({
           if (needH > (node.size?.[1] || 0) + 1) node.setSize?.([node.size[0], Math.ceil(needH)]);
         });
       };
-      /* DOM widget 的包裹层设 none，点击才能落回画布；面板根恢复 auto，
-         内部子元素照常可点（与媒体架同一手法）。 */
       requestAnimationFrame(() => {
         const wrap = root.parentElement;
         if (wrap && wrap.classList.contains("dom-widget")) wrap.style.pointerEvents = "none";
       });
 
       edGlobal.setText(st.global || "");
+      updateGlobalPreview();
+      updateCharCount();
       paintAlias();
       switchSeg();
       renderChips();
       renderPresets();
       paintChips();
       paintCheck();
-      /* 立刻再同步一次：castProject 要等画布上导演台节点建好才拿得到，
-         建面板这一刻往往还没有。用 setTimeout 而非 rAF：标签页在后台时
-         rAF 被暂停，素材条兜底会整段不启动（setTimeout 后台仍执行）。 */
       setTimeout(async () => {
+        if (destroyed) return;
         await switchSeg();
-        /* 素材条就绪：先刷一次，再由 kickChipsUntilReady 兜底到媒体架就绪；
-           主通道是媒体架 onConfigure 广播的 bz:rack-change（见 onRackChange）。 */
         kickChipsUntilReady();
       }, 0);
-      node.setSize?.([MIN_W, MIN_H]);
+      const initW = Math.max(MIN_SAFE_W, Number(node.properties?.bzd_w) || MIN_W);
+      node.setSize?.([initW, MIN_H]);
       fit();
 
       /* 工程库启动灌库（hydrate）：用库里的文案整份替换内存，再重绘。
@@ -1738,6 +2252,8 @@ app.registerExtension({
         const incoming = JSON.parse(JSON.stringify(desk));
         const chain = Object.assign({}, st.chain || {}, incoming.chain || {});
         st = Object.assign(blankState(), incoming, { chain });
+        const _hdKey = projectKeyOf(castProject(node));
+        if (_hdKey) st.project_key = _hdKey;
         paintRewrite();
         if (!dataWidget) dataWidget = node.widgets?.find((w) => w.name === "desk_data");
         if (dataWidget) dataWidget.value = JSON.stringify(st);
@@ -1748,6 +2264,8 @@ app.registerExtension({
         edSegDirty = false;   // 脏位同理作废：编辑器内容与段表已无对应关系
         lastGen = null;
         edGlobal.setText(st.global || "");
+        updateGlobalPreview();
+        updateCharCount();
         paintAlias();
         renderPresets();
         /* 走串行链，不裸调 switchSeg：hydrate 之后 replayCurrent 会紧接着
@@ -1828,6 +2346,7 @@ app.registerExtension({
             alias: st.alias === true,
             chain: { name: String((st.chain && st.chain.name) || ""),
                      clip: String((st.chain && st.chain.clip) || "") },
+            project_key: String(st.project_key || ""),
             curKey: String(curKey || ""),
           };
         },
@@ -1853,7 +2372,16 @@ app.registerExtension({
         lastGen = null;           // 代际也重新认识，避免读档后被误判为「新建」
         segKickRetry = 0;         // 读档 = 新一轮等待，兜底轮询的额度重置
         edGlobal.setText(st.global || "");
+        updateGlobalPreview();
+        updateCharCount();
         paintAlias();             // 别名开关要跟着存档一起回来
+        applyTheme(this.properties?.bzd_theme === "dark" ? "dark" : "light", false);
+        const savedW = Math.max(MIN_SAFE_W, Number(this.properties?.bzd_w) || MIN_W);
+        if (this.size && Math.abs((this.size[0] || 0) - savedW) > 4) {
+          this._bz_fixingW = true;
+          try { this.setSize?.([savedW, Math.max(MIN_H, this.size[1] || MIN_H)]); }
+          finally { this._bz_fixingW = false; }
+        }
         /* 恢复时以**自己存的段身份**为准（20261023 骨架修复）。
            后端 compose 认段用的就是 desk_data 里的 chain.clip
            （见 csglide_desk.py：cid = st["chain"]["clip"]），刷新必须重现保存

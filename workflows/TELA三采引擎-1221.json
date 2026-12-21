@@ -1,0 +1,1036 @@
+{
+  "id": "2ae13388-9db9-41f3-9e47-6d19cba59706",
+  "revision": 0,
+  "last_node_id": 892,
+  "last_link_id": 1219,
+  "nodes": [
+    {
+      "id": 257,
+      "type": "CSGlideH3MediaRackCS",
+      "pos": [
+        2128.5828623855105,
+        2663.8485877574685
+      ],
+      "size": [
+        514.2220420057896,
+        1048.1639525129317
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "CSGlideH3MediaRackCS",
+        "gmr_theme": "dark",
+        "ue_properties": {
+          "widget_ue_connectable": {},
+          "input_ue_unconnectable": {},
+          "version": "7.8"
+        }
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "参考素材",
+          "type": "H3_REFS",
+          "links": [
+            709
+          ]
+        },
+        {
+          "name": "参考音频",
+          "type": "AUDIO",
+          "links": []
+        }
+      ],
+      "widgets_values": [
+        "{\"slots\":{\"images\":[],\"videos\":[],\"audios\":[]},\"fps\":0,\"audio_out\":0,\"segs\":{\"clip_0001\":{\"slots\":{\"images\":[],\"videos\":[],\"audios\":[]},\"fps\":0,\"audio_out\":0}},\"cur\":\"clip_0001\",\"ref_audio_seconds\":0,\"shared\":false,\"project_key\":\"uid:9638d92b443c48b4a64e2cb516da4d1d\",\"chain\":{\"name\":\"\",\"clip\":\"clip_0001\"}}",
+        ""
+      ],
+      "widgets_values_named": {
+        "rack_data": "{\"slots\":{\"images\":[],\"videos\":[],\"audios\":[]},\"fps\":0,\"audio_out\":0,\"segs\":{\"clip_0001\":{\"slots\":{\"images\":[],\"videos\":[],\"audios\":[]},\"fps\":0,\"audio_out\":0}},\"cur\":\"clip_0001\",\"ref_audio_seconds\":0,\"shared\":false,\"project_key\":\"uid:9638d92b443c48b4a64e2cb516da4d1d\",\"chain\":{\"name\":\"\",\"clip\":\"clip_0001\"}}",
+        "gmr_ui": ""
+      }
+    },
+    {
+      "id": 507,
+      "type": "CSGlideDeskCS",
+      "pos": [
+        2670.8780062756573,
+        2663.8485877574685
+      ],
+      "size": [
+        540,
+        1048
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "CSGlideDeskCS",
+        "bzd_theme": "dark"
+      },
+      "inputs": [
+        {
+          "name": "参考素材",
+          "shape": 7,
+          "type": "H3_REFS",
+          "link": 709
+        },
+        {
+          "name": "外接提示词",
+          "shape": 7,
+          "type": "STRING",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "参考素材",
+          "type": "H3_REFS",
+          "links": [
+            847
+          ]
+        },
+        {
+          "name": "提示词",
+          "type": "STRING",
+          "links": [
+            848
+          ]
+        }
+      ],
+      "widgets_values": [
+        "{\"chain\":{\"name\":\"未命名工程 32\",\"clip\":\"clip_0001\",\"shot\":\"5x9e96g\"},\"global\":\"\",\"segs\":{},\"alias\":false,\"presets\":[\"镜头缓慢推进，主体保持在画面中央\",\"手持感轻微晃动，环境光偏冷\",\"固定机位，人物从画面左侧入画\"],\"rewrite_system\":\"\",\"rewrite_model\":\"\",\"project_key\":\"uid:9638d92b443c48b4a64e2cb516da4d1d\"}",
+        ""
+      ],
+      "widgets_values_named": {
+        "desk_data": "{\"chain\":{\"name\":\"未命名工程 32\",\"clip\":\"clip_0001\",\"shot\":\"5x9e96g\"},\"global\":\"\",\"segs\":{},\"alias\":false,\"presets\":[\"镜头缓慢推进，主体保持在画面中央\",\"手持感轻微晃动，环境光偏冷\",\"固定机位，人物从画面左侧入画\"],\"rewrite_system\":\"\",\"rewrite_model\":\"\",\"project_key\":\"uid:9638d92b443c48b4a64e2cb516da4d1d\"}",
+        "desk_ui": ""
+      }
+    },
+    {
+      "id": 592,
+      "type": "CSGlideCastCS",
+      "pos": [
+        3278.565586180435,
+        2663.8348862202092
+      ],
+      "size": [
+        1070.1372394857426,
+        1048.177654050191
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "CSGlideCastCS",
+        "gcast_project": {
+          "name": "未命名工程 20",
+          "shots": [
+            {
+              "id": "nzjlz3g",
+              "name": "",
+              "state": {
+                "mode": "ref2va",
+                "width": 1344,
+                "height": 768,
+                "ratio": "16:9",
+                "length": 481,
+                "pin_head": 0,
+                "pin_tail": 0,
+                "ref_image_size": "match",
+                "ref_video_size": 768,
+                "ref_video_fps": 24,
+                "ref_scale_hd": 1,
+                "ref_encode_mode": "video",
+                "ref_video_compress": "balanced",
+                "pace": 2.5,
+                "prompt": "",
+                "slots": {
+                  "first": {},
+                  "last": {},
+                  "images": [
+                    {},
+                    {},
+                    {},
+                    {},
+                    {},
+                    {},
+                    {},
+                    {},
+                    {}
+                  ],
+                  "videos": [
+                    {},
+                    {},
+                    {}
+                  ],
+                  "audios": [
+                    {},
+                    {},
+                    {}
+                  ]
+                },
+                "cont": {
+                  "mode": "latent"
+                },
+                "push_whole": false,
+                "chain": {
+                  "name": "未命名工程 20",
+                  "clip": "clip_0001",
+                  "shot": "nzjlz3g"
+                },
+                "run_result": null,
+                "stage_flow": null
+              },
+              "rack": {
+                "slots": {
+                  "images": [
+                    {
+                      "alias": [
+                        "男战士"
+                      ],
+                      "file": "cglide/未命名工程 20/男战士.jpg"
+                    },
+                    {
+                      "alias": [
+                        "女战士"
+                      ],
+                      "file": "cglide/未命名工程 20/女战士.jpg"
+                    },
+                    {
+                      "alias": [
+                        "蓝发人鱼女仆三视图 (1)"
+                      ],
+                      "file": "cglide/未命名工程 20/蓝发人鱼女仆三视图 (1).png"
+                    },
+                    {
+                      "alias": [
+                        "HXS7jF3bsAEiD4l"
+                      ],
+                      "file": "cglide/未命名工程 20/HXS7jF3bsAEiD4l.jpg"
+                    },
+                    {
+                      "alias": [
+                        "生成高清图片"
+                      ],
+                      "file": "cglide/未命名工程 20/生成高清图片.png"
+                    },
+                    {
+                      "alias": [
+                        "生成同风格色调新图 (1)"
+                      ],
+                      "file": "cglide/未命名工程 20/生成同风格色调新图 (1).png"
+                    },
+                    {
+                      "alias": [
+                        "生成图片"
+                      ],
+                      "file": "cglide/未命名工程 20/生成图片.png"
+                    },
+                    {
+                      "alias": [
+                        "天穹孔雀灵翼召唤玄机图"
+                      ],
+                      "file": "cglide/未命名工程 20/天穹孔雀灵翼召唤玄机图.png"
+                    },
+                    {
+                      "alias": [
+                        "微信图片_20261209105858_59709_3879"
+                      ],
+                      "file": "cglide/未命名工程 20/微信图片_20261209105858_59709_3879.png"
+                    },
+                    {
+                      "alias": [
+                        "微信图片_20261209105859_59710_3879"
+                      ],
+                      "file": "cglide/未命名工程 20/微信图片_20261209105859_59710_3879.png"
+                    },
+                    {
+                      "alias": [
+                        "雨夜翡翠丛林极速追驰"
+                      ],
+                      "file": "cglide/未命名工程 20/雨夜翡翠丛林极速追驰.png"
+                    }
+                  ],
+                  "videos": [],
+                  "audios": []
+                },
+                "fps": 0,
+                "audio_out": 0
+              }
+            }
+          ],
+          "idx": 0,
+          "gen": 291
+        },
+        "gcast_theme": "dark",
+        "gcast_h": 1048,
+        "gcast_run_mode": "all",
+        "gcast_s3_mode": "video",
+        "bzStageFlow": {
+          "sel": 2,
+          "toggles": {
+            "1": true,
+            "2": true,
+            "4": false,
+            "7": false,
+            "8": true,
+            "9": false,
+            "10": false,
+            "11": false
+          }
+        },
+        "bzMuteOrig": {},
+        "bzsHiddenRows": 5,
+        "gcast_staged_vram": false
+      },
+      "inputs": [
+        {
+          "label": "模型",
+          "name": "model",
+          "type": "MODEL",
+          "link": null
+        },
+        {
+          "label": "CLIP",
+          "name": "clip",
+          "type": "CLIP",
+          "link": null
+        },
+        {
+          "label": "视频VAE",
+          "name": "vae",
+          "type": "VAE",
+          "link": null
+        },
+        {
+          "label": "H3数据",
+          "name": "h3_data",
+          "type": "STRING",
+          "widget": {
+            "name": "h3_data"
+          },
+          "link": null
+        },
+        {
+          "label": "音频VAE",
+          "name": "audio_vae",
+          "shape": 7,
+          "type": "VAE",
+          "link": null
+        },
+        {
+          "label": "首帧",
+          "name": "first_frame",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "label": "尾帧",
+          "name": "last_frame",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "label": "参考素材",
+          "name": "refs",
+          "shape": 7,
+          "type": "H3_REFS",
+          "link": 847
+        },
+        {
+          "label": "外接提示词",
+          "name": "prompt_text",
+          "shape": 7,
+          "type": "STRING",
+          "link": 848
+        },
+        {
+          "label": "🎛️ 外接导演配置",
+          "name": "h3_override",
+          "shape": 7,
+          "type": "STRING",
+          "link": null
+        },
+        {
+          "label": "可选引擎",
+          "name": "tela_engine",
+          "shape": 7,
+          "type": "BZ_TELA_CONFIG",
+          "link": 1200
+        }
+      ],
+      "outputs": [
+        {
+          "label": "模型",
+          "name": "模型",
+          "type": "MODEL",
+          "links": []
+        },
+        {
+          "name": "正面条件",
+          "type": "CONDITIONING",
+          "links": []
+        },
+        {
+          "name": "正面条件·二采三采",
+          "type": "CONDITIONING",
+          "links": []
+        },
+        {
+          "name": "潜空间",
+          "type": "LATENT",
+          "links": []
+        },
+        {
+          "name": "总帧数",
+          "type": "INT",
+          "links": []
+        },
+        {
+          "name": "秒数",
+          "type": "FLOAT",
+          "links": null
+        },
+        {
+          "name": "重叠帧",
+          "type": "INT",
+          "links": null
+        },
+        {
+          "label": "整片",
+          "name": "整片",
+          "type": "VIDEO",
+          "links": [
+            1211
+          ]
+        },
+        {
+          "label": "📥 本段一采潜空间",
+          "name": "本段一采潜空间",
+          "type": "LATENT",
+          "links": []
+        },
+        {
+          "label": "📥 本段二采潜空间",
+          "name": "本段二采潜空间",
+          "type": "LATENT",
+          "links": []
+        },
+        {
+          "label": "📥 本段二采视频",
+          "name": "本段二采视频",
+          "type": "VIDEO",
+          "links": null
+        },
+        {
+          "label": "📥 本段二采视频",
+          "name": "下游潜空间",
+          "type": "LATENT",
+          "links": []
+        },
+        {
+          "label": "",
+          "name": "下游视频",
+          "type": "VIDEO",
+          "links": null
+        },
+        {
+          "label": "🧬 整片潜空间",
+          "name": "whole_film_latent",
+          "type": "LATENT",
+          "links": []
+        }
+      ],
+      "widgets_values": [
+        "{\"mode\":\"ref2va\",\"width\":1344,\"height\":768,\"ratio\":\"16:9\",\"length\":481,\"pin_head\":0,\"pin_tail\":0,\"ref_image_size\":\"match\",\"ref_video_size\":768,\"ref_video_fps\":24,\"ref_scale_hd\":1,\"ref_encode_mode\":\"video\",\"ref_video_compress\":\"balanced\",\"pace\":2.5,\"prompt\":\"\",\"slots\":{\"first\":{},\"last\":{},\"images\":[{},{},{},{},{},{},{},{},{}],\"videos\":[{},{},{}],\"audios\":[{},{},{}]},\"cont\":{\"mode\":\"latent\"},\"push_whole\":false,\"chain\":{\"name\":\"未命名工程 20\",\"clip\":\"\",\"shot\":\"nzjlz3g\"},\"run_result\":null,\"stage_flow\":null}",
+        ""
+      ],
+      "widgets_values_named": {
+        "h3_data": "{\"mode\":\"ref2va\",\"width\":1344,\"height\":768,\"ratio\":\"16:9\",\"length\":481,\"pin_head\":0,\"pin_tail\":0,\"ref_image_size\":\"match\",\"ref_video_size\":768,\"ref_video_fps\":24,\"ref_scale_hd\":1,\"ref_encode_mode\":\"video\",\"ref_video_compress\":\"balanced\",\"pace\":2.5,\"prompt\":\"\",\"slots\":{\"first\":{},\"last\":{},\"images\":[{},{},{},{},{},{},{},{},{}],\"videos\":[{},{},{}],\"audios\":[{},{},{}]},\"cont\":{\"mode\":\"latent\"},\"push_whole\":false,\"chain\":{\"name\":\"未命名工程 20\",\"clip\":\"\",\"shot\":\"nzjlz3g\"},\"run_result\":null,\"stage_flow\":null}",
+        "h3_ui": ""
+      }
+    },
+    {
+      "id": 879,
+      "type": "BanZhang_H3TelaEngine",
+      "pos": [
+        1304.7027731425292,
+        2663.8348862202092
+      ],
+      "size": [
+        789,
+        856
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "properties": {
+        "bzTelaWidth": 789,
+        "Node name for S&R": "BanZhang_H3TelaEngine",
+        "bzTelaSettings": {
+          "enabled": true,
+          "model": "MiniMax-H3\\minimax_h3_hybrid_fl2va_ref2va_b25-49.safetensors",
+          "lora": "MiniMax-H3\\4步电影高清化-v16.safetensors",
+          "strength": 1,
+          "steps": 4,
+          "noise_seed_value": 0,
+          "scale_2": 1.5,
+          "denoise_2": 0.7,
+          "scale_3": 1.5,
+          "denoise_3": 0.5,
+          "stage_count": 1,
+          "sampler": "lcm",
+          "scheduler": "12/3",
+          "custom_sigmas": "1.000, 0.890, 0.699, 0.392, 0.0",
+          "lora_stack": "[{\"on\":true,\"file\":\"MiniMax-H3\\\\4-6步电影高清化-v20.safetensors\",\"strength\":1}]",
+          "text_encoder": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+          "video_vae": "minimax_h3_video_vae_int8_convrot.safetensors",
+          "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
+          "spark": true,
+          "spark_topk": 0.2,
+          "spark_warmup": 0.2,
+          "vram_budget": "24gb",
+          "steps_2": 3,
+          "steps_3": 2,
+          "upscaler": "关闭",
+          "plato_key": "无",
+          "quant_dit": "自动",
+          "window_frames": 0,
+          "window_overlap": 22,
+          "window_blend": "auto",
+          "ref_tokens": "full",
+          "ref_cache": "auto",
+          "opt_mode": "智能自动",
+          "relay_mode": "潜空间优先（推荐）",
+          "cuda_graph": "自动",
+          "attn_quant": "自动",
+          "qkv_chunk": "自动",
+          "facefix": "关闭",
+          "spectral": "关闭",
+          "step_cache": "关闭",
+          "guidance": "关闭",
+          "latent_upscaler": "关闭",
+          "video_codec": "自动"
+        },
+        "bzTelaTheme": "dark"
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "label": "引擎配置",
+          "name": "引擎配置",
+          "type": "BZ_TELA_CONFIG",
+          "slot_index": 0,
+          "links": [
+            1200
+          ]
+        }
+      ],
+      "widgets_values": [
+        true,
+        "MiniMax-H3\\minimax_h3_hybrid_fl2va_ref2va_b25-49.safetensors",
+        "MiniMax-H3\\4步电影高清化-v16.safetensors",
+        1,
+        4,
+        0,
+        1.5,
+        0.7,
+        1.5,
+        0.5,
+        1,
+        "lcm",
+        "12/3",
+        "1.000, 0.890, 0.699, 0.392, 0.0",
+        "[{\"on\":true,\"file\":\"MiniMax-H3\\\\4-6步电影高清化-v20.safetensors\",\"strength\":1}]",
+        "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "minimax_h3_video_vae_int8_convrot.safetensors",
+        "minimax_h3_audio_vae_fp32.safetensors",
+        true,
+        0.2,
+        0.2,
+        "24gb",
+        3,
+        2,
+        "关闭",
+        "无",
+        "自动",
+        0,
+        22,
+        "auto",
+        "full",
+        "auto",
+        "智能自动",
+        "潜空间优先（推荐）",
+        "自动",
+        "自动",
+        "自动",
+        "关闭",
+        "关闭",
+        "关闭",
+        "关闭",
+        "关闭",
+        "自动",
+        ""
+      ],
+      "widgets_values_named": {
+        "enabled": true,
+        "model": "MiniMax-H3\\minimax_h3_hybrid_fl2va_ref2va_b25-49.safetensors",
+        "lora": "MiniMax-H3\\4步电影高清化-v16.safetensors",
+        "strength": 1,
+        "steps": 4,
+        "noise_seed_value": 0,
+        "scale_2": 1.5,
+        "denoise_2": 0.7,
+        "scale_3": 1.5,
+        "denoise_3": 0.5,
+        "stage_count": 1,
+        "sampler": "lcm",
+        "scheduler": "12/3",
+        "custom_sigmas": "1.000, 0.890, 0.699, 0.392, 0.0",
+        "lora_stack": "[{\"on\":true,\"file\":\"MiniMax-H3\\\\4-6步电影高清化-v20.safetensors\",\"strength\":1}]",
+        "text_encoder": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "video_vae": "minimax_h3_video_vae_int8_convrot.safetensors",
+        "audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
+        "spark": true,
+        "spark_topk": 0.2,
+        "spark_warmup": 0.2,
+        "vram_budget": "24gb",
+        "steps_2": 3,
+        "steps_3": 2,
+        "upscaler": "关闭",
+        "plato_key": "无",
+        "quant_dit": "自动",
+        "window_frames": 0,
+        "window_overlap": 22,
+        "window_blend": "auto",
+        "ref_tokens": "full",
+        "ref_cache": "auto",
+        "opt_mode": "智能自动",
+        "relay_mode": "潜空间优先（推荐）",
+        "cuda_graph": "自动",
+        "attn_quant": "自动",
+        "qkv_chunk": "自动",
+        "facefix": "关闭",
+        "spectral": "关闭",
+        "step_cache": "关闭",
+        "guidance": "关闭",
+        "latent_upscaler": "关闭",
+        "video_codec": "自动",
+        "tela_panel": ""
+      }
+    },
+    {
+      "id": 880,
+      "type": "banzhangVideoCombine",
+      "pos": [
+        4383.430927550534,
+        2651.8485877574685
+      ],
+      "size": [
+        880.8031196400743,
+        707
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "banzhangVideoCombine",
+        "bz_node_w": 881,
+        "bz_painter_fps": 24,
+        "bz_painter_frames": 362,
+        "bz_info_fields": 9
+      },
+      "inputs": [
+        {
+          "name": "🖼️ 图像",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "🎬 视频文件",
+          "shape": 7,
+          "type": "VIDEO",
+          "link": 1211
+        },
+        {
+          "name": "🎵 音频",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "🖼️ 图像透传",
+          "type": "IMAGE",
+          "links": null
+        },
+        {
+          "name": "📹 视频对象",
+          "type": "VIDEO",
+          "links": [
+            1218
+          ]
+        },
+        {
+          "name": "🎵 音频透传",
+          "type": "AUDIO",
+          "links": null
+        }
+      ],
+      "widgets_values": [
+        24,
+        "MP4 (H264/通用)",
+        "班长作品",
+        true,
+        "🔇 不播放提示音",
+        true,
+        "",
+        ""
+      ],
+      "widgets_values_named": {
+        "⏱️ 帧率": 24,
+        "📼 视频格式": "MP4 (H264/通用)",
+        "🏷️ 文件前缀": "班长作品",
+        "💾 保存元数据": true,
+        "🔔 提示音文件": "🔇 不播放提示音",
+        "🧹 出片后自动净化": true,
+        "📂 自定义保存路径": "",
+        "painter_preview": ""
+      }
+    },
+    {
+      "id": 885,
+      "type": "banzhangVideoCombine",
+      "pos": [
+        5298.962149074964,
+        2663.8485877574685
+      ],
+      "size": [
+        867,
+        719
+      ],
+      "flags": {
+        "disabled": false
+      },
+      "order": 7,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "banzhangVideoCombine",
+        "bz_node_w": 867,
+        "bz_video_only": false,
+        "bz_info_fields": 9,
+        "bz_painter_fps": 24,
+        "bz_painter_frames": 362
+      },
+      "inputs": [
+        {
+          "name": "🖼️ 图像",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "🎬 视频文件",
+          "shape": 7,
+          "type": "VIDEO",
+          "link": 1219
+        },
+        {
+          "name": "🎵 音频",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "name": "🎞️ 帧流",
+          "shape": 7,
+          "type": "BZ_FRAME_STREAM",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "🖼️ 图像透传",
+          "type": "IMAGE",
+          "links": []
+        },
+        {
+          "name": "📹 视频对象",
+          "type": "VIDEO",
+          "links": []
+        },
+        {
+          "name": "🎵 音频透传",
+          "type": "AUDIO",
+          "links": []
+        }
+      ],
+      "widgets_values": [
+        24,
+        "MP4 (H264/通用)",
+        "超分",
+        true,
+        "notify.mp3",
+        true,
+        "",
+        ""
+      ],
+      "widgets_values_named": {
+        "⏱️ 帧率": 24,
+        "📼 视频格式": "MP4 (H264/通用)",
+        "🏷️ 文件前缀": "超分",
+        "💾 保存元数据": true,
+        "🔔 提示音文件": "notify.mp3",
+        "🧹 出片后自动净化": true,
+        "📂 自定义保存路径": "",
+        "painter_preview": ""
+      }
+    },
+    {
+      "id": 887,
+      "type": "banzhangVideoCombine",
+      "pos": [
+        7064.635634728012,
+        2663.8485877574685
+      ],
+      "size": [
+        867,
+        719
+      ],
+      "flags": {
+        "disabled": false
+      },
+      "order": 2,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "banzhangVideoCombine",
+        "bz_node_w": 867,
+        "bz_video_only": false,
+        "bz_info_fields": 9,
+        "bz_painter_fps": 24,
+        "bz_painter_frames": 362
+      },
+      "inputs": [
+        {
+          "name": "🖼️ 图像",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "🎬 视频文件",
+          "shape": 7,
+          "type": "VIDEO",
+          "link": null
+        },
+        {
+          "name": "🎵 音频",
+          "shape": 7,
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "name": "🎞️ 帧流",
+          "shape": 7,
+          "type": "BZ_FRAME_STREAM",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "🖼️ 图像透传",
+          "type": "IMAGE",
+          "links": []
+        },
+        {
+          "name": "📹 视频对象",
+          "type": "VIDEO",
+          "links": []
+        },
+        {
+          "name": "🎵 音频透传",
+          "type": "AUDIO",
+          "links": []
+        }
+      ],
+      "widgets_values": [
+        24,
+        "MP4 (H264/通用)",
+        "超分",
+        true,
+        "notify.mp3",
+        true,
+        "",
+        ""
+      ],
+      "widgets_values_named": {
+        "⏱️ 帧率": 24,
+        "📼 视频格式": "MP4 (H264/通用)",
+        "🏷️ 文件前缀": "超分",
+        "💾 保存元数据": true,
+        "🔔 提示音文件": "notify.mp3",
+        "🧹 出片后自动净化": true,
+        "📂 自定义保存路径": "",
+        "painter_preview": ""
+      }
+    },
+    {
+      "id": 892,
+      "type": "BanZhang_RTX_MultiStagePipeline",
+      "pos": [
+        4416.390405570955,
+        3433.814193162962
+      ],
+      "size": [
+        270,
+        222
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "BanZhang_RTX_MultiStagePipeline",
+        "resize_mode": "按倍数放大"
+      },
+      "inputs": [
+        {
+          "name": "图像",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "视频",
+          "shape": 7,
+          "type": "VIDEO",
+          "link": 1218
+        }
+      ],
+      "outputs": [
+        {
+          "name": "图像",
+          "type": "IMAGE",
+          "links": null
+        },
+        {
+          "name": "视频",
+          "type": "VIDEO",
+          "links": [
+            1219
+          ]
+        }
+      ],
+      "widgets_values": [
+        "去模糊·极致",
+        "降噪·极致",
+        "常规放大·极致",
+        "按倍数放大",
+        2,
+        1920,
+        1080,
+        1,
+        24
+      ],
+      "widgets_values_named": {
+        "步骤1_处理档位": "去模糊·极致",
+        "步骤2_处理档位": "降噪·极致",
+        "步骤3_处理档位": "常规放大·极致",
+        "缩放方式": "按倍数放大",
+        "放大倍数": 2,
+        "输出宽度": 1920,
+        "输出高度": 1080,
+        "放大强度": 1,
+        "序列源帧率": 24
+      }
+    }
+  ],
+  "links": [
+    [
+      709,
+      257,
+      0,
+      507,
+      0,
+      "H3_REFS"
+    ],
+    [
+      847,
+      507,
+      0,
+      592,
+      7,
+      "H3_REFS"
+    ],
+    [
+      848,
+      507,
+      1,
+      592,
+      8,
+      "STRING"
+    ],
+    [
+      1200,
+      879,
+      0,
+      592,
+      10,
+      "BZ_TELA_CONFIG"
+    ],
+    [
+      1211,
+      592,
+      7,
+      880,
+      1,
+      "VIDEO"
+    ],
+    [
+      1218,
+      880,
+      1,
+      892,
+      1,
+      "VIDEO"
+    ],
+    [
+      1219,
+      892,
+      1,
+      885,
+      1,
+      "VIDEO"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "frontendVersion": "1.61.17",
+    "workflowRendererVersion": "LG",
+    "VHS_latentpreview": true,
+    "VHS_latentpreviewrate": 0,
+    "VHS_MetadataImage": true,
+    "VHS_KeepIntermediate": true,
+    "ue_links": [],
+    "links_added_by_ue": [],
+    "bz_video_output": "880",
+    "ds": {
+      "scale": 0.7513148009015777,
+      "offset": [
+        -844.6976729530267,
+        -2397.3831659323127
+      ]
+    }
+  },
+  "extensions": {
+    "seed_widgets": {}
+  },
+  "version": 0.4,
+  "seed_widgets": {}
+}

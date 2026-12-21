@@ -8,7 +8,7 @@
  * ============================================================ */
 import { castProject, castShotRack,
          onCastChange, emitRackChange, BZ_BAG_VERSION,
-         isProjectSwitching } from "./bz_rack.js";
+         isProjectSwitching, projectKeyOf, sameProjectKey } from "./bz_rack.js";
 import { bzStore } from "./bz_store.js";
 import { saveRack } from "./bz_project_sync.js";
 import { pullSeg, normRack, isRealCid, invalidateSeg } from "./bz_seg.js";
@@ -54,11 +54,12 @@ export function installSeg(ui) {
   }
 
   const rackSaveTimers = {};
+  const rackRevs = new Map(); // "name::cid" -> 本地已确认的最大 rack_rev（单调递增）
   let hydrating = false;
   /* 返回值 = 这一次有没有真的排上落库。四道闸门任一拦下都是 false，调用方
      （参照图替换的跨段还原）靠它区分"已落库"与"静默没落"——否则用户看到
      「已还原」，刷新后中央库又把旧架面灌回来。原有调用方一律忽略返回值。 */
-  function scheduleRackSave(cid) {
+  function scheduleRackSave(cid, opts) {
     /* hydrating：hydrateRacks 同步灌库期间；isProjectSwitching：整段切工程
        （含 await 窗口）期间 —— 二者任一立起都不落库，杜绝旧空架面记到新工程
        名下被 save_rack 先删后写清光（20261210 根因，见 bz_rack 守卫注释）。 */
@@ -76,13 +77,18 @@ export function installSeg(ui) {
        在途写；合并语义不变（scheduleSave 每次覆盖 fire，最后一次编辑胜出）。
        写穿透仍统一经 projectStore 防抖，提交前 flushWrites 立即触发并等它。 */
     const snap = cloneRack(ui.st.segs[cid]);
+    const allowEmpty = !!(opts && opts.allowEmpty);
     projectStore.scheduleSave(name, "rack:" + cid, () => {
-      /* 空快照**同样要落库**（20261019）：原先「没有素材的段不占库行」让
-         清空 / 删光素材之后库里仍留着旧记录，刷新时 hydrateRacks 按库把素材
-         整批灌回来 —— 表现就是「点了清空，刷新后素材又长回来」。
-         灌库侧只认有素材的段（rackHasFile），空记录灌不进来，写空是安全的。 */
-      return saveRack(name, cid, snap).then((result) => {
-        if (result) invalidateSeg(name, cid);
+      /* 仅用户主动编辑/删空槽位（allowEmpty=true）允许写空清库；
+         切段离开/自动对账（allowEmpty=false）若意外拿到空快照会被后端空写保护拦截。 */
+      return saveRack(name, cid, snap, { allowEmpty }).then((result) => {
+        if (result) {
+          if (typeof result.rack_rev === "number") {
+            const rk = String(name) + "::" + String(cid);
+            rackRevs.set(rk, Math.max(rackRevs.get(rk) || 0, result.rack_rev));
+          }
+          invalidateSeg(name, cid);
+        }
         return result;
       });
     }, 700);
@@ -91,6 +97,26 @@ export function installSeg(ui) {
 
   function emptyRack() {
     return { slots: { images: [], videos: [], audios: [] }, fps: 0, audio_out: 0 };
+  }
+
+  /** 工程身份自检（第一性原理：读/切段前若本地缓存属于旧工程，立刻清零防 clip_0001 撞车）。 */
+  function ensureRackProject(projObj) {
+    const p = projObj || castProject(ui.node);
+    const key = projectKeyOf(p);
+    if (!key) return false;
+    if (ui.st.project_key && !sameProjectKey(ui.st.project_key, key)) {
+      console.warn("[隔离] 媒体架检测到工程身份变化，强制清空旧工程残留:", ui.st.project_key, "→", key);
+      Object.keys(rackSaveTimers).forEach((k) => { clearTimeout(rackSaveTimers[k]); delete rackSaveTimers[k]; });
+      ui.st.shared = false;
+      load(emptyRack(), true);
+      ui.st.segs = {};
+      ui.st.cur = "";
+      ui.st.project_key = key;
+      ui.commit({ persist: false });
+      return true;
+    }
+    if (!ui.st.project_key) ui.st.project_key = key;
+    return false;
   }
 
   /* 诊断用：这段素材的**全部**图片（原来只打第一张，第 2、3 段各自多摆的
@@ -194,6 +220,7 @@ export function installSeg(ui) {
   /** 换到另一段：旧段的素材先存好（不然一去不回），新段的素材灌回来。 */
   function switchSegSync(key) {
     if (!key) return false;
+    ensureRackProject();
     key = String(key);
     if (key === ui.st.cur) {
       /* 人已在本段 ≠ 架面一定对：串台残留时 cur 指着 A、架面却摆着 B 的素材
@@ -248,24 +275,22 @@ export function installSeg(ui) {
       syncSegChip();
       ui.renderImages();
       ui.rebuildMedia();
-      /* 引用切段后必须 commit：mountRack 只改了内存 st.slots，没序列化
-         rack_data.value —— 文案台标签栏读的就是 rack_data.value，漏掉这步
-         素材条不刷新（「切到已有素材的段，标签栏还是空的」的根因，20261014）。 */
-      ui.commit();
+      /* 引用切段后只刷新本地 widget，不落库（读写分离：浏览切段绝不触发 saveRack）。 */
+      ui.commit({ persist: false });
       return true;
     }
     /* 新段 / 借快照：离开旧段 clone 收口，load revive 建立本段独立数组。 */
     if (ui.st.cur) {
       const oldCid = ui.st.cur;
       ui.st.segs[oldCid] = snapshot();
-      scheduleRackSave(oldCid);        // 离开旧段：旧段最后一版架况落库
+      scheduleRackSave(oldCid);        // 离开旧段：旧段最后一版架况落库（allowEmpty=false 防误清空）
     }
     ui.st.cur = key;
     /* force=true：切段必须强制刷新架面；try/finally 保证 cur 身份恢复。 */
     try { load(s || emptyRack(), true); }
     finally { ui.st.segs = keep; ui.st.cur = key; }
     syncSegChip();
-    ui.commit();
+    ui.commit({ persist: false });
     if (borrowed) {
       emitRackChange({ name: ui.castName ? ui.castName() : "",
                        clip: key, reason: "borrow" });
@@ -294,13 +319,23 @@ export function installSeg(ui) {
     }
     const mySeq = ++_reconSeq;
     const before = JSON.stringify(snapshot());
+    if (isProjectSwitching()) return;
     if (projectStore.hasPendingWrite(nm, "rack:" + key)) return;
     pullSeg(nm, key, { force: true }).then((central) => {
       if (!central) { console.warn("[B1] 素材对账：中央没返回", key); return; }
+      if (isProjectSwitching()) return;
       if (_reconSeq !== mySeq) return;   // 期间又切段了，丢弃
       if (String(ui.st.cur) !== String(key)) return; // 已经不在这一段了
       if (JSON.stringify(snapshot()) !== before) return; // 对账期间用户已修改架面
       if (projectStore.hasPendingWrite(nm, "rack:" + key)) return;
+      /* 单调版本号闸门：拒绝晚到的旧版中央素材覆盖本地最新修改。 */
+      const revKey = String(nm) + "::" + String(key);
+      const localRev = rackRevs.get(revKey) || 0;
+      const centralRev = (typeof central.rack_rev === "number") ? central.rack_rev : null;
+      if (centralRev !== null) {
+        if (centralRev < localRev) return;
+        rackRevs.set(revKey, Math.max(localRev, centralRev));
+      }
       /* 渲染期闸门（20261024 · 中央集权）：批量渲染时渲染循环是唯一权威，
          它按段身份自取段记忆；此刻异步中央对账若用（可能是旧的）中央数据
          覆盖本地段记忆，compile 可能取到被覆盖的旧数据。渲染中跳过覆盖，
@@ -331,7 +366,7 @@ export function installSeg(ui) {
       try { load(cr, true); }
       finally { ui.st.segs = keep; ui.st.cur = key; }
       syncSegChip();
-      ui.commit();
+      ui.commit({ persist: false });
       emitRackChange({ name: nm, clip: key, reason: "central" });
     }).catch(() => {});
   }
@@ -437,6 +472,8 @@ export function installSeg(ui) {
     let n = 0;
     /* 整包灌库代表新工程全量视图：先清空旧工程残留的 segs，再灌入本工程各段。 */
     ui.st.segs = {};
+    const _hpKey = projectKeyOf(castProject(ui.node));
+    if (_hpKey) ui.st.project_key = _hpKey;
     Object.keys(racks || {}).forEach((cid) => {
       const rk = racks[cid];
       if (rk && rk.slots) {
@@ -451,7 +488,7 @@ export function installSeg(ui) {
       /* 切到空工程 / 老 JSON 工程（库内无 racks）：显式清空可见架面，避免残留旧工程素材。 */
       try { load(emptyRack(), true); } finally { ui.st.cur = curCid ? String(curCid) : ""; }
       syncSegChip();
-      ui.commit();
+      ui.commit({ persist: false });
       console.log("[状态库] 媒体架 hydrateRacks 灌入 0 段（已清空架面）");
       return 0;
     }
@@ -461,15 +498,13 @@ export function installSeg(ui) {
     curCid = curCid ? String(curCid) : String(ui.st.cur || "");
     if (!curCid || !ui.st.segs[curCid]) curCid = Object.keys(ui.st.segs)[0] || "";
     if (curCid) {
-      if (ui.st.cur === curCid || ui.st.shared) {
-        const mem = ui.st.segs[curCid];
-        if (mem) {
-          try { load(mem, true); } finally { ui.st.cur = curCid; }
-          syncSegChip();
-          ui.commit();
-        }
-      } else {
-        switchSeg(curCid);   // 正常切段流程（会从刚灌好的 segs 取架况）
+      /* 整包灌库已替换 ui.st.segs：绝不走 switchSeg（其 mountRack 会把上个工程
+         还停在架面上的旧 slots 收口写进新工程的 segs[oldCur] 造成跨工程串素材）。 */
+      const mem = ui.st.segs[curCid];
+      if (mem) {
+        try { load(mem, true); } finally { ui.st.cur = curCid; }
+        syncSegChip();
+        ui.commit({ persist: false });
       }
     }
     /* 整包已经把全段素材都灌进内存了，但架面一次只显示当前段。这里把全段
@@ -664,7 +699,7 @@ export function installSeg(ui) {
     storeName = name;
     if (!name) return;
     offStore = bzStore.subscribe(name, (d) => {
-      if (ui.node.flags?.collapsed || !d.film) return;
+      if (!ui.node.graph || ui.node.flags?.collapsed || !d.film) return;
       /* 后端权威 current：与架上当前段不一致就切（导演台还没认段的空段不切） */
       const id = String(d.film.current || d.film.head || "");
       /* ⚠ 必须是 ui.st.cur：裸 st 在本作用域不存在，ES 模块严格模式下必抛
@@ -676,14 +711,18 @@ export function installSeg(ui) {
   }
   ensureStoreSub();
 
-  /* 事件即时通道：导演台广播切段/新建工程 → 立刻换素材或清空。 */
+  /* 事件即时通道：导演台广播切段/新建工程 → 立刻换素材或清空。
+     重要：工程级切换（project / project_switch）属数据层隔离，即使节点折叠也必须执行，
+     绝不可被视图层 collapsed 早退跳过。 */
   const offCast = onCastChange((d) => {
+    if (!ui.node.graph) return;
     console.log("[联动] 媒体架收到", d.reason || "?", "name=" + (d.name || ""), "clip=" + (d.clip || ""), "折叠=" + !!ui.node.flags?.collapsed);
-    if (ui.node.flags?.collapsed) { console.warn("[联动] 媒体架跳过: 节点折叠"); return; }
     const p = castProject(ui.node);
     if (!p || !p.name || d.name !== p.name) { console.warn("[联动] 媒体架跳过: 名字不匹配 d.name=" + (d.name || "") + " cp.name=" + (p && p.name || "无")); return; }
+    const nextProjKey = projectKeyOf({ uid: d.uid || p.uid, name: d.name || p.name });
     if (d.reason === "project") {
       lastGen = d.gen || lastGen || 0;
+      Object.keys(rackSaveTimers).forEach((k) => { clearTimeout(rackSaveTimers[k]); delete rackSaveTimers[k]; });
       ui.st.shared = false;
       load(emptyRack(), true);
       /* 新工程 = 从零开始，分段记忆与共用状态一并清零。load() 现在只在 raw 真的带了
@@ -691,15 +730,18 @@ export function installSeg(ui) {
          段记忆进入新工程。 */
       ui.st.segs = {};
       ui.st.cur = "";
-      ui.commit();
+      ui.st.project_key = nextProjKey;
+      ui.commit({ persist: false });
       ensureStoreSub();
       return;
     }
     if (d.reason === "project_switch") {
       /* 切到已有工程 / 还原工程：applyProjectBundle 已完成 hydrateRackNode，
-         绝不可清空架面，只更新 store 订阅与段芯片。 */
+         绝不可清空架面，只更新工程身份、store 订阅与段芯片。 */
       lastGen = d.gen || lastGen || 0;
+      if (nextProjKey) ui.st.project_key = nextProjKey;
       ensureStoreSub();
+      if (ui.node.flags?.collapsed) return;
       if (d.clip && String(d.clip) !== String(ui.st.cur) && !ui.st.shared) {
         switchSeg(String(d.clip));
       } else {
@@ -707,6 +749,8 @@ export function installSeg(ui) {
       }
       return;
     }
+    ensureRackProject(p);
+    if (ui.node.flags?.collapsed) { console.warn("[联动] 媒体架跳过: 节点折叠"); return; }
     ensureStoreSub();
     if (d.clip) {
       /* 段没变、架上又有素材 → 这一条广播没有新信息，跳过整轮 B1 对账
@@ -739,14 +783,18 @@ export function installSeg(ui) {
      commit，原逻辑之后把**当前编辑段**防抖落库。installSeg 晚于 buildUI
      里 commit 的定义，这里包一层安全。 */
   const _origCommit = ui.commit;
-  ui.commit = function () {
+  ui.commit = function (opts) {
     const r = _origCommit.apply(this, arguments);
+    const persist = !(opts && opts.persist === false);
     if (ui.st && ui.st.cur) {
       /* 实时收口：经中央 projectStore 把当前架面写入段记忆 segs[cur]，
          不等切段离开才快照——消除"摆图后、切段前 segs[cur] 偏旧"的窗口。
          （切段时 switchSeg 仍会 clone 成最终权威副本，内容一致。） */
       projectStore.captureRack(ui.node);
-      scheduleRackSave(ui.st.cur);
+      if (persist) {
+        /* 默认 ui.commit() 来自用户显式交互（摆图/删槽/清空/裁剪），允许空架落库。 */
+        scheduleRackSave(ui.st.cur, { allowEmpty: true });
+      }
     }
     return r;
   };

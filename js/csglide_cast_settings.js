@@ -167,14 +167,36 @@ export function installSettings(ui) {
   advFastCtl.append(selRefEnc.el, selRefComp.el);
   const fAdvFast = field("参考加速", advFastCtl);
 
-  /* 原「高级」折叠（details + summary「高级　语义桥 · 放大重绘」）20261020 改为
-     **常驻展开并去掉标题行**（用户定）—— 那行对已经熟的用户是纯噪音，还压着
-     下面三项；内容本来就只有三项、不长，没必要收。
-     要恢复折叠：到 csglide_cast_settings.js.bak_advopen_20261020 找回。 */
-  const adv = el("div", "gcast-adv");
+  /* 方案 A 规格卡高级抽屉（默认折叠，保留全部原有控件与参数摘要）：
+     把放大重绘倍数与参考加速收进紧凑折叠条，展开即见原控件，避免右卡冗长。 */
+  const adv = el("div", "gcast-adv is-collapsed");
+  const advHd = el("button", "gcast-adv-hd");
+  advHd.type = "button";
+  const advLbl = el("span", "gcast-adv-lbl", "高级编码与重绘");
+  const advSum = el("span", "gcast-adv-sum", "");
+  const advChev = el("span", "gcast-adv-chev", "展开 ▾");
+  advHd.append(advLbl, advSum, advChev);
   const advBd = el("div", "adv-bd");
   advBd.append(fAdvScale, fAdvFast);
-  adv.append(advBd);
+  adv.append(advHd, advBd);
+
+  const syncAdvSummary = () => {
+    const sc = Number(inScale.value || ui.st?.ref_scale || 1);
+    const encMap = { off: "原VAE", video: "TAEH3仅视频", all: "TAEH3全参考" };
+    const compMap = { off: "不抽帧", light: "轻抽帧", balanced: "均抽帧", strong: "强抽帧" };
+    const enc = encMap[selRefEnc.value || ui.st?.ref_encoder || "off"] || "原VAE";
+    const comp = compMap[selRefComp.value || ui.st?.ref_video_compress || "off"] || "不抽帧";
+    advSum.textContent = `（倍数 ${sc}× · ${enc}${comp !== "不抽帧" ? " · " + comp : ""}）`;
+  };
+  advHd.onclick = (e) => {
+    e.stopPropagation();
+    const collapsed = adv.classList.toggle("is-collapsed");
+    advChev.textContent = collapsed ? "展开 ▾" : "收起 ▴";
+    try { ui.fitNode?.(false); } catch (_) {}
+  };
+  inScale.addEventListener("change", syncAdvSummary);
+  inScale.addEventListener("input", syncAdvSummary);
+  setTimeout(syncAdvSummary, 0);
 
   /* 「重抽」只剩**钉头 / 钉尾**两个帧数框（20261020 用户定）。
      以前这里摆着「改动幅度」档位（微调 / 重来）+ 「高级 ▾」弹层里的精细 /
@@ -248,23 +270,22 @@ export function installSettings(ui) {
      接缝（接法 / 承接帧数 / 断链）20261011 从右键与时间轴浮层
      收进本卡，成为唯一入口；内容由 sync.js 的 refreshSeamPanel 填充。 */
   const grpSpec = el("div", "gcast-fgroup");
-  grpSpec.append(field("画布", canvasCtl, canvasNote),
+  grpSpec.append(field("画布", canvasCtl),
                  field("时长", lenCtl, lenNote));
   const grpRef = el("div", "gcast-fgroup");
   grpRef.append(fRef, fVRef);
   /* E1：重抽档 / 接缝移出本卡（改到时间轴上下文条），卡内只留规格、参考 */
   row.append(grpSpec, grpRef);
 
-  /* 设置卡：常用行在明面，高级项折在下面。 */
-  const setCard = el("div", "gcast-card");
+  /* 设置卡（方案 A）：卡头统一展示「本段规格」+ 段号靛蓝胶囊 + MP 青柠徽章，
+     常用行在明面，高级编码与重绘默认折叠在底部抽屉条。 */
+  const setCard = el("div", "gcast-card gcast-spec-card");
   const setHd = el("div", "hd");
-  /* 卡片标题 = 当前编辑段的身份（手动命名显示名字，默认显示「第 N 段」）。
-     以前写死「这一段」，切了段也看不出卡上改的是谁 —— 用户以为点了轴上的
-     第 2 段卡就跟着第 2 段走，实际改没改对段完全无从判断（20261013）。
-     真值由视图层 renderInner 按 p.idx / st.chain.clip 每次刷新（ui.segTitle）。 */
-  const segTitle = el("span", null, "这一段");
-  setHd.append(segTitle,
-               el("span", "sub", "规格 · 参考"));
+  const segTitle = el("span", "gcast-seg-pill", "第 1 段");
+  const setHdLeft = el("div", "gcast-spec-hd-l");
+  setHdLeft.append(el("span", "gcast-spec-title", "本段规格"), segTitle);
+  canvasNote.classList.add("gcast-mp-badge");
+  setHd.append(setHdLeft, canvasNote);
   const setBd = el("div", "bd");
   setBd.append(row);
   setCard.append(setHd, setBd, adv);
@@ -432,6 +453,6 @@ export function installSettings(ui) {
 
   /* 挂出去：别的块通过 ui.<名> 取。放在最后 —— 等同于原来在这一块
      结束时才声明完，之前的块拿不到，之后的块拿得到。 */
-  Object.assign(ui, { row, field, canvasCtl, selRatio, selSize, inW, inH, canvasNote, lenCtl, inLen, lenNote, lenRange, autoWidth, refCtl, selRef, inRef, inScale, refNote, refLabel, vrefCtl, selVRef, inVRef, vrefNote, vrefLabel, selRefEnc, selRefComp, fRef, fVRef, adv, advBd, advScaleNote, inpPinHead, inpPinTail, ctxBar, segSel, fillSegSel, btnUnlinkAll,
+  Object.assign(ui, { row, field, canvasCtl, selRatio, selSize, inW, inH, canvasNote, lenCtl, inLen, lenNote, lenRange, autoWidth, refCtl, selRef, inRef, inScale, refNote, refLabel, vrefCtl, selVRef, inVRef, vrefNote, vrefLabel, selRefEnc, selRefComp, fRef, fVRef, adv, advBd, advScaleNote, syncAdvSummary, inpPinHead, inpPinTail, ctxBar, segSel, fillSegSel, btnUnlinkAll,
     segActs, segActBtns, paintSegActBar, setCard, setHd, setBd, segTitle, flWrap, flHd, flSub, flBd, flGrid, rightCol, studioRow });
 }

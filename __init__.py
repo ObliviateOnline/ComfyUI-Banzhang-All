@@ -55,6 +55,12 @@
 
 # 0a. 屏蔽 ComfyUI 动态显存模式下分块/逐帧推理反复刷屏的 INFO 日志
 try:
+    from .core.h3_temporal_core import register_dmad_renoise_sampler as _bz_reg_dmad
+    _bz_reg_dmad()
+except Exception as _bz_dmad_err:
+    print(f"⚠️ [班长全家桶] 注册 dmad_renoise 采样器失败: {_bz_dmad_err}")
+
+try:
     import logging as _bz_logging
 
     class _BZDynamicVRAMLogFilter(_bz_logging.Filter):
@@ -506,7 +512,7 @@ try:
     _H3Up_Cls = getattr(banzhang_mmh3_upscale, 'NODE_CLASS_MAPPINGS', {})
     _H3Up_Names = getattr(banzhang_mmh3_upscale, 'NODE_DISPLAY_NAME_MAPPINGS', {})
     H3Up_Cls = {k: v for k, v in _H3Up_Cls.items()
-                if k in ("BanZhang_MMH3_UpscaleParams", "BanZhang_MMH3_Upscale")}
+                if k in ("BanZhang_MMH3_UpscaleParams", "BanZhang_MMH3_Upscale", "BanZhang_MMH3_UpscalePro")}
     H3Up_Names = {k: v for k, v in _H3Up_Names.items() if k in H3Up_Cls}
 except Exception as e:
     print(f"⚠️ [班长全家桶] H3 终极放大节点加载失败: {e}")
@@ -1181,6 +1187,22 @@ try:
 except Exception as e:
     print(f"⚠️ [班长全家桶] 图像视频缩放节点加载失败: {e}")
 
+# 58. 📦 万能模型中枢（UNet / CLIP / 视频VAE / 音频VAE / Checkpoint 五合一）
+try:
+    from .nodes import banzhang_omni_loader
+    NODE_CLASS_MAPPINGS.update(banzhang_omni_loader.NODE_CLASS_MAPPINGS)
+    NODE_DISPLAY_NAME_MAPPINGS.update(banzhang_omni_loader.NODE_DISPLAY_NAME_MAPPINGS)
+except Exception as e:
+    print(f"⚠️ [班长全家桶] 万能模型中枢节点加载失败: {e}")
+
+# 59. 🔍 RTX 多级精修（单节点 1~3 步 GPU 显存直通流水线：去模糊 → 降噪 → 放大，零中间压缩）
+try:
+    from .nodes import banzhang_rtx_pipeline
+    NODE_CLASS_MAPPINGS.update(banzhang_rtx_pipeline.NODE_CLASS_MAPPINGS)
+    NODE_DISPLAY_NAME_MAPPINGS.update(banzhang_rtx_pipeline.NODE_DISPLAY_NAME_MAPPINGS)
+except Exception as e:
+    print(f"⚠️ [班长全家桶] RTX 多级精修节点加载失败: {e}")
+
 print("=" * 60)
 print("🚀 所有节点已准备就绪！开始创作吧！")
 print("=" * 60)
@@ -1191,6 +1213,38 @@ print("=" * 60)
 from .nodes import banzhang_h3_tela
 NODE_CLASS_MAPPINGS.update(banzhang_h3_tela.NODE_CLASS_MAPPINGS)
 NODE_DISPLAY_NAME_MAPPINGS.update(banzhang_h3_tela.NODE_DISPLAY_NAME_MAPPINGS)
+
+# 统一节点根目录收口守卫：防止新节点手写异构顶层目录导致画布右键菜单分散。
+BZ_ROOT_CATEGORY = "👨‍🏫班长"
+
+
+def _normalize_bz_category(raw_cat):
+    text = (raw_cat or "").strip().strip("/")
+    if not text:
+        return BZ_ROOT_CATEGORY + "/其他"
+    if text == "_internal" or text.startswith("_internal/"):
+        return text
+    if text == BZ_ROOT_CATEGORY or text.startswith(BZ_ROOT_CATEGORY + "/"):
+        return text
+    parts = [p.strip() for p in text.split("/") if p.strip()]
+    if parts and ("班长" in parts[0]):
+        rest = "/".join(parts[1:])
+        return (BZ_ROOT_CATEGORY + "/" + rest) if rest else BZ_ROOT_CATEGORY
+    return BZ_ROOT_CATEGORY + "/" + "/".join(parts)
+
+
+_bz_rehomed = []
+for _node_id, _node_cls in NODE_CLASS_MAPPINGS.items():
+    _raw_cat = getattr(_node_cls, "CATEGORY", "")
+    _fixed_cat = _normalize_bz_category(_raw_cat)
+    if _fixed_cat != _raw_cat:
+        try:
+            _node_cls.CATEGORY = _fixed_cat
+            _bz_rehomed.append((_node_id, _raw_cat, _fixed_cat))
+        except Exception:
+            pass
+if _bz_rehomed:
+    print(f"📁 [班长全家桶] 已自动收口 {len(_bz_rehomed)} 个节点的分类至「{BZ_ROOT_CATEGORY}」目录下")
 
 __all__ = [
     'NODE_CLASS_MAPPINGS',

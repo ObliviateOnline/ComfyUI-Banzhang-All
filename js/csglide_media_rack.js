@@ -81,12 +81,16 @@ function buildUI(node) {
   };
   let dataWidget = null;
 
-  /* 瞬态提示。凡是「本该有反应却没有」的路径都要在这里发声：拖入被拒、
-     上传失败、超限。toastEl 懒建（首次提示才插 DOM），3.6s 后自行淡出。 */
   let toastEl = null, toastTimer = 0;
-  /* ms：可选的停留时长。「按提示词排序」这类诊断文本较长，3.6s 读不完，
-     传 9000；不传仍按默认 3.6s。 */
+  const consoleBar = el("div", "gmr-console");
+  const consoleMsg = el("span", "gmr-c-msg", "就绪 · 拖入图片/视频/音频自动落槽（按住 Shift 拖到单格可替换）");
+  consoleBar.append(el("span", "gmr-c-pfx", ">_"), consoleMsg);
+  ui.setConsole = (msg, bad = false) => {
+    consoleMsg.textContent = msg || "就绪";
+    consoleBar.classList.toggle("is-bad", !!bad);
+  };
   ui.toast = (msg, bad, ms) => {
+    ui.setConsole(msg, bad);
     if (!toastEl) { toastEl = el("div", "gmr-toast"); ui.root.append(toastEl); }
     toastEl.textContent = msg;
     toastEl.classList.toggle("bad", !!bad);
@@ -240,9 +244,32 @@ function buildUI(node) {
   installDrop(ui);       // 节点级拖入（用到上面两块的漏斗）
   installSeg(ui);        // → ui.load / ui.switchSeg / ui.syncSegChip
 
-  ui.root.append(ui.bar, ui.imgBox,
-                 el("div", "gcast-label", "参考视频"), ui.vidGrid,
-                 audioHeader(ui), ui.audGrid);
+  /* 装配方案 A 三区白瓷卡片容器：保持每个 grid 前紧邻 .gcast-label，
+     确保 csglide_rack_refs.js 的 markLabel 100% 兼容。 */
+  ui.imgBox.classList.add("gmr-sec");
+  ui.imgBox.dataset.sec = "images";
+
+  const vidBox = el("div", "gmr-sec");
+  vidBox.dataset.sec = "videos";
+  vidBox.append(el("div", "gcast-label", "参考视频"), ui.vidGrid);
+
+  const audBox = el("div", "gmr-sec");
+  audBox.dataset.sec = "audios";
+  audBox.append(audioHeader(ui), ui.audGrid);
+
+  const body = el("div", "gmr-body");
+  body.append(ui.imgBox, vidBox, audBox);
+
+  ui.redrawWaves = () => {
+    ui.root.querySelectorAll(".gcast-wave").forEach((cv) => {
+      try { cv.__gmrRedraw?.(); } catch (_) {}
+    });
+  };
+
+  ui.root.append(ui.bar, body, consoleBar);
+
+  /* 恢复持久化主题（默认白瓷） */
+  ui.applyTheme?.(node.properties?.gmr_theme === "dark" ? "dark" : "light");
 
   /* 「本段文案引用了哪几格」的亮/灰（20261023）。必须排在 root.append **之后**：
      它要在三个网格各自的标题上补"· 本段用 N"，而标题是 grid 的前一个兄弟节点
@@ -292,7 +319,16 @@ function buildUI(node) {
     vacate: ui.vacate,
     vacateUndo: ui.vacateUndo,
     vacateAuto: ui.vacateAuto,
-    destroy() { ui.cancelPaint(); ui.destroySegPoll(); ui.destroyRefs?.(); },
+    applyTheme: ui.applyTheme,
+    destroy() {
+      clearTimeout(toastTimer); toastTimer = 0;
+      ui.cancelPaint();
+      ui.destroyBar?.();
+      ui.destroyImages?.();
+      ui.destroyCards?.();
+      ui.destroySegPoll();
+      ui.destroyRefs?.();
+    },
   };
 }
 
@@ -415,9 +451,27 @@ app.registerExtension({
       });
 
       ui.load(data ? data.value : "");
-      /* 唯一的尺寸写入口：初始 620×560，之后全归用户拖拽。
-         不按 DOM 内容撑高，图片多时靠面板内滚动看全部。 */
-      this.setSize?.([MIN_W, MIN_H]);
+      const savedW = Number(this.properties?.gmr_w);
+      const initW = Number.isFinite(savedW) && savedW >= 420 ? savedW : MIN_W;
+      this.setSize?.([initW, MIN_H]);
+      return r;
+    };
+
+    /* 宽度真值护栏（AGENTS.md 铁律）：用户拖边角记真值，Vue 覆盖 / Alt 复制自动拉回 */
+    const onResize = nodeType.prototype.onResize;
+    nodeType.prototype.onResize = function (size) {
+      const r = onResize?.apply(this, arguments);
+      if (!size || this.flags?.collapsed || this._bz_fixingW) return r;
+      if (app.canvas && app.canvas.resizing_node === this) {
+        if (!this.properties) this.properties = {};
+        if (size[0] >= 420) this.properties.gmr_w = Math.round(size[0]);
+      } else {
+        const wantW = Number(this.properties?.gmr_w);
+        if (Number.isFinite(wantW) && wantW >= 420 && Math.abs(size[0] - wantW) > 6) {
+          this._bz_fixingW = true;
+          try { this.setSize([wantW, size[1]]); } finally { this._bz_fixingW = false; }
+        }
+      }
       return r;
     };
 
@@ -425,6 +479,9 @@ app.registerExtension({
     nodeType.prototype.onConfigure = function (info) {
       const r = onConfigure?.apply(this, arguments);
       const data = this.widgets?.find((w) => w.name === "rack_data");
+      if (this.gmr) {
+        this.gmr.applyTheme?.(this.properties?.gmr_theme === "dark" ? "dark" : "light");
+      }
       if (this.gmr && data) {
         this.gmr.load(data.value);
         const nid = this.id;
@@ -440,6 +497,14 @@ app.registerExtension({
         }, 0);
       }
       return r;
+    };
+
+    const onRemoved = nodeType.prototype.onRemoved;
+    nodeType.prototype.onRemoved = function () {
+      /* 切工作流标签页 / 删除节点时卸载全部事件监听、store 订阅与定时重绘，
+         彻底杜绝旧标签页僵尸媒体架残留内存并串扰新标签页。 */
+      try { this.gmr?.destroy?.(); } catch (_) {}
+      return onRemoved?.apply(this, arguments);
     };
   },
 });

@@ -521,4 +521,10 @@ export function installImages(ui) {
        不补的话「摆好图 → 文案写 @图片3 → 第 3 格亮」在第一次重渲后就断了。 */
     if (ui.paintRefMarks) ui.paintRefMarks();
   }
+
+  ui.destroyImages = () => {
+    if (thumbObs) { try { thumbObs.disconnect(); } catch (_) {} thumbObs = null; }
+    prefetchQueue.length = 0;
+    imgCardCache.clear();
+  };
 }

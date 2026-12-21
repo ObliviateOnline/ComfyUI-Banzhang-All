@@ -34,6 +34,102 @@ def _safe_force_clear_vram():
             pass
 
 
+def _block_input_patch(h, _transformer_options):
+    """标准 UNet 块级中断钩子。"""
+    try:
+        _check_interrupt()
+    except Exception:
+        _safe_force_clear_vram()
+        raise
+    return h
+
+
+def _patch_h3_block_interrupt(patched_model) -> bool:
+    """H3 块级中断：走原生 patches_replace 的 double_block 通道。
+
+    不占 blocks.*.forward 的 object patch 键，与显存优化/SLA 的块补丁分层共存；
+    该键已有替换者（其它补丁）时链在它外面，不覆盖；已包过中断壳时自动跳过防叠壳。
+    已知限制：CUDA Graph 回放段不执行 Python 钩子，那些段靠入口检测兜底。
+    """
+    try:
+        dm = patched_model.get_model_object("diffusion_model")
+    except Exception:
+        return False
+    if "minimax" not in type(dm).__module__ or not getattr(dm, "blocks", None):
+        return False
+    existing = (patched_model.model_options.get("transformer_options", {})
+                .get("patches_replace", {}).get("dit", {}))
+
+    def _make_wrap(inner):
+        def _guard_block(args, extra):
+            try:
+                _check_interrupt()
+            except Exception:
+                _safe_force_clear_vram()
+                raise
+            return inner(args, extra) if inner is not None else extra["original_block"](args)
+        # 标记纯中断检测壳（未替换注意力），避免被下游 H3 智能加速误判为外部注意力补丁。
+        _guard_block._bz_interrupt_only = (
+            inner is None or bool(getattr(inner, "_bz_interrupt_only", False))
+        )
+        _guard_block._bz_fast_interrupt_wrapped = True
+        return _guard_block
+
+    for i in range(len(dm.blocks)):
+        prev = existing.get(("double_block", i))
+        if getattr(prev, "_bz_fast_interrupt_wrapped", False):
+            continue
+        patched_model.set_model_patch_replace(
+            _make_wrap(prev), "dit", "double_block", i)
+    return True
+
+
+def attach_fast_interrupt(model, *, clone: bool = False, check_entry: bool = False):
+    """幂等挂载块级快速中断（支持标准 UNet 与 MiniMax H3）。
+
+    多节点串联（多 LoRA 管理器 / H3 显存优化 / 显存守卫）时自动去重，只挂一层。
+    返回 (model_out, kind)，kind ∈ {'unet', 'h3', 'none', 'not_model'}。
+    """
+    if check_entry:
+        try:
+            _check_interrupt()
+        except Exception:
+            _safe_force_clear_vram()
+            raise
+
+    is_model = (
+        model is not None
+        and hasattr(model, "get_model_object")
+        and hasattr(model, "add_object_patch")
+    )
+    if not is_model:
+        return model, "not_model"
+
+    opts = getattr(model, "model_options", None)
+    if isinstance(opts, dict):
+        existed = opts.get("transformer_options", {}).get("_bz_fast_interrupt_kind")
+        if existed in ("unet", "h3"):
+            return model, existed
+
+    target = model.clone() if clone else model
+    kind = "none"
+    try:
+        # 只有标准 UNet（openaimodel）会真正读取 input_block_patch，
+        # 用 input_blocks 属性精确判定，避免给 FLUX/H3 挂永不触发的 patch。
+        if hasattr(getattr(target, "model", None), "input_blocks"):
+            target.set_model_input_block_patch(_block_input_patch)
+            kind = "unet"
+        elif _patch_h3_block_interrupt(target):
+            kind = "h3"
+    except Exception:
+        kind = "none"
+
+    if kind in ("unet", "h3") and isinstance(getattr(target, "model_options", None), dict):
+        target.model_options.setdefault("transformer_options", {})["_bz_fast_interrupt_kind"] = kind
+
+    return target, kind
+
+
 # ==========================================
 # 🔍 显存读数：分池归因
 # ==========================================

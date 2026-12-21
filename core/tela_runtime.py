@@ -1,4 +1,4 @@
-"""Tela 安装、已有引擎扫描和版本选择。"""
+"""Tela 引擎安装与自动更新管理（始终使用最新已安装版本）。"""
 
 import asyncio
 import ctypes
@@ -32,7 +32,6 @@ from ..banzhang_ffmpeg import find_ffmpeg, find_ffprobe
 BASELINE = "v0.5.18"
 RELEASES = "https://github.com/sfumato-ai/tela/releases"
 TAG = re.compile(r"v\d+\.\d+\.\d+")
-CUSTOM_ID = re.compile(r"local-[0-9a-f]{16}")
 PREFIX = "/banzhang/tela_runtime"
 CHUNK = 64 * 1024
 DOWNLOAD_TIMEOUT = 60
@@ -57,35 +56,11 @@ def _valid_tag(tag):
     return isinstance(tag, str) and TAG.fullmatch(tag) is not None
 
 
-def _read_selection():
-    for root in _roots():
-        try:
-            state = json.loads((root / "selection.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(state, dict):
-            return state
-    return {}
-
-
-def _custom_entries(settings):
-    entries = settings.get("local")
-    return entries if isinstance(entries, dict) else {}
-
-
-def _exe(tag, settings=None):
+def _exe(tag):
     if _valid_tag(tag):
         for root in _roots():
             path = root / tag / "bin" / "tela.exe"
             if path.is_file():
-                return path
-    elif isinstance(tag, str) and CUSTOM_ID.fullmatch(tag):
-        if settings is None:
-            settings = _read_selection()
-        entry = _custom_entries(settings).get(tag)
-        if isinstance(entry, dict) and isinstance(entry.get("path"), str):
-            path = Path(entry["path"])
-            if path.is_absolute() and path.name.lower() == "tela.exe" and path.is_file():
                 return path
     return None
 
@@ -96,23 +71,15 @@ def _installed_tags():
     return sorted(tags, key=lambda tag: tuple(map(int, tag[1:].split("."))), reverse=True)
 
 
-def _state(settings=None):
-    if settings is None:
-        settings = _read_selection()
-    active = settings.get("active")
-    previous = settings.get("previous")
-    if not _exe(active, settings):
-        active = next((tag for tag in (previous, BASELINE) if _exe(tag, settings)), None)
-    if not active:
-        active = next(iter(_installed_tags()), None)
-    return active, previous if previous != active and _exe(previous, settings) else None
+def _active_tag():
+    return next(iter(_installed_tags()), None)
 
 
 def resolve_executable():
     with _lock:
-        exe = _exe(_state()[0])
+        exe = _exe(_active_tag())
     if not exe:
-        raise ValueError("找不到 Tela。请在「Tela 三采引擎」节点安装或指定已有引擎目录。")
+        raise ValueError("找不到 Tela。请在「Tela 三采引擎」节点点击安装。")
     return exe
 
 
@@ -123,36 +90,27 @@ def media_env():
     return env
 
 
-def _write_selection(settings):
-    root = _root()
-    root.mkdir(parents=True, exist_ok=True)
-    target = root / "selection.json"
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=root, delete=False) as file:
-        temp = Path(file.name)
-        json.dump(settings, file, ensure_ascii=False)
-    try:
-        temp.replace(target)
-    finally:
-        temp.unlink(missing_ok=True)
-
-
-def _select(tag, settings=None):
-    if settings is None:
-        settings = _read_selection()
-    active, previous = _state(settings)
-    settings.update(active=tag, previous=previous if tag == active else active)
-    _write_selection(settings)
+def _cleanup_old_versions(keep_tag):
+    """安装新版成功后自动清理旧版 v* 目录与历史 selection.json，忽略短暂占用锁。"""
+    for root in _roots():
+        if not root.is_dir():
+            continue
+        for entry in root.glob("v*"):
+            if entry.name == keep_tag or not _valid_tag(entry.name):
+                continue
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+        try:
+            (root / "selection.json").unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _status(request):
     with _lock:
-        settings = _read_selection()
-        active, previous = _state(settings)
-        local = {key: {"label": "自定义 " + str(entry.get("version", "Tela")),
-                       "path": entry["path"] if _loopback(request) else ""}
-                 for key, entry in _custom_entries(settings).items() if _exe(key, settings)}
-        return {"active": active, "previous": previous, "installed": [*_installed_tags(), *local],
-                "local": local, "job": dict(_job), "release": dict(_release),
+        installed = _installed_tags()
+        active = installed[0] if installed else None
+        return {"active": active, "installed": installed, "job": dict(_job), "release": dict(_release),
                 "install_dir": str(_root()) if _loopback(request) else ""}
 
 
@@ -295,13 +253,27 @@ def _net_note(exc, received):
         reason = "网络连接失败"
     kept = (f"已保留 {received / 1024**2:.1f} MB，再点安装会自动续传" if received
             else "再点安装会重新下载")
-    return f"下载中断（{reason}）。{kept}；也可展开引擎管理，用官方地址手动下载后「使用已有引擎」。"
+    return f"下载中断（{reason}）。{kept}；也可展开引擎管理，用官方地址手动下载后解压到安装位置目录。"
 
 
-def _download(tag, name, archive, partial):
+def _sha256_file(path):
+    checksum = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024**2), b""):
+            checksum.update(block)
+    return checksum.hexdigest()
+
+
+def _download(tag, name, partial):
     digest = _digest(tag, name)
     url = f"{RELEASES}/download/{tag}/{name}"
     limit = 4 * 1024**3
+    if partial.is_file():
+        size = partial.stat().st_size
+        if 0 < size <= limit:
+            _progress("正在校验本地已下载的安装包", total=size, received=size)
+            if _sha256_file(partial) == digest:
+                return partial
     total = 0
     for attempt in range(DOWNLOAD_RETRIES):
         received = partial.stat().st_size if partial.is_file() else 0
@@ -355,14 +327,10 @@ def _download(tag, name, archive, partial):
                       total=total, received=received)
             time.sleep(min(30, 2 ** (attempt + 1)))
     _progress("正在校验 SHA-256", total=total, received=received)
-    checksum = hashlib.sha256()
-    with partial.open("rb") as source:
-        for block in iter(lambda: source.read(1024**2), b""):
-            checksum.update(block)
-    if checksum.hexdigest() != digest:
+    if _sha256_file(partial) != digest:
         partial.unlink(missing_ok=True)
         raise ValueError("安装包校验不通过，已删除下载文件，请重试。")
-    partial.replace(archive)
+    return partial
 
 
 def _extract(archive, dest):
@@ -414,6 +382,30 @@ def _probe(exe, tag=None):
     return version_tag, "已通过引擎检查，可以选择底模和 LoRA。"
 
 
+def _move_dir(src, target):
+    """Windows 杀软/索引短时占用会导致目录 rename 报 WinError 5，退避重试并在必要时复制兜底。"""
+    delays = (0.3, 0.5, 0.8, 1.2, 1.8, 2.4)
+    last_exc = None
+    for delay in delays:
+        try:
+            src.rename(target)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            time.sleep(delay)
+    try:
+        src.rename(target)
+        return
+    except PermissionError as exc:
+        last_exc = exc
+    # 杀软通常以读共享打开新解压的 exe/dll（禁改名但允许读取），复制兜底可确保安装落地。
+    try:
+        shutil.copytree(src, target)
+    except Exception:
+        shutil.rmtree(target, ignore_errors=True)
+        raise last_exc
+
+
 def _install(tag):
     try:
         variant = _variant()
@@ -423,27 +415,37 @@ def _install(tag):
             _release.update(asset=asset)
         root = _root()
         root.mkdir(parents=True, exist_ok=True)
+        target = root / tag
+        if target.exists():
+            raise ValueError("此版本的目标目录已存在。请保留现有目录并检查其中的 Tela 文件。")
         partial = _partial_path(tag, name)
         kept = partial.stat().st_size if partial.is_file() else 0
         if kept:
             _progress(f"继续下载（已保留 {kept / 1024**2:.1f} MB）", received=kept)
-        with tempfile.TemporaryDirectory(prefix=".install-", dir=root) as temporary:
+        with tempfile.TemporaryDirectory(prefix=".install-", dir=root,
+                                         ignore_cleanup_errors=True) as temporary:
             temp = Path(temporary)
-            archive = temp / "tela.zip"
-            _download(tag, name, archive, partial)
+            archive = _download(tag, name, partial)
             dest = temp / "engine"
             _progress("正在解压安装包")
             _extract(archive, dest)
-            _progress("正在检查引擎和运行环境")
-            _, message = _probe(dest / "bin" / "tela.exe", tag)
+            if not (dest / "bin" / "tela.exe").is_file():
+                raise ValueError("安装包缺少 bin/tela.exe，安装已中止。")
+            _progress("正在写入引擎目录")
             with _lock:
-                if (root / tag).exists():
+                if target.exists():
                     raise ValueError("此版本的目标目录已存在。请保留现有目录并检查其中的 Tela 文件。")
-                first = not _state()[0]
-                dest.rename(root / tag)
-                if first:
-                    _select(tag)
-        _progress("安装完成。" + message + ("" if first else " 可在节点选择此版本。"), status="done")
+                _move_dir(dest, target)
+        try:
+            _progress("正在检查引擎和运行环境")
+            _, message = _probe(target / "bin" / "tela.exe", tag)
+        except Exception:
+            shutil.rmtree(target, ignore_errors=True)
+            raise
+        with _lock:
+            _cleanup_old_versions(tag)
+        partial.unlink(missing_ok=True)
+        _progress(f"已更新并启用 {tag}（旧版已清理）。{message}", status="done")
     except Exception as exc:
         _progress(f"安装失败：{exc}", status="error")
 
@@ -456,66 +458,6 @@ def _loopback(request):
     return peer.is_loopback or bool(getattr(peer, "ipv4_mapped", None) and peer.ipv4_mapped.is_loopback)
 
 
-def _scan_root(value):
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError("请填写已解压的 Tela 文件夹路径。")
-    folder = Path(value.strip().strip('"')).expanduser()
-    if not folder.is_absolute():
-        raise ValueError("请粘贴完整的文件夹路径。")
-    folder = folder.resolve()
-    if not folder.is_dir() or folder.parent == folder:
-        raise ValueError("请选择已有的 Tela 文件夹，请勿填写磁盘根目录。")
-    return folder
-
-
-def _scan_folder(value):
-    folder = _scan_root(value)
-    results = []
-    for directory, children, files in os.walk(folder, followlinks=False):
-        directory = Path(directory)
-        # Python 3.11 没有 Path.is_junction，仍需避开 Windows 联接目录造成的循环。
-        kept = []
-        for name in children:
-            try:
-                info = (directory / name).lstat()
-            except OSError:
-                continue
-            linked = stat.S_ISLNK(info.st_mode) or (
-                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-            if not linked:
-                kept.append(name)
-        children[:] = kept
-        for name in files:
-            if name.lower() != "tela.exe":
-                continue
-            exe = directory / name
-            if exe.is_file() and not exe.is_symlink():
-                results.append(str(exe.relative_to(folder)))
-    results.sort(key=lambda name: (len(Path(name).parts), name.casefold()))
-    return {"folder": str(folder), "results": results}
-
-
-def _register_custom(folder, relative):
-    root = _scan_root(folder)
-    if not isinstance(relative, str) or not relative:
-        raise ValueError("请从扫描结果里选择一个 Tela 引擎。")
-    path = Path(relative)
-    exe = (root / path).resolve()
-    if path.is_absolute() or ".." in path.parts or not exe.is_relative_to(root) or (
-        exe.name.lower() != "tela.exe" or not exe.is_file()
-    ):
-        raise ValueError("找不到所选引擎，请重新扫描。")
-    version, message = _probe(exe)
-    key = "local-" + hashlib.sha256(os.path.normcase(str(exe)).encode("utf-8")).hexdigest()[:16]
-    with _lock:
-        settings = _read_selection()
-        entries = _custom_entries(settings).copy()
-        entries[key] = {"path": str(exe), "version": version}
-        settings["local"] = entries
-        _select(key, settings)
-    return message
-
-
 @PromptServer.instance.routes.get(PREFIX + "/status")
 async def tela_status(request):
     return web.json_response(_status(request))
@@ -525,7 +467,7 @@ async def tela_status(request):
 @require_same_origin
 async def tela_manage(request):
     if not _loopback(request):
-        return web.json_response({"error": "请在运行 ComfyUI 的电脑上安装或切换 Tela。"}, status=403)
+        return web.json_response({"error": "请在运行 ComfyUI 的电脑上安装或更新 Tela。"}, status=403)
     try:
         data = await request.json()
         if not isinstance(data, dict):
@@ -536,29 +478,19 @@ async def tela_manage(request):
             asset = await asyncio.to_thread(_asset, tag)
             with _lock:
                 _release.update(tag=tag, recommended=tag == BASELINE, asset=asset)
-        elif action == "scan":
-            result = await asyncio.to_thread(_scan_folder, data.get("folder"))
-            return web.json_response(result)
-        elif action == "use_custom":
-            note = await asyncio.to_thread(_register_custom, data.get("folder"), data.get("relative"))
-            return web.json_response({**_status(request), "note": note})
-        elif action in ("install", "activate"):
+        elif action == "install":
             with _lock:
                 tag = data.get("version")
-                if action == "activate":
-                    if not _exe(tag):
-                        raise ValueError("这个 Tela 版本尚未安装。")
-                    _select(tag)
-                else:
-                    if _job.get("status") == "running":
-                        return web.json_response(_status(request))
-                    if not _valid_tag(tag) or tag not in (BASELINE, _release.get("tag")):
-                        raise ValueError("请先通过「检查更新」获取官方版本。")
-                    if _exe(tag):
-                        raise ValueError("此版本已安装，请直接选择。")
-                    _job.clear()
-                    _progress("正在检查 NVIDIA 驱动", version=tag, status="running", received=0, total=0)
-                    threading.Thread(target=_install, args=(tag,), daemon=True).start()
+                if _job.get("status") == "running":
+                    return web.json_response(_status(request))
+                if not _valid_tag(tag) or tag not in (BASELINE, _release.get("tag")):
+                    raise ValueError("请先通过「检查更新」获取官方版本。")
+                if _exe(tag):
+                    _cleanup_old_versions(tag)
+                    return web.json_response(_status(request))
+                _job.clear()
+                _progress("正在检查 NVIDIA 驱动", version=tag, status="running", received=0, total=0)
+                threading.Thread(target=_install, args=(tag,), daemon=True).start()
         else:
             raise ValueError("Tela 操作无效。")
     except Exception as exc:

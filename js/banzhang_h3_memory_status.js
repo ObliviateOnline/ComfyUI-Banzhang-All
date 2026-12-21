@@ -7,6 +7,7 @@ const EVENT = "bz_h3_memory_status";
 const labels = { running: "采样中", done: "采样完成", error: "采样失败", oom: "显存不足", stopped: "已中断" };
 const gb = mib => Number.isFinite(mib) ? (mib / 1024).toFixed(2) : "—";
 const panels = new Map();
+const modeRefreshers = new Map();
 let idleRequest;
 
 function idleDevice() {
@@ -46,12 +47,16 @@ function acceleration(s) {
 function installModes(node, layout) {
     const tier = node.widgets.find(w => w.name === "显存档位");
     const accel = node.widgets.find(w => w.name === "SLA加速档位");
-    const all = tier?.options?.values;
-    if (!accel || !Array.isArray(all) || !all.includes("显存优先")) return;
+    const raw = tier?.options?.values;
+    if (!accel || !Array.isArray(raw) || !raw.includes("显存优先")) return null;
+    let all = [...raw];
     const modes = ["智能自动", "显存优先", "画质优先", "速度优先"];
     const saved = Object.fromEntries(["hidden","computeSize","computeLayoutSize","draw","mouse"]
         .map(k => [k,accel[k]]));
-    function refresh() {
+    function refresh(fromComboRefresh = false) {
+        if (fromComboRefresh && Array.isArray(tier.options?.values) && tier.options.values.length > modes.length && tier.options.values.includes("显存优先")) {
+            all = [...tier.options.values];
+        }
         const simple = modes.includes(tier.value);
         tier.label = simple ? "优化模式" : "显存档位";
         tier.options.values = simple ? modes : all;
@@ -77,6 +82,7 @@ function installModes(node, layout) {
         return result;
     };
     refresh();
+    return () => refresh(true);
 }
 
 function mount(node) {
@@ -217,21 +223,24 @@ function installLayout(node, wrap, body, button, lines, render) {
         this.properties.bzMemWidth ??= Math.max(288,this.size[0]);
         toggle(this.properties.bzMemOpen ?? false);
     };
+    let syncModes = null;
     function connect() {
         if (!panels.size) api.addEventListener(EVENT, dispatch);
         panels.set(node,render);
+        if (syncModes) modeRefreshers.set(node, syncModes);
         observer.observe(body);
     }
     const added = node.onAdded, removed = node.onRemoved;
     node.onAdded = function () { const result = added?.apply(this,arguments); connect(); return result; };
     node.onRemoved = function () {
         panels.delete(this);
+        modeRefreshers.delete(this);
         if (!panels.size) api.removeEventListener(EVENT,dispatch);
         observer.disconnect();
         return removed?.apply(this,arguments);
     };
     node.properties.bzMemWidth ??= Math.max(320,node.size[0]);
-    installModes(node, layout);
+    syncModes = installModes(node, layout);
     toggle(node.properties.bzMemOpen ?? false);
     if (node.graph) connect();
 }
@@ -246,5 +255,10 @@ app.registerExtension({
             mount(this);
             return result;
         };
+    },
+    refreshComboInNodes() {
+        for (const [node, sync] of modeRefreshers) {
+            if (node.graph) sync();
+        }
     },
 });

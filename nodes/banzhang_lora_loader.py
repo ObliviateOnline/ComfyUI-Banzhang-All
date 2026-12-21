@@ -324,12 +324,14 @@ class BanZhang_LoRA_VramSafe:
             del self._lora_cache[stale]
 
         if not jobs:
+            from ..core.banzhang_fast_terminate import attach_fast_interrupt
+            out, _ = attach_fast_interrupt(模型, clone=True)
             print(
-                "[多LoRA管理器] ⚠️ 未启用任何 LoRA，模型将直接透传（不做任何修改）。\n"
+                "[多LoRA管理器] ⚠️ 未启用任何 LoRA，模型将直接透传（已内置块级秒中断，未改动模型权重）。\n"
                 "   如需使用，请点「＋ 添加 LoRA」选择文件并勾选启用；\n"
                 "   若面板打不开，请 Ctrl+Shift+R 强制刷新前端。"
             )
-            return (模型,)
+            return (out,)
 
         free_before = comfy.model_management.get_free_memory()
 
@@ -406,6 +408,8 @@ class BanZhang_LoRA_VramSafe:
             "──────────────────────────────\n"
             + f"▸ 空闲显存  : {_gb(free_before)} → {_gb(free_after)}  ({delta_str})"
         )
+        from ..core.banzhang_fast_terminate import attach_fast_interrupt
+        current, _ = attach_fast_interrupt(current, clone=(current is 模型))
         return (current,)
 
 

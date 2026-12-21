@@ -7,7 +7,7 @@ RUN_STAGE = "执行替换"
 
 class BanZhangH3MultiCharacterSwap:
     """H3 单人/多角色通用替换工作台（零 BFSNodes 运行时依赖）。"""
-    CATEGORY = "班长/H3 视频"
+    CATEGORY = "👨‍🏫班长/MiniMax H3"
     DESCRIPTION = "支持单人直出（v1.1）与多角色法线/骨骼精准替换，内置原生 SAM3 分割追踪与 H3 对齐引导。"
     FUNCTION = "run"
     OUTPUT_NODE = True

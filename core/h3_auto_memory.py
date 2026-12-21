@@ -10,6 +10,7 @@ from comfy.patcher_extension import WrappersMP
 
 from ..selflift import h3_mem
 from . import h3_prefetch_policy as policy
+from . import h3_smart_budget as smart
 from .h3_diffusion_cache import (
     H3DiffusionCache,
     extract_sampling_steps,
@@ -71,6 +72,28 @@ def plan(rows, width, itemsize, heads, head_dim, total, free, small=False):
 def _block(block, original, index):
     def forward(x, t_emb, mod_segments, rope_freqs, transformer_options=None, attention=None):
         opts = transformer_options or {}
+        # 仅在采样内抽查几个层边界。预取已开始，不在层内改动正被使用的页；
+        # 但跌破安全底线时可无同步调大后续层前馈分块，零竞态压低本步剩余峰值。
+        watch = opts.get("bz_h3_free_samples")
+        if watch is not None and index in (0, 12, 25, 41, 49):
+            free, total = torch.cuda.mem_get_info(x.device)
+            probe = opts.get("bz_h3_gpu_probe")
+            avail_mib = (probe.available(free, total) if probe else free) // MIB
+            watch.append(avail_mib)
+            floor_mib = opts.get("bz_h3_floor_mib", 0)
+            if floor_mib and avail_mib < floor_mib:
+                max_chunks = min(32, max(1, x.shape[0] // 512))
+                cur_chunks = opts.get("bz_h3_ff_chunks", 1)
+                new_chunks = min(max_chunks, max(4, cur_chunks * 2))
+                if new_chunks > cur_chunks:
+                    opts[KEY] = True
+                    opts["bz_h3_ff_chunks"] = new_chunks
+                    opts.setdefault("minimax_head_chunks", 1)
+                    if not opts.get("bz_h3_step_fallback_logged"):
+                        opts["bz_h3_step_fallback_logged"] = True
+                        LOG.warning("智能显存：第 %d 层实测余量仅 %d MiB（低于底线 %d MiB），"
+                                    "本步剩余层前馈分块临时增至 %d 块保底。",
+                                    index, avail_mib, floor_mib, new_chunks)
         routes = opts.get("bz_h3_attention")
         if routes and attention is None and rope_freqs is not None and "forward" not in vars(block.attn):
             attention = routes[index]
@@ -87,7 +110,7 @@ def _block(block, original, index):
     return forward
 
 
-def _budget(state, model, p, device):
+def _budget(state, model, p, device, elastic=False):
     budget = state.get("budget")
     if not p.limit or not state["dynamic"]:
         if budget is not None:
@@ -98,8 +121,11 @@ def _budget(state, model, p, device):
         budget = policy._Budget(device, p.limit, p.reserve)
         state["budget"] = budget
     budget.limit, budget.headroom = p.limit * MIB, p.reserve * MIB
+    if elastic:
+        budget.probe = state.get("probe")
+        budget.returned = state.get("returned", 0)
     try:
-        budget.apply(model, adaptive=True)
+        budget.apply(model, adaptive=True, elastic=elastic)
     except torch.cuda.OutOfMemoryError:
         raise
     except (OSError, RuntimeError, AttributeError) as exc:
@@ -108,15 +134,118 @@ def _budget(state, model, p, device):
         LOG.warning("无法设置权重驻留预算，本次改用原生权重管理：%s", exc)
 
 
+def _transfer_mib(model):
+    """按实际动态层与低显存补丁估算单块搬运空间，只读尺寸，不触碰权重数据。"""
+    largest = 0
+    for block in model.blocks:
+        size = 0
+        for module in block.modules():
+            region = getattr(module, "_v", None)
+            if region is None:
+                continue
+            size += region[2]
+            for name in ("weight_lowvram_function", "bias_lowvram_function"):
+                patch = getattr(module, name, None)
+                if patch is not None:
+                    size += patch.memory_required()
+        largest = max(largest, size)
+    return (largest + MIB - 1) // MIB
+
+
+def _smart_plan(state, model, h, options, total, free):
+    mm = policy.mm
+    if "arenas" not in state:
+        arenas = ()
+        if state["dynamic"]:
+            arenas = tuple(dict.fromkeys(m._v[0] for b in model.blocks for m in b.modules()
+                                         if getattr(m, "_v", None) is not None))
+        state["arenas"] = arenas
+        try:
+            state["block_mib"] = _transfer_mib(model) if arenas else 0
+        except (AttributeError, IndexError, OSError, TypeError, ValueError) as exc:
+            state["block_mib"] = 0
+            LOG.warning("无法估算原生块预取余量，按层搬运：%s", exc)
+    arenas = state["arenas"] if state["dynamic"] else ()
+    page = policy.PAGE
+    # VBAR 的 max_size 是虚拟地址上限，实际分配到 offset。缺少 offset 时保守走预算。
+    weights = sum(((getattr(a, "offset", 0) or a.max_size) + page - 1) // page
+                  for a in arenas) * (page // MIB)
+    loaded = sum(a.loaded_size() for a in arenas) // MIB
+    if state.get("probe") and arenas:
+        state["returned"] = state["probe"].observe(mm, arenas)
+    block = state["block_mib"] if arenas else 0
+    ram = smart.system_memory()
+    streams = getattr(mm, "NUM_STREAMS", 0)
+    if (not options.get("prefetch_dynamic_vbars") or not streams
+            or getattr(mm, "DISABLE_PINNED_MEMORY", False)
+            or not getattr(mm, "device_supports_non_blocking", lambda _: False)(h.device)):
+        streams = 0
+    host = int(getattr(mm, "extra_reserved_memory", lambda: 0)() // MIB)
+    # 一次采样内记录低水位。遇压立即增大下一次预留，持续宽裕再逐渐释放。
+    samples = state.get("free_samples")
+    penalty = state.get("penalty", 0)
+    floor = max(host, 512)
+    if samples:
+        lowest = min(samples)
+        if lowest < floor:
+            penalty = min(total // 4, penalty + floor - lowest + 128)
+        elif lowest > floor + 512:
+            penalty = max(0, penalty - 128)
+    state["penalty"] = penalty
+    state["free_samples"] = []
+    attn = model.blocks[0].attn
+    fc1 = getattr(getattr(model.blocks[0], "mlp", None), "fc1", None)
+    ff_width = getattr(fc1, "out_features", None) or 6 * h.shape[1]
+    prefer_vram = state.get("mode") == "显存优先"
+    no_nvml_pad = min(1024, max(256, total // 16)) if state.get("no_nvml") else 0
+    d = smart.decide(h.shape[0], h.shape[1], h.element_size(), attn.heads, attn.head_dim,
+                     ff_width, total, free, loaded, weights, block, streams, ram,
+                     host, penalty, page // MIB,
+                     prefer_vram=prefer_vram, no_nvml_pad=no_nvml_pad)
+    state["tight"] = d.tight
+    state["ram"] = ram
+    state["floor_mib"] = floor
+    state["weights_mib"] = weights
+    state["loaded_mib"] = loaded
+    if ram.total > 0 and ram.spare == 0 and not state.get("ram_warned"):
+        state["ram_warned"] = True
+        LOG.warning("智能显存：系统可用内存或 Windows 提交额度偏紧（可用 %d / 总量 %d MiB），"
+                    "已自动关闭预取与步间缓存；若仍闪退请增大 Windows 虚拟内存（页面文件）。",
+                    ram.available, ram.total)
+    if not state["dynamic"] and d.tight and not state.get("static_warned"):
+        state["static_warned"] = True
+        LOG.warning("智能显存：当前未启用动态显存（静态加载），仅可分块降低计算峰值，"
+                    "无法限制权重常驻；小显存建议开启 ComfyUI 动态显存。")
+    p = Plan(d.chunks, d.groups, d.groups > 1 and (d.groups >= 4 or d.tight), d.reserve, d.limit)
+    return p, d
+
+
 def _prepare(state, model, h, options, small):
     free, total = torch.cuda.mem_get_info(h.device)
-    attn = model.blocks[0].attn
-    p = plan(h.shape[0], h.shape[1], h.element_size(), attn.heads, attn.head_dim,
-             total // MIB, free // MIB, small)
-    # 刚回收的权重页会使可用显存上升。同一规模下不因这次回收立即取消预算。
-    previous = state.get("last")
-    if previous and previous.limit and previous.reserve == p.reserve and not p.limit:
-        p = previous
+    adaptive = state.get("smart", False)
+    if adaptive:
+        # 先清池再算账：上游刚卸载大模型时 PyTorch 缓存池常攥着数 GB 空闲块，
+        # mem_get_info 看不到它们，先归还再测余量可避免把大/中卡误判成小卡限速。
+        mem_res = getattr(torch.cuda, "memory_reserved", None)
+        mem_alloc = getattr(torch.cuda, "memory_allocated", None)
+        if callable(mem_res) and callable(mem_alloc):
+            cached_free = max(0, mem_res(h.device) - mem_alloc(h.device))
+            if cached_free >= 8 * policy.PAGE and free * 4 < total * 3:
+                soft_empty = getattr(policy.mm, "soft_empty_cache", None)
+                if callable(soft_empty):
+                    soft_empty()
+                    free, total = torch.cuda.mem_get_info(h.device)
+        probe = state.get("probe")
+        if probe:
+            free = probe.available(free, total)
+        p, decision = _smart_plan(state, model, h, options, total // MIB, free // MIB)
+    else:
+        attn = model.blocks[0].attn
+        p = plan(h.shape[0], h.shape[1], h.element_size(), attn.heads, attn.head_dim,
+                 total // MIB, free // MIB, small)
+        previous = state.get("last")
+        if previous and previous.limit and previous.reserve == p.reserve and not p.limit:
+            p = previous
     if state.get("last") != p:
         target = f"{p.limit} MiB" if p.limit and state["dynamic"] else "原生管理"
         LOG.info("智能显存：序列 %d，可用 %d MiB，前馈 %d 块，注意力最多 %d 组，"
@@ -126,14 +255,41 @@ def _prepare(state, model, h, options, small):
         if p.limit and not state["dynamic"]:
             LOG.warning("动态显存管理不可用，仅调整计算分块，权重由宿主管理。")
         state["last"] = p
-    _budget(state, model, p, h.device)
+    _budget(state, model, p, h.device, adaptive)
     opts = dict(options)
-    if p.limit and (small or total < 10 * 1024 * MIB):
+    if adaptive:
+        opts["bz_h3_free_samples"] = state["free_samples"]
+        opts["bz_h3_floor_mib"] = state.get("floor_mib", 512)
+        if probe:
+            opts["bz_h3_gpu_probe"] = probe
+        budget = state.get("budget")
+        shares = budget.shares if budget and state["dynamic"] else {}
+        # 扣除还未填入的权重，不能将它们当作可分配给搬运的显存。
+        if shares:
+            available = torch.cuda.mem_get_info(h.device)[0]
+            if probe:
+                available = probe.available(available, total)
+            available -= sum(max(0, cap - a.loaded_size()) for a, cap in shares.items())
+        else:
+            available = free - max(0, state["weights_mib"] - state["loaded_mib"]) * MIB
+        allow = bool(decision.transfer and state["dynamic"] and available >= p.reserve * MIB)
+        opts["prefetch_dynamic_vbars"] = allow
+        if not allow and p.chunks > 1 and state["dynamic"]:
+            opts["bz_h3_ff_spare"] = max(0, available - (p.reserve - state["block_mib"]) * MIB)
+        cap = sum(shares.values()) // MIB
+        status = (cap, allow, state["tight"])
+        if state.get("stream_status") != status:
+            state["stream_status"] = status
+            ram = state["ram"]
+            LOG.info("智能显存：显存 %d MiB，已驻留 %d MiB，预算 %s，内存可用/总量 %d/%d MiB，"
+                     "内存预留 %d MiB，宿主锁页 %.0f MiB，%s。",
+                     total // MIB, state["loaded_mib"], f"{cap} MiB" if cap else "宿主管理",
+                     ram.available, ram.total, ram.floor, getattr(policy.mm, "TOTAL_PINNED_MEMORY", 0) / MIB,
+                     "允许原生块预取" if allow else "按层搬运")
+    elif p.limit and (small or total < 10 * 1024 * MIB):
         opts["prefetch_dynamic_vbars"] = False
         if state["dynamic"] and p.chunks > 1:
-            # 压低水位前读取的空闲显存不包含刚归还的页，按回收后的余量判断。
-            available = torch.cuda.mem_get_info(h.device)[0]
-            opts["bz_h3_ff_spare"] = max(0, available - p.reserve * MIB)
+            opts["bz_h3_ff_spare"] = max(0, torch.cuda.mem_get_info(h.device)[0] - p.reserve * MIB)
     if p.chunks > 1 or p.groups > 1:
         opts.update({KEY: True, "bz_h3_ff_chunks": p.chunks, "minimax_head_chunks": p.groups,
                      "minimax_grouped_proj": p.projection})
@@ -146,12 +302,25 @@ def _sampling_scope(task, mode=None, small=False):
         n_steps = extract_sampling_steps(args, kwargs)
         cache_preset = select_auto_cache_preset(mode=mode, small=small, total_steps=n_steps)
         cache_obj = H3DiffusionCache(preset=cache_preset) if cache_preset else None
+        is_smart = mode in ("智能自动", "显存优先", "画质优先", "速度优先")
+        if cache_obj is not None and is_smart:
+            cache_obj.memory_guard = smart.system_memory
         state = {"dynamic": getattr(current, "is_dynamic", lambda: False)(),
+                 "smart": is_smart,
+                 "mode": mode,
                  "weights": getattr(current, "patches_uuid", None),
                  "cache": cache_obj,
                  "cache_steps": n_steps}
         token = task.set(state)
         try:
+            if state["smart"] and not torch.version.hip:
+                probe = smart.GpuProbe(torch.cuda, getattr(current, "load_device", None))
+                state["probe"] = probe
+                if probe.nv is None and getattr(getattr(smart, "sys", None), "platform", "") == "win32":
+                    state["no_nvml"] = True
+                    LOG.info("智能显存：未检测到 NVML 驱动接口，已自动增加安全显存余量以防后台程序抢占。")
+                if state["dynamic"]:
+                    probe.observe(policy.mm)
             result = executor(*args, **kwargs)
             if "save_timing" in state:
                 state["save_timing"]()
@@ -178,6 +347,8 @@ def _sampling_scope(task, mode=None, small=False):
                     state["budget"].restore()
             finally:
                 task.reset(token)
+                if state.get("probe"):
+                    state["probe"].close()
     return outer
 
 
@@ -224,12 +395,18 @@ def attach(patcher, small=False, *, mode=None, selector=None):
                 total_mib = torch.cuda.mem_get_info(h.device)[1] // MIB
                 protect = (p.projection and _can_grouped_proj(model)
                            and (small or total_mib < 7168))
-                selector(state, model, h, transformer_options, mode, protect)
+                if state.get("tight"):
+                    record("dense", "显存余量不足，停止额外试算")
+                else:
+                    selector(state, model, h, transformer_options, mode, protect)
         elif state is not None and not state.get("warned"):
             state["warned"] = True
             record("dense", "当前设备沿用原生计算")
             LOG.warning("智能显存当前仅适用于 NVIDIA CUDA 推理，本次沿用原生计算。")
         cache_obj = state.get("cache") if state is not None else None
+        if cache_obj is not None and state.get("tight"):
+            cache_obj.windows.clear()
+            cache_obj = None
         if cache_obj is not None and getattr(cache_obj, "enabled", False):
             def _run_core(_dm, _h, _t_emb, _mod_seg, _layout, _opts):
                 return original(_h, _t_emb, _mod_seg, _layout, _opts)

@@ -5,10 +5,15 @@ import { api } from "../../scripts/api.js";
    csglide_qwen.js 与 csglide_media_rack.js 至今还是从本文件取它们的
    （`import { … promptNodeOf, upstreamTextOf } from "./csglide_cast.js"`）。
    bz_rack.js 没有走下面的 export *，删掉这行那两个节点会直接白屏。 */
-import { promptNodeOf, upstreamTextOf, BZ_BAG_VERSION } from "./bz_rack.js";
+import {
+  promptNodeOf, upstreamTextOf, BZ_BAG_VERSION, castNodes,
+  beginProjectSwitch, endProjectSwitch, markVideoRestoreWindow,
+} from "./bz_rack.js";
 import {
   hydrateFromStore, startSelfHeal, stopSelfHeal, switchToProject, adoptCopiedProject,
+  clearProjectCache,
 } from "./bz_project_sync.js";
+import { invalidateSeg } from "./bz_seg.js";
 import { projectStore } from "./bz_project_store.js";
 import { CSS } from "./csglide_cast.css.js";
 /* 常量、画布与时长算法、面板状态 —— 纯数据 / 纯函数，见 csglide_cast_core.js。
@@ -121,7 +126,19 @@ function buildUI(node) {
      工程对象（与 switchToProject 同一条重建路径，区别是不 stash —— 见
      bz_project_sync.adoptCopiedProject 的注释）。 */
   ui.adoptCopiedProject = (name) => adoptCopiedProject(node, name);
-  ui.root = el("div", "gcast");
+  ui.root = el("div", "gcast gcast-v2");
+  ui.applyTheme = (theme) => {
+    const dark = theme === "dark";
+    ui.root.classList.toggle("is-dark", dark);
+    if (!node.properties) node.properties = {};
+    node.properties.gcast_theme = dark ? "dark" : "light";
+    ui.paintThemeBtn?.(dark);
+  };
+  ui.toggleTheme = () => {
+    const nextDark = !ui.root.classList.contains("is-dark");
+    ui.applyTheme(nextDark ? "dark" : "light");
+    try { node.setDirtyCanvas?.(true, true); } catch (_) {}
+  };
   ui.st = blankState();
   ui.dataWidget = null;
   /* 前端 bag 版本标记：热重载自愈巡检（bz_project_sync.startSelfHeal）
@@ -289,6 +306,10 @@ function buildUI(node) {
       clearInterval(ui.rackPoll);
       /* a window listener per node instance would outlive the node */
       window.removeEventListener("paste", ui.onPaste, true);
+      try { ui.cutKeyTeardown?.(); } catch { /* 已清理 */ }
+      try { ui.dragDisarmTeardown?.(); } catch { /* 已清理 */ }
+      try { ui.impTimerTeardown?.(); } catch { /* 已清理 */ }
+      try { ui.cancelResizeRaf?.(); } catch { /* 已清理 */ }
       /* 20261026 撤销功能整体删除：原来这里还要摘 monitor.js 挂在 window /
          document 上的 Ctrl+Alt+Z 那组监听，现在那些监听已不存在了。 */
     },
@@ -445,6 +466,33 @@ function hideCastAutoPortsDOM(node) {
 app.registerExtension({
   name: "cglide.glidecast",
   setup() {
+    /* 包装 app.loadGraphData：把 ComfyUI 顶部所有工作流标签页切换统一纳入工程切换事务。
+       切出前冲刷旧标签页在途写、清跨页缓存、全程持写守卫，杜绝多标签页切换互串。 */
+    if (typeof app.loadGraphData === "function" && !app._bzLoadGraphWrapped) {
+      app._bzLoadGraphWrapped = true;
+      const origLoadGraph = app.loadGraphData.bind(app);
+      app.loadGraphData = async function (...args) {
+        const oldNames = new Set();
+        try {
+          for (const cn of castNodes()) {
+            const nm = cn?.properties?.gcast_project?.name;
+            if (nm) oldNames.add(String(nm));
+          }
+        } catch (_) {}
+        for (const nm of oldNames) {
+          try { await projectStore.flushWrites(nm); } catch (_) {}
+          try { invalidateSeg(nm); } catch (_) {}
+        }
+        try { clearProjectCache(); } catch (_) {}
+        beginProjectSwitch();
+        try {
+          return await origLoadGraph(...args);
+        } finally {
+          endProjectSwitch();
+        }
+      };
+    }
+
     const handle = app.handleFile.bind(app);
     app.handleFile = async function (file, openSource, options) {
       const parse = window.comfyAPI?.parser?.getWorkflowDataFromFile;
@@ -456,9 +504,17 @@ app.registerExtension({
           prompt = typeof data?.prompt === "string" ? JSON.parse(data.prompt) : data?.prompt;
         } catch { /* 普通视频和旧格式继续走前端原有导入路径 */ }
         if (restoreVideoWorkflow(graph, prompt, file.name)) {
-          return app.loadGraphData(graph, true, true, file.name.replace(/\.\w+$/, ""), {
-            openSource, deferWarnings: options?.deferWarnings
-          });
+          /* 拖入视频在 loadGraphData 前即立起写守卫：此时节点仍带着原工程名，
+             阻断 onConfigure 期间任何文案台/媒体架回写污染原工程；同时标记瞬时预览窗。 */
+          markVideoRestoreWindow(8000);
+          beginProjectSwitch();
+          try {
+            return await app.loadGraphData(graph, true, true, file.name.replace(/\.\w+$/, ""), {
+              openSource, deferWarnings: options?.deferWarnings
+            });
+          } finally {
+            endProjectSwitch();
+          }
         }
       }
       return handle(file, openSource, options);
@@ -551,6 +607,7 @@ app.registerExtension({
 
       const ui = buildUI(this);
       this.h3ui = ui;
+      ui.applyTheme(this.properties?.gcast_theme === "dark" ? "dark" : "light");
       const uiWidget = this.addDOMWidget("h3_ui", "div", ui.root, { serialize: false, hideOnZoom: false });
 
       /* v2 sizes a DOM widget from computeLayoutSize. 手动拖拽模式：
@@ -636,6 +693,11 @@ app.registerExtension({
     nodeType.prototype.onRemoved = function () {
       stopSelfHeal(this);
       this.h3ui?.destroy?.();
+      try {
+        const id = String(this.id);
+        const st = _bzHideStyleMap.get(id);
+        if (st) { st.remove(); _bzHideStyleMap.delete(id); }
+      } catch (_) {}
       return onRemoved?.apply(this, arguments);
     };
 
@@ -672,6 +734,15 @@ app.registerExtension({
       setTimeout(() => { pinCastPortLabels(this); refitCastHeight(this); }, 300);
       const data = this.widgets?.find((w) => w.name === "h3_data");
       if (this.h3ui && data) this.h3ui.load(data.value);
+      if (this.h3ui) {
+        this.h3ui.applyTheme?.(this.properties?.gcast_theme === "dark" ? "dark" : "light");
+        const savedW = Number(this.properties?.gcast_w) || 0;
+        if (savedW >= MIN_PANEL_W && this.size && Math.abs(this.size[0] - savedW) > 8) {
+          this._bz_fixingW = true;
+          try { this.setSize?.([savedW, this.size[1]]); }
+          finally { this._bz_fixingW = false; }
+        }
+      }
       /* configure 已恢复 first_frame / last_frame 连线：让面板槽镜像端口图。
          rAF + 300ms 两档，等 graph.links 完全就位。 */
       if (this.h3ui) {
@@ -745,23 +816,31 @@ app.registerExtension({
     const onResize = nodeType.prototype.onResize;
     nodeType.prototype.onResize = function (size) {
       if (size[0] < MIN_PANEL_W) size[0] = MIN_PANEL_W;
-      /* 手动拖拽：高度下限由 computeLayoutSize 的 minHeight 报给 computeSize()，
-         这里不再额外钳制；宽度容器随拖拽同步一次。 */
-      this.h3ui?.reconcileWrapperWidth?.();
-      /* 用户亲手拖边角 = 高度真值，记进 properties（读档 / Alt 复制都带得过来）。
-         程序自发的 setSize（新建时适配视口、监视器换档）不记，否则"默认适配窗口"
-         会被自己刚写下的高度反锁成固定值。
-         这里**只记录、不改尺寸**：曾经加过一条"发现尺寸与真值不符就 setSize 拉回"
-         的防覆盖逻辑，结果只要判据一失准（resizing_node 在某些路径下不是本节点），
-         每帧都把用户拖出来的尺寸拽回去，节点高度就彻底拖不动了。宁可松手后被框架
-         覆盖一次，也不能让拖拽本身失效。 */
+      /* 宽度真值双写 + 防重入守护（AGENTS.md 节点开发铁律）：
+         用户亲手拖边角时记下 gcast_w 与 gcast_h；非用户拖拽（如 Alt 复制或 Vue
+         默认布局覆写把 980px 压窄）且存在已保存宽度真值时立刻拉回，_bz_fixingW
+         保证一层递归即收敛，绝不影响手动拖拽。 */
       try {
         const cv = globalThis.app?.canvas;
-        if (cv && cv.resizing_node === this) {
+        const isUser = !!(cv && cv.resizing_node === this);
+        if (isUser) {
           this.properties = this.properties || {};
+          this.properties.gcast_w = Math.round(size[0]);
           this.properties.gcast_h = Math.round(size[1]);
+        } else if (!this._bz_fixingW && !this.flags?.collapsed) {
+          const wantW = Number(this.properties?.gcast_w) || 0;
+          if (wantW >= MIN_PANEL_W && Math.abs(size[0] - wantW) > 8) {
+            this._bz_fixingW = true;
+            try {
+              size[0] = wantW;
+              this.setSize?.([wantW, size[1]]);
+            } finally {
+              this._bz_fixingW = false;
+            }
+          }
         }
       } catch (_) { /* 记不住就记不住，尺寸本身照常生效 */ }
+      this.h3ui?.reconcileWrapperWidth?.();
       return onResize?.apply(this, arguments);
     };
   },
@@ -807,6 +886,7 @@ export function rebuildCastUI(node) {
     const data = node.widgets.find((w) => w.name === "h3_data");
     const ui = buildUI(node);
     node.h3ui = ui;
+    ui.applyTheme(node.properties?.gcast_theme === "dark" ? "dark" : "light");
     const uiWidget = node.addDOMWidget("h3_ui", "div", ui.root, { serialize: false, hideOnZoom: false });
     uiWidget.computeLayoutSize = () => ({
       minHeight: MIN_FLOOR_H, maxHeight: void 0, minWidth: MIN_PANEL_W,

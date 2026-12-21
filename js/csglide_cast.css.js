@@ -1515,4 +1515,803 @@ svg.topo { display:block; min-width:100%; }
 /* B1 瘦身（2026-11-18）：管道口灰字说明（推送两钮按用户改口留在主行，caret/菜单样式已删） */
 .topo-auto-note { display:none; font-size:10px; color:var(--h3-dim); margin:4px 2px 0; line-height:1.5; }
 .bzf-stage-wrap[data-mode="group"] .topo-auto-note { display:block; }
+
+/* ============================================================================
+ * 2026-12-21 Director Studio 方案 A（白瓷默认 + 暗室双模）严格作用域皮肤
+ * 仅作用于导演台 .gcast.gcast-v2，绝不污染共享 CAST_CSS 的媒体架 / Qwen / 编辑器
+ * ============================================================================ */
+.gcast.gcast-v2 {
+  --h3-bg: #F2F4F9;
+  --h3-panel: #FFFFFF;
+  --h3-raise: #F6F8FC;
+  --h3-line: #E2E7F0;
+  --h3-well: #EEF2F8;
+  --h3-txt: #16181F;
+  --h3-dim: #5B6478;
+  --h3-label: #7A8499;
+  --h3-accent: #5B6BFF;
+  --h3-accent-txt: #4A59F5;
+  --h3-accent-dim: rgba(91, 107, 255, 0.12);
+  --h3-violet: #5B6BFF;
+  --h3-violet-dim: rgba(91, 107, 255, 0.14);
+  --h3-lime-bg: #ECFCCB;
+  --h3-lime-bd: #BEF264;
+  --h3-lime-txt: #3F6212;
+  --h3-cta-bg: #16181F;
+  --h3-cta-txt: #FFFFFF;
+  --h3-shadow: 0 2px 8px rgba(18, 24, 40, 0.045);
+  --gc-wave: #10B981;
+  /* 穿透映射内部 .bzfilm 与时间轴变量 */
+  --bz-bg: #FFFFFF;
+  --bz-panel: #F7F9FD;
+  --bz-raise: #FFFFFF;
+  --bz-line: #E2E7F0;
+  --bz-well: #F3F6FB;
+  --bz-txt: #16181F;
+  --bz-dim: #5B6478;
+  --bz-accent: #5B6BFF;
+  --bz-accent-dim: rgba(91, 107, 255, 0.13);
+  --bz-violet: #5B6BFF;
+  --bz-violet-dim: rgba(91, 107, 255, 0.15);
+  --bz-wave: #10B981;
+
+  background: var(--h3-bg);
+  border: 1px solid #D9E0EC;
+  border-radius: 14px;
+  padding: 11px;
+  gap: 10px;
+  color: var(--h3-txt);
+  scrollbar-color: #C7D0E0 transparent;
+}
+
+.gcast.gcast-v2[data-mode="fl2va"] {
+  --h3-accent: #10B981;
+  --h3-accent-txt: #059669;
+  --h3-accent-dim: rgba(16, 185, 129, 0.13);
+}
+
+.gcast.gcast-v2.is-dark {
+  --h3-bg: #0D1017;
+  --h3-panel: #171C28;
+  --h3-raise: #232A3C;
+  --h3-line: #313B52;
+  --h3-well: #10141E;
+  --h3-txt: #F3F6FF;
+  --h3-dim: #9CA8C2;
+  --h3-label: #7A87A3;
+  --h3-accent: #6E7BFF;
+  --h3-accent-txt: #A5B0FF;
+  --h3-accent-dim: rgba(110, 123, 255, 0.22);
+  --h3-violet: #818CF8;
+  --h3-violet-dim: rgba(129, 140, 248, 0.24);
+  --h3-lime-bg: rgba(163, 230, 53, 0.18);
+  --h3-lime-bd: rgba(163, 230, 53, 0.48);
+  --h3-lime-txt: #BEF264;
+  --h3-cta-bg: #6E7BFF;
+  --h3-cta-txt: #FFFFFF;
+  --h3-shadow: 0 6px 20px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  --gc-wave: #34D399;
+  --bz-bg: #171C28;
+  --bz-panel: #121620;
+  --bz-raise: #232A3C;
+  --bz-line: #313B52;
+  --bz-well: #0E121B;
+  --bz-txt: #F3F6FF;
+  --bz-dim: #9CA8C2;
+  --bz-accent: #6E7BFF;
+  --bz-accent-dim: rgba(110, 123, 255, 0.22);
+  --bz-violet: #818CF8;
+  --bz-violet-dim: rgba(129, 140, 248, 0.24);
+  --bz-wave: #34D399;
+
+  border-color: #2E374D;
+  scrollbar-color: #3B4661 transparent;
+}
+
+.gcast.gcast-v2.is-dark[data-mode="fl2va"] {
+  --h3-accent: #34D399;
+  --h3-accent-txt: #6EE7B7;
+  --h3-accent-dim: rgba(52, 211, 153, 0.18);
+}
+
+/* 穿透同步 .bzfilm 容器自身变量（覆盖 csglide_film.js 默认深黑令牌） */
+.gcast.gcast-v2 .bzfilm {
+  --bz-bg: var(--h3-panel);
+  --bz-panel: var(--h3-raise);
+  --bz-raise: var(--h3-panel);
+  --bz-line: var(--h3-line);
+  --bz-well: var(--h3-well);
+  --bz-txt: var(--h3-txt);
+  --bz-dim: var(--h3-dim);
+  --bz-accent: var(--h3-accent);
+  --bz-accent-dim: var(--h3-accent-dim);
+  --bz-violet: var(--h3-violet);
+  --bz-violet-dim: var(--h3-violet-dim);
+  --bz-wave: var(--gc-wave);
+  border-radius: 12px;
+  border-color: var(--h3-line);
+  box-shadow: var(--h3-shadow);
+  overflow: hidden;
+}
+/* 方案 A 监视器去冗余顶栏与空态底栏，保留纯净画幅与底部播放控制条 */
+.gcast.gcast-v2 .gcast-monitor:not(.is-collapsed):not(.is-float) .bzf-hd {
+  display: none;
+}
+.gcast.gcast-v2 .gcast-monitor .bzf-foot {
+  display: none;
+}
+
+/* ---- 吸顶指挥顶栏 ---- */
+.gcast.gcast-v2 .gcast-cmd {
+  position: sticky; top: 0; z-index: 12;
+  background: var(--h3-panel);
+  border: 1px solid var(--h3-line);
+  border-radius: 12px;
+  padding: 7px 11px;
+  gap: 8px;
+  flex-wrap: wrap;
+  box-shadow: var(--h3-shadow);
+}
+.gcast.gcast-v2 .gcast-cmd .c-proj {
+  background: var(--h3-raise);
+  border: 1px solid var(--h3-line);
+  border-radius: 8px;
+  padding: 3px 10px;
+  font-size: 13px; font-weight: 700;
+  color: var(--h3-txt);
+}
+.gcast.gcast-v2 .gcast-cmd .c-proj:hover,
+.gcast.gcast-v2 .gcast-cmd .c-proj:focus {
+  border-color: var(--h3-accent);
+  background: var(--h3-panel);
+}
+.gcast.gcast-v2 .gcast-meta {
+  background: var(--h3-raise);
+  border: 1px solid var(--h3-line);
+  border-radius: 99px;
+  padding: 2px 10px;
+  gap: 7px;
+}
+.gcast.gcast-v2 .gcast-meta .mval { color: var(--h3-txt); font-weight: 700; }
+.gcast.gcast-v2 .gcast-meta .c-seg .mval { color: var(--h3-accent-txt); }
+.gcast.gcast-v2 .gcast-seg {
+  background: var(--h3-well);
+  border: 1px solid var(--h3-line);
+  border-radius: 9px;
+  padding: 2px;
+}
+.gcast.gcast-v2 .gcast-seg-btn {
+  border-radius: 7px;
+  padding: 3px 10px;
+  font-size: 11.5px; font-weight: 600;
+  color: var(--h3-dim);
+}
+.gcast.gcast-v2 .gcast-seg-btn.is-on {
+  background: var(--h3-accent);
+  color: #FFFFFF;
+  box-shadow: 0 2px 6px rgba(91, 107, 255, 0.28);
+}
+.gcast.gcast-v2 .gcast-btn.ghost {
+  background: var(--h3-panel);
+  border: 1px solid var(--h3-line);
+  border-radius: 8px;
+  color: var(--h3-txt);
+  font-weight: 600;
+  padding: 4px 10px;
+}
+.gcast.gcast-v2 .gcast-btn.ghost:hover:not(:disabled) {
+  border-color: var(--h3-accent);
+  color: var(--h3-accent-txt);
+}
+.gcast.gcast-v2 .gcast-theme-btn {
+  border-radius: 99px;
+  background: var(--h3-raise);
+}
+
+/* ---- 统一精工卡片（规格卡 / 首尾帧卡 / 拓扑卡 / 时间轴卡） ---- */
+.gcast.gcast-v2 .gcast-card,
+.gcast.gcast-v2 .gcast-lanes,
+.gcast.gcast-v2 .bzf-stage-wrap {
+  background: var(--h3-panel);
+  border: 1px solid var(--h3-line);
+  border-radius: 12px;
+  box-shadow: var(--h3-shadow);
+}
+.gcast.gcast-v2 .gcast-card > .hd {
+  background: transparent;
+  border-bottom: 1px solid var(--h3-line);
+  padding: 8px 12px;
+  font-weight: 700;
+  color: var(--h3-txt);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.gcast.gcast-v2 .gcast-spec-hd-l {
+  display: inline-flex; align-items: center; gap: 7px; min-width: 0;
+}
+.gcast.gcast-v2 .gcast-spec-title {
+  font-size: 12.5px; font-weight: 700; color: var(--h3-txt); white-space: nowrap;
+}
+.gcast.gcast-v2 .gcast-seg-pill {
+  padding: 2px 8px; border-radius: 99px;
+  background: var(--h3-accent-dim);
+  color: var(--h3-accent-txt);
+  font-size: 11px; font-weight: 700; white-space: nowrap;
+}
+.gcast.gcast-v2 .gcast-mp-badge {
+  margin-left: auto;
+  padding: 2px 9px; border-radius: 99px;
+  background: var(--h3-lime-bg);
+  border: 1px solid var(--h3-lime-bd);
+  color: var(--h3-lime-txt);
+  font-size: 11px; font-weight: 700; white-space: nowrap;
+}
+.gcast.gcast-v2 .gcast-mp-badge b { color: inherit; font-weight: 700; }
+.gcast.gcast-v2 .gcast-card > .bd { padding: 8px 12px; }
+.gcast.gcast-v2 .gcast-field {
+  border-top-color: var(--h3-line);
+  padding: 6px 0;
+}
+.gcast.gcast-v2 .gcast-flabel { color: var(--h3-dim); font-weight: 600; }
+.gcast.gcast-v2 .gcast-ctl input[type="number"],
+.gcast.gcast-v2 .gcast-sel,
+.gcast.gcast-v2 .gcast-ctl select {
+  background: var(--h3-raise);
+  border: 1px solid var(--h3-line);
+  border-radius: 7px;
+  color: var(--h3-txt);
+}
+.gcast.gcast-v2 .gcast-ctl input[type="number"]:focus {
+  border-color: var(--h3-accent);
+  background: var(--h3-panel);
+}
+.gcast.gcast-v2 .gcast-range { accent-color: var(--h3-accent); }
+.gcast.gcast-v2 .gcast-read { color: var(--h3-dim); }
+.gcast.gcast-v2 .gcast-read b { color: var(--h3-txt); }
+.gcast.gcast-v2 .gcast-adv {
+  margin: 0 12px 10px;
+  background: var(--h3-raise);
+  border: 1px solid var(--h3-line);
+  border-radius: 9px;
+  padding: 0;
+  overflow: hidden;
+}
+.gcast.gcast-v2 .gcast-adv-hd {
+  width: 100%; display: flex; align-items: center; gap: 6px;
+  padding: 7px 10px; border: none; background: transparent;
+  color: var(--h3-txt); font-size: 11.5px; font-weight: 600;
+  cursor: pointer; text-align: left;
+}
+.gcast.gcast-v2 .gcast-adv-hd:hover { background: var(--h3-accent-dim); }
+.gcast.gcast-v2 .gcast-adv-lbl { white-space: nowrap; }
+.gcast.gcast-v2 .gcast-adv-sum {
+  color: var(--h3-dim); font-weight: 500; font-size: 11px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.gcast.gcast-v2 .gcast-adv-chev {
+  margin-left: auto; color: var(--h3-dim); font-size: 11px; white-space: nowrap;
+}
+.gcast.gcast-v2 .gcast-adv .adv-bd {
+  padding: 4px 10px 8px;
+  border-top: 1px solid var(--h3-line);
+}
+.gcast.gcast-v2 .gcast-adv.is-collapsed .adv-bd { display: none; }
+
+/* ---- 阶段拓扑 + 主运行按钮单行融合大卡片（方案 A） ---- */
+.gcast.gcast-v2 .bzf-stage-wrap { padding: 7px 12px; }
+.gcast.gcast-v2 .bzf-stage-wrap > .topo-head { display: none; }
+.gcast.gcast-v2 .bzf-stage-wrap > .topo-auto-note { display: none; }
+.gcast.gcast-v2 .bzf-stage-body {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0;
+}
+.gcast.gcast-v2 .bzf-stage-body .topo-wrap {
+  flex: 1 1 480px; min-width: 0;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0;
+}
+.gcast.gcast-v2 .bzf-stage-body .bzf-actions {
+  margin-top: 0; flex: 0 0 auto; margin-left: auto;
+}
+.gcast.gcast-v2 .bzf-run {
+  background: var(--h3-cta-bg);
+  color: var(--h3-cta-txt);
+  border-radius: 10px;
+  padding: 10px 18px;
+  font-size: 12.5px; font-weight: 700;
+  white-space: nowrap;
+  box-shadow: 0 3px 10px rgba(22, 24, 31, 0.18);
+}
+.gcast.gcast-v2.is-dark .bzf-run {
+  box-shadow: 0 3px 14px rgba(110, 123, 255, 0.35);
+}
+.gcast.gcast-v2 .bzf-run:disabled {
+  background: var(--h3-raise);
+  color: var(--h3-label);
+  border: 1px solid var(--h3-line);
+  box-shadow: none;
+}
+
+/* 阶段拓扑 SVG 双主题节点、连线与方向箭头 */
+.gcast.gcast-v2 .topo .node-rect {
+  fill: #FFFFFF; stroke: #CBD5E1; stroke-width: 1.25;
+}
+.gcast.gcast-v2 .topo .node-rect.video {
+  fill: #F5F7FF; stroke: rgba(91, 107, 255, 0.55);
+}
+.gcast.gcast-v2 .topo g.tnode.sel .node-rect {
+  stroke: var(--h3-accent); stroke-width: 1.8;
+}
+.gcast.gcast-v2 .topo .tname { fill: var(--h3-txt); font-weight: 700; }
+.gcast.gcast-v2 .topo .tkind { fill: var(--h3-label); }
+.gcast.gcast-v2 .topo .tfrom { fill: var(--h3-dim); }
+.gcast.gcast-v2 .topo .edge { stroke: #94A3B8; stroke-width: 1.4; }
+.gcast.gcast-v2 .topo .edge.video { stroke: var(--h3-accent); }
+.gcast.gcast-v2 .topo .earrow { fill: #94A3B8; }
+.gcast.gcast-v2 .topo .earrow.video { fill: var(--h3-accent); }
+.gcast.gcast-v2 .topo .elabel { fill: var(--h3-dim); font-size: 9px; font-weight: 600; }
+.gcast.gcast-v2 .topo .elabel.video { fill: var(--h3-accent-txt); }
+.gcast.gcast-v2 .topo .sw { fill: #E2E8F0; stroke: #CBD5E1; }
+.gcast.gcast-v2 .topo .sw.on { fill: var(--h3-accent); stroke: var(--h3-accent); }
+.gcast.gcast-v2 .topo .sw-knob { fill: #FFFFFF; }
+.gcast.gcast-v2 .topo .sw-knob.on { fill: #FFFFFF; }
+.gcast.gcast-v2 .topo .stat-dot.cached,
+.gcast.gcast-v2 .topo .stat-dot.shared { fill: #84CC16; }
+
+.gcast.gcast-v2.is-dark .topo .node-rect {
+  fill: #1F2636; stroke: #3A4560;
+}
+.gcast.gcast-v2.is-dark .topo .node-rect.video {
+  fill: #212A42; stroke: rgba(110, 123, 255, 0.72);
+}
+.gcast.gcast-v2.is-dark .topo .edge { stroke: #5E6C8A; }
+.gcast.gcast-v2.is-dark .topo .earrow { fill: #5E6C8A; }
+.gcast.gcast-v2.is-dark .topo .sw { fill: #2C354C; stroke: #404C6A; }
+.gcast.gcast-v2.is-dark .topo .sw.on { fill: var(--h3-accent); stroke: var(--h3-accent); }
+.gcast.gcast-v2.is-dark .topo .stat-dot.cached,
+.gcast.gcast-v2.is-dark .topo .stat-dot.shared { fill: #A3E635; }
+
+/* ---- 总览轴顶栏单行融合（左标题 + 中上下文条 + 右三主键+更多菜单） ---- */
+.gcast.gcast-v2 .gcast-lanes { padding: 9px 11px; gap: 7px; }
+.gcast.gcast-v2 .gcast-lanes-hd {
+  display: flex; align-items: center; flex-wrap: wrap;
+  gap: 6px 8px; overflow: visible;
+}
+.gcast.gcast-v2 .gcast-lanes-hd .t {
+  font-size: 12px; font-weight: 700; color: var(--h3-txt); white-space: nowrap;
+}
+.gcast.gcast-v2 .gcast-lanes-hd .mono {
+  padding: 2px 8px; border-radius: 99px;
+  background: var(--h3-raise); border: 1px solid var(--h3-line);
+  color: var(--h3-dim); font-weight: 600; white-space: nowrap;
+}
+/* 嵌入顶栏中间留白区的 ctxBar：隐藏冗余段号前缀，紧致适配单行齐平 */
+.gcast.gcast-v2 .gcast-lanes-hd .gcast-ctxbar {
+  flex: 0 1 auto; width: auto; min-width: 0;
+  background: var(--h3-raise);
+  border: 1px solid var(--h3-line);
+  border-radius: 8px;
+  padding: 2px 6px;
+  margin: 0;
+  gap: 4px;
+  flex-wrap: wrap;
+  overflow: visible;
+}
+.gcast.gcast-v2 .gcast-lanes-hd .gcast-ctxbar > .gcast-ctx-segsel,
+.gcast.gcast-v2 .gcast-lanes-hd .gcast-ctxbar > .gcast-ctx-segsel + .gcast-ctx-vsep {
+  display: none;
+}
+.gcast.gcast-v2 .gcast-pin-inp,
+.gcast.gcast-v2 .gcast-pin-in {
+  width: 38px !important;
+  min-width: 34px;
+  height: 20px;
+  background: var(--h3-panel);
+  color: var(--h3-txt);
+  border: 1px solid var(--h3-line);
+  border-radius: 5px;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11px; font-weight: 600;
+  text-align: center;
+  padding: 0 2px;
+}
+.gcast.gcast-v2 .gcast-pin-inp:focus,
+.gcast.gcast-v2 .gcast-pin-in:focus {
+  border-color: var(--h3-accent);
+  outline: none;
+}
+.gcast.gcast-v2 .gcast-ctx-lbl,
+.gcast.gcast-v2 .gcast-ctx-unit {
+  color: var(--h3-dim);
+  font-size: 10.5px;
+}
+.gcast.gcast-v2 .gcast-ctx-vsep {
+  background: var(--h3-line);
+}
+.gcast.gcast-v2 .gcast-ctx-segact,
+.gcast.gcast-v2 .gcast-ctx-act {
+  background: var(--h3-panel);
+  border: 1px solid var(--h3-line);
+  border-radius: 6px;
+  color: var(--h3-txt);
+  font-weight: 600;
+  padding: 0 6px;
+  height: 20px;
+  font-size: 10.5px;
+}
+.gcast.gcast-v2 .gcast-ctx-segact:hover:not(:disabled),
+.gcast.gcast-v2 .gcast-ctx-act:hover:not(:disabled) {
+  border-color: var(--h3-accent);
+  color: var(--h3-accent-txt);
+}
+.gcast.gcast-v2 .gcast-ctx-segact[data-act="del"] {
+  color: #DC2626; border-color: rgba(220, 38, 38, 0.28);
+  background: rgba(220, 38, 38, 0.06);
+}
+.gcast.gcast-v2.is-dark .gcast-ctx-segact[data-act="del"] {
+  color: #FCA5A5; border-color: rgba(248, 113, 113, 0.38);
+  background: rgba(127, 29, 29, 0.36);
+}
+.gcast.gcast-v2 .gcast-lanes-hd .tools {
+  display: inline-flex; align-items: center; gap: 5px;
+  margin-left: auto; flex-wrap: nowrap;
+}
+.gcast.gcast-v2 .gcast-lanes-hd .tools button {
+  background: var(--h3-raise);
+  border: 1px solid var(--h3-line);
+  border-radius: 7px;
+  color: var(--h3-txt);
+  font-weight: 600;
+  padding: 3px 9px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.gcast.gcast-v2 .gcast-lanes-hd .tools button:hover:not(:disabled) {
+  border-color: var(--h3-accent);
+  color: var(--h3-accent-txt);
+}
+.gcast.gcast-v2 .gcast-lanes-hd .tools button.run {
+  background: var(--h3-accent);
+  border-color: var(--h3-accent);
+  color: #FFFFFF;
+  box-shadow: 0 2px 8px rgba(91, 107, 255, 0.30);
+}
+.gcast.gcast-v2 .gcast-lanes-hd .tools button.run:hover:not(:disabled) {
+  filter: brightness(1.07);
+  color: #FFFFFF;
+}
+.gcast.gcast-v2 .gcast-lanes-hd .tools button.active,
+.gcast.gcast-v2 .gcast-lanes-hd .tools button[aria-pressed="true"] {
+  background: var(--h3-accent);
+  border-color: var(--h3-accent);
+  color: #FFFFFF;
+}
+/* 「更多 ▾」弹出菜单 */
+.gcast.gcast-v2 .gcast-more-wrap {
+  position: relative; display: inline-flex;
+}
+.gcast.gcast-v2 .gcast-more-btn { position: relative; }
+.gcast.gcast-v2 .gcast-more-btn.has-badge::after {
+  content: ""; position: absolute; top: 3px; right: 3px;
+  width: 5px; height: 5px; border-radius: 50%;
+  background: #84CC16; pointer-events: none;
+}
+.gcast.gcast-v2 .gcast-more-pop {
+  display: none;
+  position: absolute; right: 0; top: calc(100% + 5px); z-index: 30;
+  min-width: 146px;
+  padding: 5px;
+  border-radius: 10px;
+  background: var(--h3-panel);
+  border: 1px solid var(--h3-line);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.24);
+  flex-direction: column; gap: 3px;
+}
+.gcast.gcast-v2.is-dark .gcast-more-pop {
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+.gcast.gcast-v2 .gcast-more-pop.is-open { display: flex; }
+.gcast.gcast-v2 .gcast-lanes-hd .tools .gcast-more-item {
+  width: 100%; text-align: left; justify-content: flex-start;
+  background: transparent; border-color: transparent;
+  padding: 5px 9px; border-radius: 7px;
+}
+.gcast.gcast-v2 .gcast-lanes-hd .tools .gcast-more-item:hover:not(:disabled) {
+  background: var(--h3-raise); border-color: var(--h3-line);
+}
+
+/* ---- 吸底 >_ 导演控制台 ---- */
+.gcast.gcast-v2 .gcast-console {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 6px 11px;
+  border-radius: 10px;
+  background: var(--h3-panel);
+  border: 1px solid var(--h3-line);
+  box-shadow: var(--h3-shadow);
+  font-size: 11px;
+}
+.gcast.gcast-v2 .gcast-con-tag {
+  font-family: ui-monospace, Consolas, monospace;
+  font-weight: 700;
+  color: var(--h3-accent-txt);
+  white-space: nowrap;
+}
+.gcast.gcast-v2 .gcast-con-msg {
+  flex: 1 1 240px; min-width: 0;
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.gcast.gcast-v2 .gcast-con-idle {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 1px 8px; border-radius: 99px;
+  background: var(--h3-lime-bg);
+  border: 1px solid var(--h3-lime-bd);
+  color: var(--h3-lime-txt);
+  font-weight: 600; font-size: 10.5px;
+}
+.gcast.gcast-v2 .gcast-console .gcast-foot {
+  border: none; background: transparent; padding: 0; margin: 0; flex: 1 1 auto;
+}
+.gcast.gcast-v2 .gcast-console .gcast-flash {
+  margin: 0; padding: 2px 8px; border-radius: 6px;
+  background: var(--h3-accent-dim);
+  color: var(--h3-txt);
+  border: 1px solid var(--h3-accent);
+}
+
+/* ---- 时间轴 / 视频段块 / 音轨 / 分镜轨 方案 A 双主题接管 ---- */
+.gcast.gcast-v2 .bzf-lanes,
+.gcast.gcast-v2 .gcast-lanes .bzf-lanes {
+  --bz-bg: var(--h3-panel);
+  --bz-panel: var(--h3-raise);
+  --bz-raise: var(--h3-panel);
+  --bz-line: var(--h3-line);
+  --bz-well: var(--h3-well);
+  --bz-txt: var(--h3-txt);
+  --bz-dim: var(--h3-dim);
+  --bz-accent: var(--h3-accent);
+  --bz-accent-dim: var(--h3-accent-dim);
+  --bz-violet: var(--h3-accent);
+  --bz-violet-dim: var(--h3-accent-dim);
+  --bz-over: var(--h3-accent);
+  --bz-wave: var(--gc-wave);
+}
+/* 时间轴外框与时间标尺 */
+.gcast.gcast-v2 .gcast-lanes .bzf-band {
+  background: var(--h3-well);
+  border: 1px solid var(--h3-line);
+  border-radius: 10px;
+  padding: 2px 4px 6px 0;
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-ruler {
+  height: 18px;
+  border-bottom: 1px solid var(--h3-line);
+  margin-bottom: 4px;
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-tick {
+  background: var(--h3-line);
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-tick.major {
+  background: var(--h3-dim);
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-tick.major::after {
+  color: var(--h3-dim);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 9.5px;
+  font-weight: 600;
+  top: 2px;
+}
+/* 视频段块：圆角现代卡片，白瓷通透 / 暗室深靛蓝质感，选中态电靛蓝高亮 */
+.gcast.gcast-v2 .gcast-lanes .bzf-seg {
+  border-radius: 8px;
+  border-right: none;
+  background: var(--h3-panel);
+  box-shadow: inset 0 0 0 1px var(--h3-line);
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-seg .bzf-seg-hd {
+  height: 21px;
+  padding: 0 7px;
+  background: var(--h3-raise);
+  color: var(--h3-txt);
+  border-bottom: 1px solid var(--h3-line);
+  font-weight: 700;
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-seg .bzf-seg-bd {
+  background: var(--h3-panel);
+  box-shadow: none;
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-seg.bzf-sel {
+  box-shadow: inset 0 0 0 1.5px var(--h3-accent), 0 0 0 2px var(--h3-accent-dim);
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-seg.bzf-sel .bzf-seg-hd {
+  background: var(--h3-accent-dim);
+  color: var(--h3-txt);
+  border-bottom-color: rgba(91, 107, 255, 0.28);
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-seg.bzf-sel .bzf-seg-bd {
+  background: linear-gradient(180deg, rgba(91, 107, 255, 0.08), rgba(91, 107, 255, 0.02));
+}
+.gcast.gcast-v2.is-dark .gcast-lanes .bzf-seg.bzf-sel .bzf-seg-hd {
+  background: rgba(110, 123, 255, 0.24);
+  color: #F3F6FF;
+  border-bottom-color: rgba(110, 123, 255, 0.35);
+}
+.gcast.gcast-v2.is-dark .gcast-lanes .bzf-seg.bzf-sel .bzf-seg-bd {
+  background: linear-gradient(180deg, #1E2640, #171D30);
+}
+/* 待生成占位：高对比度清晰文字 + 极淡细腻纹理，彻底告别黑底黑字 */
+.gcast.gcast-v2 .gcast-lanes .bzf-seg .bzf-ph,
+.gcast.gcast-v2 .gcast-lanes .bzf-seg.bzf-sel .bzf-ph {
+  color: var(--h3-txt);
+  background: repeating-linear-gradient(135deg, rgba(91, 107, 255, 0.045) 0 7px, transparent 7px 14px);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-seg .bzf-ph .bzf-ph-sub,
+.gcast.gcast-v2 .gcast-lanes .bzf-seg.bzf-sel .bzf-ph .bzf-ph-sub {
+  color: var(--h3-dim);
+  font-size: 9.5px;
+  font-weight: 500;
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-seg .bzf-du {
+  color: var(--h3-accent-txt);
+  opacity: 1;
+  font-weight: 600;
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-seg .bzf-v {
+  color: var(--h3-dim);
+  opacity: 0.9;
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-grip {
+  background: rgba(91, 107, 255, 0.16);
+  border-color: var(--h3-line);
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-grip:hover {
+  background: var(--h3-accent);
+}
+/* 电靛蓝播放头（取代旧大红竖线） */
+.gcast.gcast-v2 .gcast-lanes .bzf-play {
+  background: var(--h3-accent);
+  box-shadow: 0 0 8px rgba(91, 107, 255, 0.55);
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-play::before {
+  background: var(--h3-accent);
+  border-radius: 3px;
+}
+/* 成片自带音轨（波形轨） */
+.gcast.gcast-v2 .gcast-lanes .bzf-wave {
+  height: 30px;
+  margin-top: 4px;
+  border-top: 1px solid var(--h3-line);
+  background: transparent;
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-wave-segs div {
+  border-radius: 6px;
+  border-right: none;
+  background: rgba(16, 185, 129, 0.08) !important;
+  box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.24);
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-wave-segs div.bzf-wcur {
+  background: rgba(16, 185, 129, 0.13) !important;
+  box-shadow: inset 0 0 0 1.25px var(--gc-wave), 0 0 8px rgba(16, 185, 129, 0.22);
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-wave-mute {
+  color: var(--h3-dim);
+  height: 30px;
+  line-height: 30px;
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-wave-mute:hover {
+  background: var(--h3-raise);
+  color: var(--h3-txt);
+}
+/* 驱动音频轨 (.bzsa-*)：现代圆角轨道槽 + 翡翠绿波形块 */
+.gcast.gcast-v2 .gcast-lanes .bzsa {
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px solid var(--h3-line);
+}
+.gcast.gcast-v2 .gcast-lanes .bzsa-tracks {
+  gap: 6px;
+  margin-top: 2px;
+}
+.gcast.gcast-v2 .gcast-lanes .bzsa-row {
+  height: 36px;
+  border-radius: 8px;
+  background: var(--h3-panel);
+  border: 1px solid var(--h3-line);
+}
+.gcast.gcast-v2 .gcast-lanes .bzsa-lane {
+  height: 34px;
+}
+.gcast.gcast-v2 .gcast-lanes .bzsa-hint {
+  border: 1px dashed var(--h3-line);
+  border-radius: 7px;
+  color: var(--h3-dim);
+  background: transparent;
+  font-size: 11px;
+}
+.gcast.gcast-v2 .gcast-lanes .bzsa-block {
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.12);
+  border-radius: 6px;
+}
+.gcast.gcast-v2 .gcast-lanes .bzsa-mute,
+.gcast.gcast-v2 .gcast-lanes .bzsa-edit,
+.gcast.gcast-v2 .gcast-lanes .bzsa-x {
+  color: var(--h3-dim);
+}
+.gcast.gcast-v2 .gcast-lanes .bzsa-mute:hover,
+.gcast.gcast-v2 .gcast-lanes .bzsa-edit:hover,
+.gcast.gcast-v2 .gcast-lanes .bzsa-x:hover {
+  background: var(--h3-raise);
+  color: var(--h3-txt);
+}
+.gcast.gcast-v2 .gcast-lanes .bzsa-play,
+.gcast.gcast-v2 .gcast-lanes .bzsa-playseg {
+  background: var(--h3-raise);
+  border-color: var(--h3-line);
+  color: var(--h3-txt);
+}
+/* 分镜锚点轨 (.bzsb-*)：取代旧暗褐虚线框，融入白瓷/暗室极简槽 */
+.gcast.gcast-v2 .gcast-lanes .bzsb-box {
+  margin-top: 6px;
+  min-height: 50px;
+}
+.gcast.gcast-v2 .gcast-lanes .bzsb-lane {
+  height: 50px;
+  border: 1px dashed var(--h3-line);
+  border-radius: 8px;
+  background: var(--h3-panel);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.gcast.gcast-v2 .gcast-lanes .bzsb-over .bzsb-lane {
+  border-color: var(--h3-accent);
+  background: var(--h3-accent-dim);
+}
+.gcast.gcast-v2 .gcast-lanes .bzsb-hint {
+  color: var(--h3-dim);
+  font-size: 11px;
+  font-weight: 500;
+}
+.gcast.gcast-v2 .gcast-lanes .bzsb-anchor {
+  top: 4px;
+}
+.gcast.gcast-v2 .gcast-lanes .bzsb-anchor img {
+  border-color: var(--h3-accent);
+  border-radius: 5px;
+}
+.gcast.gcast-v2 .gcast-lanes .bzsb-at {
+  color: var(--h3-accent-txt);
+  font-family: ui-monospace, Consolas, monospace;
+  font-weight: 600;
+}
+/* 底部时间码与当前段净长栏 */
+.gcast.gcast-v2 .gcast-lanes .bzf-foot {
+  padding: 2px 4px 0;
+  color: var(--h3-dim);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11px;
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-foot input.bzf-frames {
+  background: var(--h3-raise);
+  color: var(--h3-txt);
+  border: 1px solid var(--h3-line);
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-weight: 600;
+}
+.gcast.gcast-v2 .gcast-lanes .bzf-foot input.bzf-frames:focus {
+  border-color: var(--h3-accent);
+  outline: none;
+}
+
+/* ---- 画布拖拽缩放期降载（60fps 丝滑平移） ---- */
+html.bz-nav .gcast.gcast-v2 .gcast-cmd,
+html.bz-nav .gcast.gcast-v2 .gcast-card,
+html.bz-nav .gcast.gcast-v2 .gcast-lanes,
+html.bz-nav .gcast.gcast-v2 .bzf-stage-wrap,
+html.bz-nav .gcast.gcast-v2 .gcast-console,
+html.bz-nav .gcast.gcast-v2 .bzfilm {
+  box-shadow: none !important;
+}
 `;

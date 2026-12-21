@@ -298,9 +298,52 @@ async function probeFirstStage(output, snapshot, first, director, graph) {
     }
   }
   if (sources.size !== 1) throw new Error("无法唯一确认一采潜空间的来源");
-  const [source] = sources.values();
+  const [rawSource] = sources.values();
   const graphNodes = new Map((graph._nodes || graph.nodes || []).map((node) => [String(node.id), node]));
   const restoredModes = director.properties?.bzMuteOrig || {};
+  // 按 ComfyUI 原生规则穿透旁路（Bypass, mode === 4）节点，兼容组内原本就旁路或组外旁路以及连续串联。
+  function resolveUpstream(fromId, fromSlot) {
+    let curId = String(fromId);
+    let curSlot = fromSlot;
+    const seen = new Set();
+    while (curId && !seen.has(curId)) {
+      if (output[curId]) return [curId, curSlot];
+      const node = graphNodes.get(curId);
+      if (!node) return [curId, curSlot];
+      const effectiveMode = (members.has(curId) && restoredModes[curId] !== undefined)
+        ? restoredModes[curId] : node.mode;
+      if (effectiveMode !== 4) return [curId, curSlot];
+      seen.add(curId);
+      const outType = node.outputs?.[curSlot]?.type
+        ?? snapshot.nodes[curId]?.outputs?.[curSlot]?.type ?? "*";
+      const inEdges = incoming.get(curId) || [];
+      let matched = null;
+      if (Array.isArray(node.inputs) && node.inputs.length) {
+        const edgeByName = new Map(inEdges.map((e) => [e.name, e]));
+        for (const inp of node.inputs) {
+          const cand = edgeByName.get(inp.name);
+          if (!cand) continue;
+          const inType = inp.type ?? cand.type ?? "*";
+          if (inType === outType || inType === "*" || outType === "*") {
+            matched = cand;
+            break;
+          }
+        }
+      }
+      if (!matched) {
+        matched = inEdges.find((e) => {
+          const inType = e.type ?? "*";
+          return inType === outType || inType === "*" || outType === "*";
+        }) || null;
+      }
+      if (!matched) return null;
+      curId = String(matched.from);
+      curSlot = matched.slot;
+    }
+    return null;
+  }
+  const source = resolveUpstream(rawSource[0], rawSource[1]);
+  if (!source) throw new Error("无法唯一确认一采潜空间的来源");
   const subset = Object.create(null);
   const check = [source[0], String(director.id)];
   while (check.length) {
@@ -320,7 +363,10 @@ async function probeFirstStage(output, snapshot, first, director, graph) {
         const value = widget.serializeValue ? await widget.serializeValue(node, index) : widget.value;
         inputs[widget.name] = Array.isArray(value) ? { __value__: value } : value;
       }
-      for (const edge of incoming.get(id) || []) inputs[edge.name] = [edge.from, edge.slot];
+      for (const edge of incoming.get(id) || []) {
+        const resolved = resolveUpstream(edge.from, edge.slot);
+        if (resolved) inputs[edge.name] = resolved;
+      }
       spec = { class_type: node.comfyClass || node.type, inputs };
     }
     subset[id] = spec;

@@ -1714,7 +1714,7 @@ def load_rack(d, cid):
                 "audio_out": aud_val or 0}
 
 
-def save_rack(d, cid, rack):
+def save_rack(d, cid, rack, allow_empty=False):
     """整段替换某段槽位：素材进池、段只存引用，并同步 rack_slots 镜像。
 
     素材身份是内容哈希（sha256）不是名字：同名不同内容＝两份素材，物理隔离，
@@ -1722,14 +1722,30 @@ def save_rack(d, cid, rack):
     rack_refs 记「这段第几格用了哪个 hash」，读的时候 JOIN 池展开。
     rack_slots 仍整段重写一遍，作为老代码 / 外部脚本的镜像 —— 本模块不再读它，
     它落后于池也不会影响任何读取结果。
+
+    空写保护（与 put_segment_text 同口径）：未显式声明 allow_empty=True 时，
+    拒绝用全空槽位覆写库里该段原本已有的素材，从存储层杜绝切工程/竞态空包清库。
+    返回 True 表示已落库，False 表示被空写保护拦截。
     """
     conn = _connect(d, create=True)
     cid = str(cid)
     now = time.time()
     slots = (rack or {}).get("slots") or {}
+    has_new_files = any(
+        isinstance(item, dict) and bool(str(item.get("file") or "").strip())
+        for kind in ("images", "videos", "audios")
+        for item in (slots.get(kind) or [])
+    )
     with _lock_for(d):
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if not has_new_files and not allow_empty:
+                had_refs = conn.execute(
+                    "SELECT 1 FROM rack_refs WHERE cid=? LIMIT 1", (cid,)
+                ).fetchone()
+                if had_refs is not None:
+                    conn.rollback()
+                    return False
             conn.execute("DELETE FROM rack_slots WHERE cid=?", (cid,))
             conn.execute("DELETE FROM rack_refs WHERE cid=?", (cid,))
             rows, refs = [], []
@@ -1773,11 +1789,36 @@ def save_rack(d, cid, rack):
                 _meta_set(conn, "rack.audio_out", rack.get("audio_out"))
             if seg_cfg:
                 _meta_set(conn, "rack.cfg." + cid, seg_cfg)
+            cur_rack_rev = int(_meta_get(conn, "rack.rev." + cid, 0) or 0) + 1
+            _meta_set(conn, "rack.rev." + cid, cur_rack_rev)
             conn.commit()
+            return True
         except Exception:
             conn.rollback()
             raise
     return True
+
+
+def get_rack_rev(d, cid):
+    """读取某段媒体架单调递增版本号（用于前端丢弃过期中央回包）。"""
+    conn = _connect(d, create=False)
+    if conn is None:
+        return 0
+    with _lock_for(d):
+        return int(_meta_get(conn, "rack.rev." + str(cid), 0) or 0)
+
+
+def ensure_project_uid(d, force_new=False):
+    """为工程签发/读取不可变 UUID（meta.project_uid），与可变片名解耦。"""
+    import uuid
+    conn = _connect(d, create=True)
+    with _lock_for(d):
+        cur = str(_meta_get(conn, "project_uid", "") or "").strip()
+        if force_new or not cur:
+            cur = uuid.uuid4().hex
+            _meta_set(conn, "project_uid", cur)
+            conn.commit()
+        return cur
 
 
 def load_all_racks(d):
@@ -2306,8 +2347,28 @@ def project_blob(d, name, clips_loader=None):
     conn = _connect(d, create=False)
     audio_tracks = _meta_get(conn, "bzsa.tracks", []) if conn else []
     audio_layout = _meta_get(conn, "bzsa.layout", {}) if conn else {}
+    project_uid = ensure_project_uid(d) if conn else ""
+    desk_doc = load_desk(d)
+    # 完备只读视图：把真值表 segment_bindings.desk_text 现算并入返回的 desk.segs，
+    # 前端 hydrateDesk 一次到位带齐全部段词，消灭「先清空再二次 HTTP 拉词」的空白窗口。
+    if conn is not None:
+        with _lock_for(d):
+            seg_rows = conn.execute(
+                "SELECT cid, desk_text FROM segment_bindings WHERE desk_text != ''"
+            ).fetchall()
+        if seg_rows:
+            if isinstance(desk_doc, dict):
+                desk_doc = dict(desk_doc)
+                segs_view = dict(desk_doc.get("segs") or {})
+            else:
+                desk_doc = {"chain": {}, "global": "", "segs": {}, "alias": False, "presets": []}
+                segs_view = {}
+            for r in seg_rows:
+                segs_view[str(r["cid"])] = str(r["desk_text"])
+            desk_doc["segs"] = segs_view
     return {
         "name": name,
+        "project_uid": project_uid,
         "backend": "db",
         "schema": SCHEMA_VERSION,
         "fps": chain_doc.get("fps", 24),
@@ -2320,7 +2381,7 @@ def project_blob(d, name, clips_loader=None):
         "gen": chain_doc.get("gen", 0),
         "clips": clips,
         "racks": load_all_racks(d),
-        "desk": load_desk(d),
+        "desk": desk_doc,
         "audio": {"轨": audio_tracks if isinstance(audio_tracks, list) else [],
                   "布局": audio_layout if isinstance(audio_layout, dict) else {}},
     }
@@ -2452,10 +2513,18 @@ def register_routes():
         if ensure_db(d) != "db":
             return _json_response({"error": "老工程（JSON 档案）不支持状态库写入"}, 409)
         loop = asyncio.get_event_loop()
-        await loop.run_in_executor(
+        allow_empty = bool(body.get("allow_empty"))
+        saved = await loop.run_in_executor(
             None, save_rack, d, cid,
             {"slots": body.get("slots"), "fps": body.get("fps"),
-             "audio_out": body.get("audio_out")})
+             "audio_out": body.get("audio_out")},
+            allow_empty)
+        if not saved:
+            await loop.run_in_executor(
+                None, log_event, d, "rack_save_blocked_empty", cid,
+                {"reason": "empty_without_allow_empty"}, "rack")
+            rack_rev = await loop.run_in_executor(None, get_rack_rev, d, cid)
+            return _json_response({"ok": True, "blocked_empty": True, "rack_rev": rack_rev})
         # B1：素材一换，这一段的"活档案"必须跟着换 —— 否则 binding 停在
         # 建段那一刻，前端读它就会拿到旧素材（「删掉的段又冒出来」的近亲）。
         await loop.run_in_executor(None, sync_segment_binding, d, cid)
@@ -2476,7 +2545,8 @@ def register_routes():
              **_rack_fps(_sl)},
             "rack")
         _broadcast("rack_saved", name, clip=cid)
-        return _json_response({"ok": True})
+        rack_rev = await loop.run_in_executor(None, get_rack_rev, d, cid)
+        return _json_response({"ok": True, "rack_rev": rack_rev})
 
     @PromptServer.instance.routes.post("/cglide/store/desk")
     async def _route_store_desk(request):
@@ -2644,6 +2714,7 @@ def register_routes():
             order = all_clip_cids(d)
             out = dict(b)
             out["rack_present"] = load_rack(d, cid) is not None
+            out["rack_rev"] = get_rack_rev(d, cid)
             out["index"] = order.index(cid) + 1 if cid in order else 0
             out["order"] = order
             out["clip_name"] = clip.get("name") or ""

@@ -267,11 +267,21 @@ export function installPaste(ui) {
     } catch (_) { /* Sizing must never break the panel. */ }
   }
 
+  let _widthRaf = 0;
+  let _narrowRaf = 0;
+  let _lastNarrowW = 0;
+  function scheduleReconcileWidth() {
+    if (_widthRaf) return;
+    _widthRaf = requestAnimationFrame(() => {
+      _widthRaf = 0;
+      reconcileWrapperWidth();
+    });
+  }
   function observeWrapperWidth() {
     const wrap = ui.root.closest?.(".dom-widget");
     if (!wrap || !window.ResizeObserver) return;
     ui.widthObserver?.disconnect();
-    ui.widthObserver = new ResizeObserver(reconcileWrapperWidth);
+    ui.widthObserver = new ResizeObserver(scheduleReconcileWidth);
     ui.widthObserver.observe(wrap);
     reconcileWrapperWidth();
   }
@@ -292,19 +302,31 @@ export function installPaste(ui) {
   function syncNarrow() {
     try {
       const w = ui.root.clientWidth || 0;
-      if (!w) return;                 /* 未挂载/正在测量，别拿 0 去切档 */
+      if (!w || w === _lastNarrowW) return;
+      _lastNarrowW = w;
       const isNarrow = ui.root.classList.contains("narrow");
       if (!isNarrow && w < NARROW_W) ui.root.classList.add("narrow");
       else if (isNarrow && w > NARROW_OUT) ui.root.classList.remove("narrow");
     } catch (_) { /* 尺寸是外观，不能因为它把面板搞挂 */ }
   }
+  function scheduleSyncNarrow() {
+    if (_narrowRaf) return;
+    _narrowRaf = requestAnimationFrame(() => {
+      _narrowRaf = 0;
+      syncNarrow();
+    });
+  }
   function observeNarrow() {
     if (!window.ResizeObserver) return;
     ui.narrowObserver?.disconnect();
-    ui.narrowObserver = new ResizeObserver(syncNarrow);
+    ui.narrowObserver = new ResizeObserver(scheduleSyncNarrow);
     ui.narrowObserver.observe(ui.root);
     syncNarrow();
   }
+  ui.cancelResizeRaf = () => {
+    if (_widthRaf) { cancelAnimationFrame(_widthRaf); _widthRaf = 0; }
+    if (_narrowRaf) { cancelAnimationFrame(_narrowRaf); _narrowRaf = 0; }
+  };
   requestAnimationFrame(observeNarrow);
 
   /* 20261029 曾在这里挂一个 MutationObserver，内容一增删就把节点高度 fit 回内容

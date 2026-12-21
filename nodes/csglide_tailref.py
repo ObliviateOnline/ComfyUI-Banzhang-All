@@ -190,11 +190,22 @@ def _safe_join(root, *parts):
     return path
 
 
+_VIDEO_EXTS = (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v")
+
+
 def _resolve_video(video):
-    """把前端传来的视频路径还原成磁盘路径（绝对/相对 output 都要认）。"""
+    """把前端传来的视频路径还原成磁盘路径（支持 input: 前缀、绝对路径与 output 相对路径）。"""
     if not video:
         return ""
     text = str(video).strip().replace("\\", "/")
+    if text.startswith("input:"):
+        rel = text[len("input:"):].lstrip("/")
+        root = _input_root()
+        if root and rel:
+            cand = _safe_join(root, rel)
+            if cand and os.path.isfile(cand):
+                return cand
+        return ""
     if os.path.isabs(text) and os.path.isfile(text):
         return text
     base = ""
@@ -403,7 +414,20 @@ class CSGlideTailRef:
         if not isinstance(st, dict):
             st = {}
         note = "⏱ 参照图替换：待手动点击"
-        if st.get("replaced"):
+        tg = st.get("tg") if isinstance(st.get("tg"), dict) else {}
+        parts = []
+        for k, label in (("core", "空间关系"), ("open", "开场构图")):
+            g = tg.get(k) if isinstance(tg.get(k), dict) else None
+            if g and g.get("replaced"):
+                f_idx = g.get("appliedFrame")
+                if f_idx is None:
+                    f_idx = g.get("frame")
+                parts.append("%s 第 %s 栏 → %s（第 %s 帧）"
+                             % (label, g.get("index"), g.get("file"), f_idx))
+        if parts:
+            note = "⏱ 参照图替换：" + "；".join(parts)
+        elif st.get("replaced"):
+            # 兼容早期单路存档格式
             note = ("⏱ 参照图替换：第 %s 栏已指向 %s（第 %s 帧）"
                     % (st.get("index"), st.get("file"), st.get("frame")))
         print("[H3 参照图替换] %s" % note)
@@ -568,7 +592,18 @@ if ROUTES is not None:
             img = _grab(path, frame, need_full=True)
             if img is None:
                 return None
-            img.save(out_path)
+            # 原子落盘：先写同目录临时 PNG 再替换，避免并发预览读到半截文件
+            tmp_path = "%s.tmp.%d.%d.png" % (out_path, os.getpid(), int(time.time() * 1000))
+            try:
+                img.save(tmp_path, format="PNG")
+                os.replace(tmp_path, out_path)
+            except Exception:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
             return [img.width, img.height]
 
         async with _SPRITE_SEM:
@@ -588,4 +623,82 @@ if ROUTES is not None:
             "file": rel_file,
             "frame": frame,
             "width": size[0], "height": size[1],
+        })
+
+    @ROUTES.post(API + "/upload")
+    async def _tailref_upload(request: web.Request) -> web.Response:
+        """接收前端拖入/选择的外部视频，流式落盘至 input/cglide/tailref_drop/。"""
+        root = _input_root()
+        if not root:
+            return web.json_response({"error": "拿不到 input 目录"}, status=500)
+        rel_dir = "cglide/tailref_drop"
+        out_dir = _safe_join(root, rel_dir)
+        if not out_dir:
+            return web.json_response({"error": "落盘目录不合法"}, status=500)
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError as exc:
+            return web.json_response({"error": "建目录失败：%s" % exc}, status=500)
+
+        try:
+            reader = await request.multipart()
+        except Exception as exc:
+            return web.json_response({"error": "请求不是有效的表单上传：%s" % exc}, status=400)
+
+        part = None
+        while True:
+            field = await reader.next()
+            if field is None:
+                break
+            if field.name == "file" or field.filename:
+                part = field
+                break
+        if part is None:
+            return web.json_response({"error": "未收到视频文件"}, status=400)
+
+        raw_name = os.path.basename(str(part.filename or "external_video.mp4").replace("\\", "/"))
+        stem, ext = os.path.splitext(raw_name)
+        ext_low = ext.lower()
+        if ext_low not in _VIDEO_EXTS:
+            return web.json_response(
+                {"error": "不支持的视频格式（仅支持 MP4 / MOV / MKV / WEBM / AVI / M4V）"},
+                status=400,
+            )
+
+        safe_stem = re.sub(r"[\\/:*?\"<>|\s]+", "_", stem).strip("._") or "video"
+        safe_stem = safe_stem[:64]
+        stamp_ms = int(time.time() * 1000)
+        final_name = "%s_%d%s" % (safe_stem, stamp_ms % 1000000, ext_low)
+        out_path = _safe_join(out_dir, final_name)
+        if not out_path:
+            return web.json_response({"error": "文件名不合法"}, status=400)
+
+        tmp_path = "%s.tmp.%d" % (out_path, os.getpid())
+        written = 0
+        try:
+            with open(tmp_path, "wb") as f:
+                while True:
+                    chunk = await part.read_chunk(1024 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    written += len(chunk)
+            if written <= 0:
+                raise ValueError("视频文件为空")
+            os.replace(tmp_path, out_path)
+        except Exception as exc:
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            return web.json_response({"error": "保存外部视频失败：%s" % exc}, status=500)
+
+        video_key = "input:%s/%s" % (rel_dir, final_name)
+        print("[H3 参照图替换] 已接收外部视频 %s（%.2f MB）"
+              % (final_name, written / (1024.0 * 1024.0)))
+        return web.json_response({
+            "video": video_key,
+            "name": raw_name,
+            "size": written,
         })

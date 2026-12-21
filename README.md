@@ -77,6 +77,17 @@ Three ready-to-use workflows live in [`workflows/`](workflows/) — download a J
 
 ## Changelog
 
+### v2.2.4 — 2026-12-21
+
+- New: **RTX multi-stage refinement** — 1–3 GPU stages with VRAM-aware loading, parallel streaming and H.264 preview output.
+- New: **H3 Ultimate Upscale Pro** — combines custom Sigmas, upscale parameters and rendering in one node; fixes temporal-core and denoise handling issues.
+- New: **Omni Model Loader** — UNet, CLIP, video/audio VAE and checkpoint loaders in one node.
+- New: **WebGL2 video color grader** — real-time preview, 3D LUTs, film grain and backend color rendering.
+- Updated: **Director Studio, Desk, Media Rack and Tail Ref** with white/dark themes, layout fixes and performance improvements.
+- Improved: **Tela v0.5.25** — native two-stage latent upscale, continuation bridges, auto memory release, cache/seed fixes and engine preflight checks.
+- Fixed: **project isolation**, cross-project preview leftovers, queue bypass handling and global `dmad_renoise` sampler registration.
+- Updated: standard three-pass and Tela workflows to the 1221 versions.
+
 ### v2.2.3 — 2026-12-18
 
 - New: **Tela live sampling preview** — Director Studio now shows real-time Tela preview frames while keeping console output and logs clean.
@@ -284,6 +295,17 @@ Please open a GitHub Issue and include your ComfyUI version plus the last lines 
 [`workflows/`](workflows/) 目录提供三个成品工作流，下载 JSON 直接拖进 ComfyUI 即可使用：标准三采、Tela 三采引擎、ACE Music 一键流。
 
 ## 更新日志
+
+### v2.2.4 — 2026-12-21
+
+- 新增：**RTX 多级精修** —— 1–3 步 GPU 流水线，按显存自动装载、并行流式处理与 H.264 预览输出。
+- 新增：**H3 终极放大 Pro** —— 自定义 Sigmas、放大参数与渲染三合一，修复时间核心与去噪判定等问题。
+- 新增：**万能模型中枢** —— UNet、CLIP、视频/音频 VAE 与 Checkpoint 五合一加载。
+- 新增：**WebGL2 视频实时调色台** —— 实时预览、3D LUT、胶片颗粒与后端调色渲染。
+- 更新：**导演台、文案台、媒体架、参照图替换** —— 白瓷/暗室双主题、布局修复与性能优化。
+- 改进：**Tela v0.5.25** —— 原生两阶段潜空间放大、续拍桥接、运行后自动释放、缓存与种子修复、启动前体检。
+- 修复：**工程隔离**、跨工程画面残留、队列旁路穿透与 `dmad_renoise` 全局采样器注册。
+- 更新：标准三采与 Tela 工作流至 1221 版。
 
 ### v2.2.3 — 2026-12-18
 

@@ -22,7 +22,7 @@
  * 存在意义：提交的正确性不再依赖"谁先谁后"。
  * ============================================================================ */
 import { app } from "../../scripts/app.js";
-import { rackNodeOf, deskNodeOf } from "./bz_rack.js";
+import { rackNodeOf, deskNodeOf, projectKeyOf, sameProjectKey } from "./bz_rack.js";
 import { pullSeg, pushSegText } from "./bz_seg.js";
 import {
   BUILTIN_ALIAS, ALIAS_SPLIT, aliasOk, aliasInfoOf, effectiveText,
@@ -654,10 +654,18 @@ class PromptBuilder {
     state.chain.shot = String(shot.id || state.chain.shot || "");
 
     /* --- rack：段记忆优先，工程快照兜底，都没有就是空。
-       三段来源全部按 cid 取，与"架子此刻停在哪一段"无关。 --- */
+       第一性原理门禁：若媒体架内存所属工程身份与导演台当前工程不一致，拒绝带入旧工程脏缓存。 --- */
+    const castProjKey = projectKeyOf({ uid: proj && proj.uid, name });
+    const rnode = rackNodeOf(castNode);
+    const rackProjKey = (rnode && rnode.gmr && rnode.gmr.st && rnode.gmr.st.project_key) || "";
+    const rackProjMismatch = !!(castProjKey && rackProjKey && !sameProjectKey(rackProjKey, castProjKey));
+    if (rackProjMismatch) {
+      console.warn("[编译门禁] 媒体架工程身份不匹配，已拦截旧工程脏缓存:", rackProjKey, "≠", castProjKey);
+      warnings.push("检测到媒体架仍停留在旧工程状态，已自动拦截旧工程素材，避免混入当前工程");
+    }
     let rack = null, rackSrc = "";
     try {
-      if (typeof h3.rackSnapshot === "function") {
+      if (!rackProjMismatch && typeof h3.rackSnapshot === "function") {
         rack = h3.rackSnapshot(cid || "");
         if (rack) rackSrc = "rack.segs";
       }
@@ -677,13 +685,21 @@ class PromptBuilder {
        一个还没刷新的编辑框就能把权威段词盖掉。 --- */
     const dnode = deskNodeOf(castNode);
     let deskWords = "", deskGlobal = "", alias = null, deskHasKey = false, deskSrc = "";
+    let deskProjMismatch = false;
     /* 片子级与别名开关仍从文案台快照读（期二把它们一起并入库）；
        **本段词**优先用 primeDesk 读回来的库值。 */
     if (dnode && dnode.deskUI && typeof dnode.deskUI.snapshot === "function") {
       const snap = dnode.deskUI.snapshot();
       if (snap) {
-        deskGlobal = String(snap.global || "");
-        alias = snap.alias === true;
+        const deskProjKey = snap.project_key || "";
+        deskProjMismatch = !!(castProjKey && deskProjKey && !sameProjectKey(deskProjKey, castProjKey));
+        if (deskProjMismatch) {
+          console.warn("[编译门禁] 文案台工程身份不匹配，已拦截旧工程提示词缓存:", deskProjKey, "≠", castProjKey);
+          warnings.push("检测到文案台仍停留在旧工程状态，已自动拦截旧工程提示词");
+        } else {
+          deskGlobal = String(snap.global || "");
+          alias = snap.alias === true;
+        }
       }
     }
     const primed = primedWords || null;
@@ -691,7 +707,7 @@ class PromptBuilder {
       deskHasKey = !!primed.has;
       deskWords = String(primed.text || "");
       deskSrc = primed.src;
-    } else if (dnode && dnode.deskUI && typeof dnode.deskUI.snapshot === "function") {
+    } else if (!deskProjMismatch && dnode && dnode.deskUI && typeof dnode.deskUI.snapshot === "function") {
       const snap = dnode.deskUI.snapshot();
       const segs = (snap && snap.segs) || {};
       /* 段词**只按真 cid 查**（20261031）。

@@ -43,6 +43,7 @@ export function installListeners(ui) {
     const h = ui.flashBar;
     if (h) {
       h.textContent = msg; h.title = msg; h.classList.add("on");
+      ui.syncConsoleIdle?.();
       try { ui.node.setDirtyCanvas(true, true); } catch { /* 已销毁 */ }
     } else {
       console.warn("[H3 Studio]", msg);
@@ -108,8 +109,10 @@ export function installListeners(ui) {
         trim_in_frames: Number(c.trim_in_frames) || 0,
       }));
       syncCanvasToAll._impTimer = setTimeout(async () => {
+        if (!ui.node?.graph) return;
         let updated = 0;
         for (const t of targets) {
+          if (!ui.node?.graph) return;
           try {
             const resp = await api.fetchApi("/cglide/chain/trim_imported", {
               method: "POST",
@@ -129,7 +132,7 @@ export function installListeners(ui) {
             console.warn("[Banzhang] 导入视频跟随画布重转失败:", err);
           }
         }
-        if (updated > 0 && ui.monitor && typeof ui.monitor.refresh === "function") {
+        if (updated > 0 && ui.node?.graph && ui.monitor && typeof ui.monitor.refresh === "function") {
           ui.monitor.refresh();
         }
       }, 260);
@@ -325,18 +328,38 @@ export function installListeners(ui) {
    * freezing the whole graph), re-dispatch the event onto the canvas. */
   const graphCanvas = () => app.canvas?.canvas || document.querySelector("canvas#graph-canvas");
 
+  /* 面板滚轮分流（2026-12-21 Bug 修复）：
+     当事件目标落在可滚动容器（如节点被拖矮后的 .gcast 本体、横向滚动的 .topo-wrap
+     或输入区）且对应方向仍有滚动余量时，放行原生滚动并 stopPropagation 防止画布被
+     误缩放；仅在无滚动余量或按住 Ctrl 缩放手势时转发给 ComfyUI 画布。 */
+  const canScrollWheel = (target, dx, dy) => {
+    let cur = target instanceof Element ? target : target?.parentElement;
+    while (cur) {
+      const cs = getComputedStyle(cur);
+      if (Math.abs(dy) >= Math.abs(dx) && (cs.overflowY === "auto" || cs.overflowY === "scroll")) {
+        const maxY = cur.scrollHeight - cur.clientHeight;
+        if (maxY > 1) {
+          if ((dy > 0 && cur.scrollTop < maxY - 1) || (dy < 0 && cur.scrollTop > 1)) return true;
+        }
+      }
+      if (Math.abs(dx) > Math.abs(dy) && (cs.overflowX === "auto" || cs.overflowX === "scroll")) {
+        const maxX = cur.scrollWidth - cur.clientWidth;
+        if (maxX > 1) {
+          if ((dx > 0 && cur.scrollLeft < maxX - 1) || (dx < 0 && cur.scrollLeft > 1)) return true;
+        }
+      }
+      if (cur === ui.root) break;
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+
   ui.root.addEventListener("wheel", (e) => {
-    /* Anything that can scroll itself keeps the wheel -- but only while it
-     * actually has somewhere to go. Returning early is not enough on its own:
-     * without stopPropagation the event carries on to the canvas handler and
-     * zooms the graph instead of scrolling the prompt. At either end of the
-     * scroll, hand it on so a short prompt still zooms like the rest of the
-     * panel. No preventDefault -- the browser does the scrolling. */
-    /* A scrollable area keeps the wheel outright. Handing it on at the ends
-     * sounds tidy but means a wheel-down at scrollTop 0 zooms the graph
-     * instead of scrolling -- which is the whole complaint. overscroll-behavior
-     * in the CSS stops the scroll chaining onward once it does hit an end. */
     if (e.target.closest("textarea, [contenteditable]")) {
+      e.stopPropagation();
+      return;
+    }
+    if (!e.ctrlKey && canScrollWheel(e.target, e.deltaX, e.deltaY)) {
       e.stopPropagation();
       return;
     }
@@ -397,6 +420,14 @@ export function installListeners(ui) {
   });
   window.addEventListener("dragend", disarm);
   window.addEventListener("drop", disarm);
+  ui.dragDisarmTeardown = () => {
+    window.removeEventListener("dragend", disarm);
+    window.removeEventListener("drop", disarm);
+  };
+  ui.impTimerTeardown = () => {
+    clearTimeout(syncCanvasToAll._impTimer);
+    syncCanvasToAll._impTimer = null;
+  };
 
   ui.root.addEventListener("drop", async (e) => {
     const k = dragKind(e);

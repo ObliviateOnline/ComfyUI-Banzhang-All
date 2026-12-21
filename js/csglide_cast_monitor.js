@@ -97,11 +97,13 @@ export function installMonitor(ui) {
      那句只是复述一条已经接好的线，接没接看画布就知道，常驻一行白占地方。
      最底下吃满整行宽度、过长自动折行；平时 display:none 不占高度。 */
   const flashBar = el("div", "gcast-flash");
-  lanesHd.append(lanesTitle, lanesMeta, lanesTools);
+  /* 将当前段上下文条（保留头/尾、取消接续、跳过/复制/插段/删除）直接融入总览轴顶栏
+     中间留白区（2026-12-21 方案 A 优化）：宽屏单行齐平、窄屏自动折行零裁切，
+     让操作离时间轴段块最近，同时彻底解放右侧规格卡纵向空间。 */
+  lanesHd.append(lanesTitle, lanesMeta);
+  if (ui.ctxBar) lanesHd.append(ui.ctxBar);
+  lanesHd.append(lanesTools);
   lanesWrap.append(lanesHd);
-  /* E1：当前段上下文条（段选择 / 重抽 / 接缝 / 主按钮）挂在全局命令行与
-     段块轨之间；createFilmMonitor 随后把 band/foot 外挂到它后面。 */
-  if (ui.ctxBar) lanesWrap.append(ui.ctxBar);
   ui.lastPickedClip = null;
   /* 片名 = 工程名（阶段 1 已把两者合一）。抽成一个函数：监视器的三个回调
      都要它，写三遍就会在某次改动后少改一处。 */
@@ -900,10 +902,12 @@ export function installMonitor(ui) {
     "点一下进入裁切：选中音轨时切音频块；没选音轨时把视频段拆成两段",
     () => setCutMode(!ui.cutMode));
   btnCut.disabled = true;
-  /* Esc 退出裁切（捕获：避免画布快捷键同时响应）。 */
-  document.addEventListener("keydown", (e) => {
+  /* Esc 退出裁切（捕获：避免画布快捷键同时响应；登记至 cutKeyTeardown 供 destroy 卸载）。 */
+  const onCutEsc = (e) => {
     if (e.key === "Escape" && ui.cutMode) { e.stopPropagation(); setCutMode(false); }
-  }, true);
+  };
+  document.addEventListener("keydown", onCutEsc, true);
+  ui.cutKeyTeardown = () => document.removeEventListener("keydown", onCutEsc, true);
   /* 20261026：撤销按钮 + Ctrl+Alt+Z/Ctrl+Alt+Shift+Z 快捷键整块删除。
      连带删掉的：paintUndoBtns、onUndoAltKey、castActive/onCastPointer/
      onCastFocus（这三个只服务撤销的"鼠标在不在导演台里"判定）、
@@ -1076,9 +1080,11 @@ export function installMonitor(ui) {
   paintStage(null);      // 真值没到之前不亮任何一颗，理由见 paintStage 上方
   syncStage();
 
-  /* —— 生成 / 交付组 ——
-     渲染（重新生成画面）与导出（只拼接、不生成）是一前一后两步，挨在一起。 */
-  const btnRunAll = el("button", "gcast-btn run", "▶ 运行全部分段");
+  /* —— 生成 / 交付组（方案 A 单行收口）——
+     主行保留高频三键（✂ 裁切 / ▶ 全部渲染 / ⬇ 导出成片），低频工程动作
+     （低显存分阶 / 推送整片 / 整片二采 / 历史）收入右侧「更多 ▾」弹层，
+     确保总览轴头 + 上下文条在宽屏下严格单行对齐不折行。 */
+  const btnRunAll = el("button", "gcast-btn run", "▶ 全部渲染");
   btnRunAll.type = "button";
   btnRunAll.title = "依次渲染工程里的每一段（续写模式，渲染整个工程）";
   btnRunAll.onclick = (e) => {
@@ -1086,34 +1092,6 @@ export function installMonitor(ui) {
     ui.renderAll("continue", "all");
   };
   lanesTools.append(btnRunAll);
-
-  /* 低显存分阶开关（方案3 · 2026-11-26）：同时启用多阶段时，自动把每段拆成
-     「一采 → 清缓存 → 二采 → 清缓存 → 三采 → 卸模型」连续子单再进入下一段，
-     8G/12G 小显存与 32G 内存防 OOM；状态持久化在 node.properties。 */
-  ui.stagedVram = !!(ui.node.properties && ui.node.properties.gcast_staged_vram);
-  const btnStagedVram = el("button", "gcast-btn", "⚡ 低显存分阶");
-  btnStagedVram.type = "button";
-  const paintStagedVram = () => {
-    const on = !!ui.stagedVram;
-    btnStagedVram.classList.toggle("active", on);
-    btnStagedVram.setAttribute("aria-pressed", on ? "true" : "false");
-    btnStagedVram.textContent = on ? "⚡ 低显存分阶：开" : "⚡ 低显存分阶";
-    btnStagedVram.title = on
-      ? "已开启低显存分阶（段1: 1→2→3 → 段2: 1→2→3）：每段按启用阶段自动拆成连续子单，阶段间释放解码帧缓存并在潜空间↔视频阶段间卸载旧模型，防爆显存/内存。"
-      : "点击开启低显存分阶：同时启用多阶段点「运行全部分段」时，每段自动拆成连续子单并在阶段间清缓存/卸模型（8G/12G 卡推荐）。";
-  };
-  btnStagedVram.onclick = (e) => {
-    e.stopPropagation();
-    if (isReallyRendering() || ui._bzRunPreparing) return;
-    ui.stagedVram = !ui.stagedVram;
-    if (ui.node.properties) ui.node.properties.gcast_staged_vram = ui.stagedVram;
-    paintStagedVram();
-    ui.lanesFlash?.(ui.stagedVram
-      ? "已开启「低显存分阶」：运行全部分段时每段自动分阶段执行并清理显存/缓存"
-      : "已关闭「低显存分阶」：按常规单次提交运行启用阶段");
-  };
-  paintStagedVram();
-  lanesTools.append(btnStagedVram);
 
   const btnSaveFilm = el("button", "gcast-btn gcast-export-btn", "⬇ 导出成片");
   btnSaveFilm.type = "button";
@@ -1125,34 +1103,91 @@ export function installMonitor(ui) {
   };
   lanesTools.append(btnSaveFilm);
 
-  const btnPushFilm = el("button", "gcast-btn gcast-export-btn", "🎬 推送整片");
+  /* 「更多 ▾」弹出菜单容器：直接挂载原有四颗按钮，100% 保留原有状态与点击行为。 */
+  const moreWrap = el("div", "gcast-more-wrap");
+  const btnMoreTools = el("button", "gcast-btn gcast-more-btn", "更多 ▾");
+  btnMoreTools.type = "button";
+  btnMoreTools.title = "更多工程操作：低显存分阶、推送整片、整片二采、历史工程";
+  const morePop = el("div", "gcast-more-pop");
+  const closeMorePop = () => {
+    morePop.classList.remove("is-open");
+    btnMoreTools.classList.remove("active");
+  };
+  btnMoreTools.onclick = (e) => {
+    e.stopPropagation();
+    const open = morePop.classList.toggle("is-open");
+    btnMoreTools.classList.toggle("active", open);
+  };
+  const onMoreDocClick = (e) => {
+    if (!moreWrap.contains(e.target)) closeMorePop();
+  };
+  document.addEventListener("pointerdown", onMoreDocClick, true);
+  const prevCutTeardown = ui.cutKeyTeardown;
+  ui.cutKeyTeardown = () => {
+    prevCutTeardown?.();
+    document.removeEventListener("pointerdown", onMoreDocClick, true);
+  };
+
+  /* 低显存分阶开关（方案3 · 2026-11-26）：同时启用多阶段时，自动把每段拆成
+     「一采 → 清缓存 → 二采 → 清缓存 → 三采 → 卸模型」连续子单再进入下一段，
+     8G/12G 小显存与 32G 内存防 OOM；状态持久化在 node.properties。 */
+  ui.stagedVram = !!(ui.node.properties && ui.node.properties.gcast_staged_vram);
+  const btnStagedVram = el("button", "gcast-btn gcast-more-item", "⚡ 低显存分阶");
+  btnStagedVram.type = "button";
+  const paintStagedVram = () => {
+    const on = !!ui.stagedVram;
+    btnStagedVram.classList.toggle("active", on);
+    btnStagedVram.setAttribute("aria-pressed", on ? "true" : "false");
+    btnStagedVram.textContent = on ? "⚡ 低显存分阶：开" : "⚡ 低显存分阶";
+    btnMoreTools.classList.toggle("has-badge", on);
+    btnStagedVram.title = on
+      ? "已开启低显存分阶（段1: 1→2→3 → 段2: 1→2→3）：每段按启用阶段自动拆成连续子单，阶段间释放解码帧缓存并在潜空间↔视频阶段间卸载旧模型，防爆显存/内存。"
+      : "点击开启低显存分阶：同时启用多阶段点「全部渲染」时，每段自动拆成连续子单并在阶段间清缓存/卸模型（8G/12G 卡推荐）。";
+  };
+  btnStagedVram.onclick = (e) => {
+    e.stopPropagation();
+    if (isReallyRendering() || ui._bzRunPreparing) return;
+    ui.stagedVram = !ui.stagedVram;
+    if (ui.node.properties) ui.node.properties.gcast_staged_vram = ui.stagedVram;
+    paintStagedVram();
+    ui.lanesFlash?.(ui.stagedVram
+      ? "已开启「低显存分阶」：全部渲染时每段自动分阶段执行并清理显存/缓存"
+      : "已关闭「低显存分阶」：按常规单次提交运行启用阶段");
+  };
+  paintStagedVram();
+
+  const btnPushFilm = el("button", "gcast-btn gcast-export-btn gcast-more-item", "🎬 推送整片");
   btnPushFilm.type = "button";
   btnPushFilm.title = "不重跑渲染，把时间轴上的整片直接送到「整片」口连的视频合并节点"
     + "（只加载模型、不采样；视频合并直接采用，不重新编码）";
   btnPushFilm.onclick = (e) => {
     e.stopPropagation();
+    closeMorePop();
     void ui.pushFilm(btnPushFilm);
   };
-  lanesTools.append(btnPushFilm);
 
-  const btnPushFilmLatent = el("button", "gcast-btn gcast-export-btn", "🎬 整片二采");
+  const btnPushFilmLatent = el("button", "gcast-btn gcast-export-btn gcast-more-item", "🎬 整片二采");
   btnPushFilmLatent.type = "button";
   btnPushFilmLatent.onclick = (e) => {
     e.stopPropagation();
+    closeMorePop();
     void ui.renderFilmSecondStage();
   };
-  lanesTools.append(btnPushFilmLatent);
 
   /* 历史旧工程切换（20261013 用户定）：点开档案目录里的旧工程，一键切回；
      不是操作记录，是 output/h3_chain 下的工程档案。菜单见 csglide_cast_history.js。 */
-  const btnHistory = el("button", "gcast-btn", "🕘 历史 ▾");
+  const btnHistory = el("button", "gcast-btn gcast-more-item", "🕘 历史工程 ▾");
   btnHistory.type = "button";
   btnHistory.title = "切换到以前的旧工程（档案目录里的整部工程，不是操作记录）";
   btnHistory.onclick = (e) => {
     e.stopPropagation();
-    if (ui.openHistoryMenu) ui.openHistoryMenu(btnHistory);
+    closeMorePop();
+    if (ui.openHistoryMenu) ui.openHistoryMenu(btnMoreTools);
   };
-  lanesTools.append(btnHistory);
+
+  morePop.append(btnStagedVram, btnPushFilm, btnPushFilmLatent, btnHistory);
+  moreWrap.append(btnMoreTools, morePop);
+  lanesTools.append(moreWrap);
 
   /* —— 历史组已删（20261012 用户定）：轴头上不再放撤销 / 重做 / 历史 ▾。
      20261026：撤销 / 重做**彻底删除**，连快捷键也不再保留（见 shots.js 顶部说明）。
@@ -1188,7 +1223,7 @@ export function installMonitor(ui) {
     btnRunAll.disabled = !n || busy;
     btnStagedVram.disabled = busy;
     paintStagedVram();
-    btnRunAll.textContent = n ? `▶ 运行全部分段（${active}/${n}）` : "▶ 运行全部分段";
+    btnRunAll.textContent = n ? `▶ 全部渲染 ${active}/${n}` : "▶ 全部渲染";
     btnRunAll.title = !n ? "请先添加一些分段"
       : `按当前阶段开关依次运行 ${active} 段，跳过 ${n - active} 段；接续遵循各段设置。`;
     /* 导出成片跟着禁：渲染中成片在变，拼到一半的片子不该被存；正在拼片
@@ -1341,8 +1376,28 @@ export function installMonitor(ui) {
 
   /* 反馈条垫在最底：上面是落地行（渲染结果 / 未接文案台的告警），它再往下
      独占一行 —— 说的是"刚做的那个动作怎么样了"，放在最后不挡任何操作。 */
+  /* 吸底导演控制台（方案 A 统一收口）：将 footRow（渲染结果/文案来源提醒）与
+     flashBar（即时反馈）合入一条极简 >_ 控制台带，平时展示“已自动保存”，消除空盒。 */
+  const consoleBar = el("div", "gcast-console");
+  const consoleTag = el("span", "gcast-con-tag", ">_ 导演控制台");
+  const consoleIdle = el("span", "gcast-con-idle", "工程配置随工作流自动保存 · 就绪");
+  const consoleMsg = el("div", "gcast-con-msg");
+  consoleMsg.append(footRow, flashBar, consoleIdle);
+  consoleBar.append(consoleTag, consoleMsg);
+
+  function syncConsoleIdle() {
+    const hasFoot = footRow.style.display !== "none";
+    const hasFlash = flashBar.classList.contains("on") && !!flashBar.textContent;
+    consoleIdle.style.display = (hasFoot || hasFlash) ? "none" : "";
+  }
+  const origPaintFootRow = paintFootRow;
+  ui.paintFootRow = () => {
+    origPaintFootRow();
+    syncConsoleIdle();
+  };
+  syncConsoleIdle();
   /* 拓扑区在双栏（监视器+参数）下方，对齐原型 */
-  ui.root.append(ui.cmdBar, ui.studioRow, ui.stageFlowWrap, lanesWrap, footRow, flashBar);
+  ui.root.append(ui.cmdBar, ui.studioRow, ui.stageFlowWrap, lanesWrap, consoleBar);
 
   /* 右栏（设置 + 首尾帧）**不做限高**：内容多高，gcast-studio 就自然撑多高、把
      下方全宽时间轴往下推，全貌直接露出（用户明确要的旧行为）。原先"限高=监视器
@@ -1357,5 +1412,5 @@ export function installMonitor(ui) {
 
   /* 挂出去：别的块通过 ui.<名> 取。放在最后 —— 等同于原来在这一块
      结束时才声明完，之前的块拿不到，之后的块拿得到。 */
-  Object.assign(ui, { monWrap, lanesWrap, lanesHd, lanesTitle, lanesMeta, lanesTools, flashBar, castName, reorderTo, monitor, laneBtn, tsep, btnRunAll, btnSaveFilm, paintRenderRow, paintRunScope, paintLinkMarks, footSp, footRow, runResult, setRunResult, restoreRunResult });
+  Object.assign(ui, { monWrap, lanesWrap, lanesHd, lanesTitle, lanesMeta, lanesTools, flashBar, consoleBar, syncConsoleIdle, castName, reorderTo, monitor, laneBtn, tsep, btnRunAll, btnSaveFilm, paintRenderRow, paintRunScope, paintLinkMarks, footSp, footRow, runResult, setRunResult, restoreRunResult });
 }

@@ -42,12 +42,15 @@ export function installStageFlowUI(ui) {
   const autoNote = el("div", "topo-auto-note",
     "阶段自动接线；多个视频阶段共用三采档，优先收取选中阶段，否则收取最后启用的阶段。");
 
-  /* 主运行按钮：范围完全由拓扑开关表达，替代已注销的遥控节点 */
+  /* 主运行按钮：范围完全由拓扑开关表达，替代已注销的遥控节点。
+     方案 A 融合布局：topoWrap 与 actions 同处 .bzf-stage-body，宽屏同排靠右、窄屏自动折行。 */
+  const stageBody = el("div", "bzf-stage-body");
   const actions = el("div", "bzf-actions");
   const btnRun = el("button", "bzf-run", "▶ 全程运行");
   btnRun.type = "button";
   actions.append(btnRun);
-  wrap.append(head, note, topoWrap, autoNote, actions);
+  stageBody.append(topoWrap, actions);
+  wrap.append(head, note, stageBody, autoNote);
 
   let running = false, submitting = false, switching = false, pollTimer = 0, destroyed = false, currentPromptId = "";
   const prompts = new Set();
@@ -70,6 +73,7 @@ export function installStageFlowUI(ui) {
     pill.textContent = "已识别 " + detected.stages.length + " 个阶段"
       + (problems.length ? " · " + problems.length + " 条提示" : "");
     pill.title = problems.join("\n");
+    wrap.title = pill.textContent + (problems.length ? "\n" + problems.join("\n") : "");
     note.style.display = problems.length ? "" : "none";
     note.textContent = problems[0] || "";
     note.title = problems.join("\n");
@@ -473,16 +477,37 @@ export function installStageFlowUI(ui) {
   const inst = { schedule };
   instances.add(inst);
   hookGraph();
-  /* 组的创建、改名、移动与缩放不一定触发节点/连线回调。只在几何或标题变化时重绘。 */
-  const groupSnapshot = () => JSON.stringify([
-    (app.graph?._groups || app.graph?.groups || []).map((g) =>
-      [g.id, g.title || g._title, Array.from(g._bounding || g.bounding || []),
-        Array.from(g.pos || []), Array.from(g.size || [])]),
-    (app.graph?._nodes || app.graph?.nodes || []).map((n) =>
-      [n.id, Array.from(n.pos || []), Array.from(n.size || [])]),
-  ]);
+  /* 组的创建、改名、移动与缩放不一定触发节点/连线回调。只在几何或标题变化时重绘。
+     性能优化（2026-12-21）：页面后台/节点折叠/画布拖拽缩放期跳过，并用零临时数组签名
+     替代每秒全图 Array.from + JSON.stringify，大幅降低空闲 GC 抖动。 */
+  const groupSnapshot = () => {
+    const gs = app.graph?._groups || app.graph?.groups || [];
+    const ns = app.graph?._nodes || app.graph?.nodes || [];
+    let s = "G" + gs.length + ":";
+    for (let i = 0; i < gs.length; i++) {
+      const g = gs[i];
+      if (!g) continue;
+      const b = g._bounding || g.bounding;
+      const p = g.pos, sz = g.size;
+      s += (g.id ?? i) + "|" + (g.title || g._title || "") + "|"
+        + (b ? (b[0] | 0) + "," + (b[1] | 0) + "," + (b[2] | 0) + "," + (b[3] | 0) : "")
+        + "|" + (p ? (p[0] | 0) + "," + (p[1] | 0) : "")
+        + "|" + (sz ? (sz[0] | 0) + "," + (sz[1] | 0) : "") + ";";
+    }
+    s += "N" + ns.length + ":";
+    for (let i = 0; i < ns.length; i++) {
+      const n = ns[i];
+      if (!n) continue;
+      const p = n.pos, sz = n.size;
+      s += (n.id ?? i) + "|" + (p ? (p[0] | 0) + "," + (p[1] | 0) : "")
+        + "|" + (sz ? (sz[0] | 0) + "," + (sz[1] | 0) : "") + ";";
+    }
+    return s;
+  };
   let lastGroups = groupSnapshot();
   const groupTimer = setInterval(() => {
+    if (destroyed || document.hidden || ui.node.flags?.collapsed
+        || document.documentElement.classList.contains("bz-nav")) return;
     const now = groupSnapshot();
     if (now !== lastGroups) { lastGroups = now; schedule(); }
   }, 1000);

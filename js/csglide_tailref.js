@@ -18,7 +18,8 @@ import { rebuildMediaRackUI } from "./csglide_media_rack.js";
 import { THUMB_SIZE, MAX_SLOTS } from "./csglide_rack_core.js";
 import { imagePreviewURL, refreshImagePreview } from "./csglide_rack_images.js";
 import { usedSets } from "./csglide_rack_refs.js";
-import { onDeskChange, onRackChange, emitRackChange, castProject, isProjectSwitching } from "./bz_rack.js";
+import { onCastChange, onDeskChange, onRackChange, emitRackChange, castProject,
+         isProjectSwitching, projectKeyOf, sameProjectKey } from "./bz_rack.js";
 import { pushSegText } from "./bz_seg.js";
 import { CSS } from "./csglide_tailref.css.js";
 
@@ -28,12 +29,14 @@ const RACK_ID = "CSGlideH3MediaRackCS";
 const DESK_ID = "CSGlideDeskCS";
 const IMAGE_LIMIT = 9; // 与 H3 的 _filter_refs_by_prompt 图片上限一致
 
-const STRIP_H = 30;         // 薄胶片条高度兜底值：实际以 CSS 渲染高度为准
+const STRIP_H = 34;         // 薄胶片条高度兜底值：实际以 CSS 渲染高度为准
 const MIN_WIN = 16;         // 最少可见帧数 = 缩放上限
 const ZOOM_MAX = 64;
 const BUF_MUL = 2.4;        // 胶片条取「可见窗口」的多少倍：平移时不必重取
-const MIN_WIDTH = 400;
-const FALLBACK_H = 248;     // 首挂 rAF 前测不到高度时的兜底面板高
+const DEFAULT_WIDTH = 540;  // 方案 A 默认宽：与 Tela 三采引擎（580px）并排协调
+const MIN_WIDTH = 360;
+const NARROW_W = 440;       // 窄于此宽度自动折为单栏，防止双卡挤压
+const FALLBACK_H = 340;     // 首挂 rAF 前测不到高度时的兜底面板高
 
 function injectCSS() {
   if (document.getElementById("bzt-css")) return;
@@ -227,49 +230,40 @@ function buildPanel(node) {
   root.className = "bzt";
   root.innerHTML = `
     <div class="bz-bar">
-      <span class="bz-title">⏱ 参照图</span>
-      <span class="bz-sep">|</span>
+      <span class="bz-logo" aria-hidden="true">⏱</span>
+      <span class="bz-title">参照图替换</span>
       <span class="bz-meta">等待取片…</span>
-      <button class="bz-btn" type="button" data-a="pick"
+      <button class="bz-btn bz-btn-ink" type="button" data-a="pick"
         title="从 output 最近生成的成片里选一部，取到胶片条上挑帧">选取成片</button>
+      <button class="bz-btn bz-theme-btn" type="button" data-a="theme"
+        title="切换白瓷 / 暗室外观">☾ 暗室</button>
     </div>
     <div class="bz-pick" hidden></div>
-    <div class="bz-band">
-      <div class="bz-view" tabindex="0"
-        title="点一下跳到该帧 · 按住拖动搓动选帧 · 滚轮缩放 · Shift/中键拖动平移 · 双击适配 · ← → 微调（Shift 走 10 帧）">
-        <img class="bz-strip" alt="" hidden>
-        <div class="bz-empty">点右上「选取成片」后，在这里选帧</div>
-        <div class="bz-play" style="display:none"></div>
-        <div class="bz-bub"></div>
-      </div>
-      <div class="bz-trackrow">
-        <span class="bz-tc mono"></span>
-        <span class="bz-zoom"></span>
-        <button class="bz-mini" type="button" data-a="tail" disabled
-          title="跳到最后一帧：续接要的通常就是上一段的收尾画面">尾帧</button>
-      </div>
-    </div>
     <div class="bz-tabs">
       <button class="bz-tab" type="button" data-t="core"
-        title="本段的空间关系参照图：换成本片选中的那一帧">空间关系参照图</button>
+        title="本段的空间关系参照图：换成本片选中的那一帧"><i class="bz-tab-dot"></i><span>空间关系参照图</span></button>
       <button class="bz-tab" type="button" data-t="open"
-        title="本段开头的构图参照：把上一段的收尾画面给这一段当开头参照">开场构图</button>
+        title="本段开头的构图参照：把上一段的收尾画面给这一段当开头参照"><i class="bz-tab-dot"></i><span>开场构图</span></button>
     </div>
     <div class="bz-seam">
       <div class="bz-card">
-        <div class="bz-cl">源帧 · 上一段成片</div>
+        <div class="bz-card-hd">
+          <div class="bz-cl"><b>源帧</b> · 上一段成片</div>
+        </div>
         <div class="bz-vframe dash bz-srcframe">
           <img class="bz-pic" alt="选中帧" hidden>
           <div class="bz-stripzoom" hidden></div>
           <div class="bz-vcap">取片后显示所选帧</div>
-          <button class="bz-nav bz-nav-l" type="button" data-d="-1" disabled>‹</button>
-          <button class="bz-nav bz-nav-r" type="button" data-d="1" disabled>›</button>
+          <button class="bz-nav bz-nav-l" type="button" data-d="-1" disabled title="上一帧 (←)">‹</button>
+          <button class="bz-nav bz-nav-r" type="button" data-d="1" disabled title="下一帧 (→)">›</button>
         </div>
         <div class="bz-vm"><span class="bz-fnum mono">—</span></div>
       </div>
       <button class="bz-mid" type="button" data-a="go" disabled title="用源帧替换目标参照图">→</button>
       <div class="bz-card">
-        <div class="bz-cl">目标 · <b class="bz-tgt">识别中…</b></div>
+        <div class="bz-card-hd">
+          <div class="bz-cl">目标 · <b class="bz-tgt">识别中…</b></div>
+        </div>
         <div class="bz-vframe dash bz-tgtframe">
           <img class="bz-tgtpic" alt="目标参照图" hidden>
           <div class="bz-vcap bz-tgtcap">—</div>
@@ -278,14 +272,48 @@ function buildPanel(node) {
         <div class="bz-vm"><span class="bz-tgtname">—</span></div>
       </div>
     </div>
-    <div class="bz-msg">先取片，再点替换</div>
+    <div class="bz-band">
+      <div class="bz-view" tabindex="0"
+        title="点一下跳到该帧 · 按住拖动搓动选帧 · 滚轮缩放 · Shift/中键拖动平移 · 双击适配 · ← → 微调（Shift 走 10 帧）">
+        <img class="bz-strip" alt="" hidden>
+        <div class="bz-empty">点右上「选取成片」或直接拖入外部视频选帧</div>
+        <div class="bz-play" style="display:none"></div>
+        <div class="bz-bub mono"></div>
+      </div>
+      <div class="bz-trackrow">
+        <span class="bz-tc mono"></span>
+        <span class="bz-zoom mono"></span>
+        <div class="bz-steps">
+          <button class="bz-mini mono" type="button" data-step="-10" disabled title="后退 10 帧">-10</button>
+          <button class="bz-mini mono" type="button" data-step="-1" disabled title="后退 1 帧">-1</button>
+          <button class="bz-mini mono" type="button" data-step="1" disabled title="前进 1 帧">+1</button>
+          <button class="bz-mini mono" type="button" data-step="10" disabled title="前进 10 帧">+10</button>
+        </div>
+        <button class="bz-mini bz-tail-btn" type="button" data-a="tail" disabled
+          title="跳到最后一帧：续接要的通常就是上一段的收尾画面">跳尾帧</button>
+      </div>
+    </div>
+    <div class="bz-console">
+      <span class="bz-con-tag"><code>&gt;_</code><span>接缝控制台</span></span>
+      <span class="bz-status-pill is-idle">待取片</span>
+      <div class="bz-msg">先取片或拖入外部视频，再点替换</div>
+    </div>
+    <div class="bz-drop-mask" hidden>
+      <div class="bz-drop-ico">🎬</div>
+      <div class="bz-drop-title">松手载入外部视频选帧</div>
+      <div class="bz-drop-sub">支持 MP4 / MOV / MKV / WEBM / AVI · 自动定位尾帧</div>
+    </div>
+    <input class="bz-file-in" type="file" accept="video/*,.mp4,.mov,.mkv,.webm,.avi,.m4v" hidden>
   `;
 
   const el = {
     tabs: [...root.querySelectorAll(".bz-tab")],
     meta: root.querySelector(".bz-meta"),
     pick: root.querySelector('[data-a="pick"]'),
+    themeBtn: root.querySelector('[data-a="theme"]'),
     pickList: root.querySelector(".bz-pick"),
+    dropMask: root.querySelector(".bz-drop-mask"),
+    fileIn: root.querySelector(".bz-file-in"),
     view: root.querySelector(".bz-view"),
     strip: root.querySelector(".bz-strip"),
     empty: root.querySelector(".bz-empty"),
@@ -293,6 +321,7 @@ function buildPanel(node) {
     bub: root.querySelector(".bz-bub"),
     tc: root.querySelector(".bz-tc"),
     zoomTxt: root.querySelector(".bz-zoom"),
+    steps: [...root.querySelectorAll("[data-step]")],
     tail: root.querySelector('[data-a="tail"]'),
     srcFrame: root.querySelector(".bz-srcframe"),
     pic: root.querySelector(".bz-pic"),
@@ -307,8 +336,23 @@ function buildPanel(node) {
     tgtCap: root.querySelector(".bz-tgtcap"),
     tgtName: root.querySelector(".bz-tgtname"),
     badge: root.querySelector(".bz-vbadge"),
+    statusPill: root.querySelector(".bz-status-pill"),
     msg: root.querySelector(".bz-msg"),
   };
+
+  function applyTheme(dark) {
+    root.classList.toggle("is-dark", !!dark);
+    if (el.themeBtn) el.themeBtn.textContent = dark ? "☀ 白瓷" : "☾ 暗室";
+  }
+  applyTheme(node.properties?.bztTheme === "dark");
+  if (el.themeBtn) {
+    el.themeBtn.onclick = () => {
+      const nextDark = !root.classList.contains("is-dark");
+      node.properties = node.properties || {};
+      node.properties.bztTheme = nextDark ? "dark" : "light";
+      applyTheme(nextDark);
+    };
+  }
 
   let st = readState(node);
   let busy = false;
@@ -330,6 +374,23 @@ function buildPanel(node) {
   let errMsg = "";         // 异步操作的错误：paint 重绘不得把它盖掉
   let noteMsg = "";        // 一次性回执（跨段还原：眼前这一段看不出变化，得说一句）
   let noteTimer = 0;
+  let stripTimer = 0;      // 滚轮缩放时防抖拉胶片条，避免高频滚轮堵死后端 2 并发解码
+  let writeTimer = 0;      // 键盘/按钮连续微调防抖落盘，避免每次按键全图 serialize
+
+  function scheduleWriteState() {
+    clearTimeout(writeTimer);
+    writeTimer = setTimeout(() => {
+      writeTimer = 0;
+      writeState(node, st);
+    }, 350);
+  }
+  function flushWriteState() {
+    if (writeTimer) {
+      clearTimeout(writeTimer);
+      writeTimer = 0;
+    }
+    writeState(node, st);
+  }
 
   /* ---------- 几何：时间 ↔ 像素 ---------- */
 
@@ -373,8 +434,9 @@ function buildPanel(node) {
   /* ---------- 胶片条 ---------- */
 
   /* 取「可见窗口」的 BUF_MUL 倍铺进去：窗口在缓冲里移动时只改 left，
-     不必重新抽帧，平移才跟手。缓冲起点按格对齐。 */
-  function ensureStrip(L) {
+     不必重新抽帧，平移才跟手。缓冲起点按格对齐。
+     opts.debounce=true（滚轮缩放中）先用旧图即时拉伸，120ms 停手后再发请求。 */
+  function ensureStrip(L, opts) {
     if (!st.video) { el.strip.hidden = true; el.empty.style.display = ""; return; }
     el.empty.style.display = "none";
     el.strip.hidden = false;
@@ -385,23 +447,41 @@ function buildPanel(node) {
     const stale = !buf || buf.key !== st.video || buf.cellW !== L.cellW ||
       L.start < buf.start + slack || L.start + L.winF > buf.end - slack;
     if (stale) {
-      const g = Math.max(1, Math.round(L.cellF));
-      let s = clamp(L.start - (bufF - L.winF) / 2, 0, Math.max(0, total - bufF));
-      s = Math.min(Math.floor(s / g) * g, Math.max(0, total - bufF));
-      const e = Math.min(total - 1, s + bufF - 1);
-      const cols = clamp(Math.round(((e - s + 1) / Math.max(1, L.winF)) * L.cols), 3, 48);
-      /* 请求宽度乘 DPR：不乘的话高分屏上每格只有 CSS 像素，胶片条发糊。
-         上限与后端 _sprite 的 clamp 对齐（400）。buf.cellW 仍存 CSS 像素，
-         它是「同一窗口宽度」的判定依据，不该随屏变化。 */
-      const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
-      const srcW = clamp(Math.round(L.cellW * dpr), 24, 400);
-      const src = `${API}/sprite?video=${encodeURIComponent(st.video)}` +
-        `&start=${Math.round(s)}&end=${Math.round(e)}&cols=${cols}&w=${srcW}&t=${stamp}`;
-      buf = { start: s, end: e, cols, cellW: L.cellW, key: st.video, src };
-      el.strip.src = src;
+      const fetchNow = () => {
+        const curL = layout();
+        if (!curL || !st.video) return;
+        const curBufF = Math.min(st.total, Math.max(curL.winF, curL.winF * BUF_MUL));
+        const g = Math.max(1, Math.round(curL.cellF));
+        let s = clamp(curL.start - (curBufF - curL.winF) / 2, 0, Math.max(0, st.total - curBufF));
+        s = Math.min(Math.floor(s / g) * g, Math.max(0, st.total - curBufF));
+        const e = Math.min(st.total - 1, s + curBufF - 1);
+        const cols = clamp(Math.round(((e - s + 1) / Math.max(1, curL.winF)) * curL.cols), 3, 48);
+        /* 请求宽度乘 DPR：不乘的话高分屏上每格只有 CSS 像素，胶片条发糊。
+           上限与后端 _sprite 的 clamp 对齐（400）。buf.cellW 仍存 CSS 像素，
+           它是「同一窗口宽度」的判定依据，不该随屏变化。 */
+        const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+        const srcW = clamp(Math.round(curL.cellW * dpr), 24, 400);
+        const src = `${API}/sprite?video=${encodeURIComponent(st.video)}` +
+          `&start=${Math.round(s)}&end=${Math.round(e)}&cols=${cols}&w=${srcW}&t=${stamp}`;
+        buf = { start: s, end: e, cols, cellW: curL.cellW, key: st.video, src };
+        el.strip.src = src;
+        el.strip.style.left = `${(buf.start - curL.start) * curL.ppf}px`;
+        el.strip.style.width = `${Math.max(1, buf.end - buf.start) * curL.ppf}px`;
+      };
+      if (opts?.debounce && buf && buf.key === st.video) {
+        clearTimeout(stripTimer);
+        stripTimer = setTimeout(() => { stripTimer = 0; fetchNow(); }, 120);
+      } else {
+        clearTimeout(stripTimer);
+        stripTimer = 0;
+        fetchNow();
+        return;
+      }
     }
-    el.strip.style.left = `${(buf.start - L.start) * L.ppf}px`;
-    el.strip.style.width = `${Math.max(1, buf.end - buf.start) * L.ppf}px`;
+    if (buf) {
+      el.strip.style.left = `${(buf.start - L.start) * L.ppf}px`;
+      el.strip.style.width = `${Math.max(1, buf.end - buf.start) * L.ppf}px`;
+    }
   }
 
   el.strip.onload = () => {
@@ -420,26 +500,39 @@ function buildPanel(node) {
   let pvHiWant = false;
   let pvShown = -1;
   let pvShownHi = false;
+  let pvSeq = 0;
 
   function pumpPreview() {
-    if (pvBusy) return;
+    if (pvBusy || !st.video) return;
     const f = pvWant;
     const hi = pvHiWant;
+    const seq = ++pvSeq;
+    const videoKey = st.video;
     pvBusy = true;
     const img = new Image();
     const settle = (ok) => {
       pvBusy = false;
+      if (seq !== pvSeq || videoKey !== st.video) {
+        if (st.video && pvWant >= 0) pumpPreview();
+        return;
+      }
       if (pvWant !== f || pvHiWant !== hi) { pumpPreview(); return; }
       if (ok) {
         el.pic.src = img.src;
+        el.srcFrame.classList.remove("bz-err");
         pvShown = f;
         pvShownHi = hi;
+      } else {
+        el.pic.hidden = true;
+        el.srcFrame.classList.add("dash", "bz-err");
+        el.srcCap.style.display = "";
+        el.srcCap.textContent = "该帧解码失败（片源可能已移动或损坏）";
       }
     };
     img.onload = () => settle(true);
     img.onerror = () => settle(false);
     img.src = `${API}/preview?video=${encodeURIComponent(st.video)}` +
-      `&frame=${f}&w=${hi ? 480 : 280}`;
+      `&frame=${f}&w=${hi ? 480 : 280}&t=${stamp}`;
   }
 
   function showFrame(f, hi) {
@@ -1065,6 +1158,45 @@ function buildPanel(node) {
     syncTarget();
   });
   const offDesk = onDeskChange(syncTarget);
+  /* 工程级隔离：新建/切换工程时无论节点是否折叠，一律清空上个项目的视频、选中帧与替换绑定。 */
+  function resetForProject(nextKey, nextName) {
+    releaseRecord(st.tg.core);
+    releaseRecord(st.tg.open);
+    st.tg.core.frame = -1;
+    st.tg.open.frame = -1;
+    st.video = "";
+    st.frame = -1;
+    st.total = 0;
+    st.w = 0;
+    st.h = 0;
+    st.name = nextName || "";
+    st.project_key = nextKey || "";
+    errMsg = "";
+    noteMsg = "";
+    tgtShown = "";
+    if (el.srcImg) { el.srcImg.removeAttribute("src"); el.srcImg.style.display = "none"; }
+    if (el.strip) el.strip.hidden = true;
+    writeState(node, st);
+    if (!creating) paint();
+  }
+  const _initCast = castProject(node);
+  const _initKey = projectKeyOf(_initCast);
+  if (_initKey && !st.project_key) st.project_key = _initKey;
+  const offCast = onCastChange((d) => {
+    if (!node.graph || !d) return;
+    const cp = castProject(node);
+    const nextKey = projectKeyOf({ uid: d.uid || cp?.uid, name: d.name || cp?.name });
+    if (d.reason === "project" || d.reason === "project_switch") {
+      resetForProject(nextKey, d.name || cp?.name || "");
+      return;
+    }
+    if (nextKey && st.project_key && !sameProjectKey(st.project_key, nextKey)) {
+      console.warn("[隔离] 参照图替换检测到工程身份变化，已清空旧工程视频与替换记录:", st.project_key, "→", nextKey);
+      resetForProject(nextKey, d.name || cp?.name || "");
+    } else if (nextKey && !st.project_key) {
+      st.project_key = nextKey;
+    }
+  });
 
   /* ---------- 绘制 ---------- */
 
@@ -1083,8 +1215,28 @@ function buildPanel(node) {
   }
 
   function renderMsg(text, cls) {
-    el.msg.className = cls ? `bz-msg bz-${cls}` : "bz-msg";
+    el.msg.className = cls ? `bz-msg bz-${cls} ${cls}` : "bz-msg";
     el.msg.textContent = text;
+    if (el.statusPill) {
+      const has = !!st.video && st.total > 1;
+      const g = tg();
+      if (cls === "err") {
+        el.statusPill.className = "bz-status-pill is-err";
+        el.statusPill.textContent = "异常";
+      } else if (busy) {
+        el.statusPill.className = "bz-status-pill is-warn";
+        el.statusPill.textContent = "处理中";
+      } else if (g.replaced) {
+        el.statusPill.className = "bz-status-pill";
+        el.statusPill.textContent = "已替换";
+      } else if (has) {
+        el.statusPill.className = "bz-status-pill";
+        el.statusPill.textContent = "就绪";
+      } else {
+        el.statusPill.className = "bz-status-pill is-idle";
+        el.statusPill.textContent = "待取片";
+      }
+    }
   }
 
   /* 异步操作（取片/替换/还原）的错误要活到下一次成功操作：withBusy 的
@@ -1139,11 +1291,17 @@ function buildPanel(node) {
 
   function paint() {
     const has = !!st.video && st.total > 1;
-    el.tabs.forEach((b) => b.classList.toggle("on", b.dataset.t === st.cur));
+    el.tabs.forEach((b) => {
+      const k = b.dataset.t;
+      b.classList.toggle("on", k === st.cur);
+      b.classList.toggle("has-rep", !!st.tg[k]?.replaced);
+    });
     el.meta.textContent = has
       ? `${shortName(st.video)} · ${st.total} 帧 · ${st.fps % 1 ? st.fps.toFixed(2) : st.fps.toFixed(0)}fps`
       : "等待取片…";
+    el.meta.classList.toggle("has-video", has);
     el.navs.forEach((b) => { b.disabled = !has; });
+    el.steps.forEach((b) => { b.disabled = !has; });
     el.tail.disabled = !has;
     el.pick.disabled = busy;
 
@@ -1205,7 +1363,7 @@ function buildPanel(node) {
 
   }
 
-  function paintTimeline() {
+  function paintTimeline(opts) {
     const L = layout();
     if (!L) {
       el.play.style.display = "none";
@@ -1214,9 +1372,10 @@ function buildPanel(node) {
       paintZoom();
       return;
     }
-    ensureStrip(L);
+    ensureStrip(L, opts);
     paintPlay(L);
     paintZoom();
+    if (opts?.timelineOnly) return;
     if (st.frame >= 0) {
       if (drag && drag.mode === "scrub") {
         if (!showStripFrame(st.frame)) showFrame(st.frame, false);
@@ -1251,9 +1410,12 @@ function buildPanel(node) {
     tg().frame = f;      // 这一路选的帧跟着走：切走再切回来还是这一帧
     /* 拖动中只改内存，不写 widget：写 widget 会触发官方的 graph._version++ →
        changeTracker.checkState() 把整张工作流 clone(serialize()) 一遍做变更比对，
-       拖动时每帧一次就是 CPU 大头（内存也跟着抖）。松手由 endDrag 统一落盘 ——
-       真正需要存进工作流的就是松手那一次。 */
-    if (!drag) writeState(node, st);
+       拖动时每帧一次就是 CPU 大头（内存也跟着抖）。松手由 endDrag 统一落盘；
+       键盘/按钮连续微调走 350ms 防抖落盘，长按不掉帧。 */
+    if (!drag) {
+      if (opts?.deferWrite) scheduleWriteState();
+      else flushWriteState();
+    }
     if (before) follow(f, before);
     const L = layout();
     if (L) {
@@ -1282,7 +1444,8 @@ function buildPanel(node) {
 
   /* ---------- 缩放 ---------- */
 
-  /* 以指针下的那一帧为锚缩放：滚一下，正在看的画面不会跑掉 */
+  /* 以指针下的那一帧为锚缩放：滚一下，正在看的画面不会跑掉。
+     仅重绘时间轴并防抖拉胶片条，不扫描文案台/不重绘目标卡。 */
   function zoomAt(z, anchorX) {
     const L = layout();
     if (!L || st.total < 2) return;
@@ -1292,7 +1455,7 @@ function buildPanel(node) {
     const m = metrics(zoom, winStart);
     if (!m) return;
     winStart = clamp(fAt - x / m.ppf, 0, m.maxStart);
-    paint();
+    paintTimeline({ debounce: true, timelineOnly: true });
   }
 
   el.view.addEventListener("wheel", (e) => {
@@ -1303,14 +1466,14 @@ function buildPanel(node) {
   }, { passive: false });
 
   el.view.addEventListener("dblclick", () => {
-    zoom = 1; winStart = 0; paint();
+    zoom = 1; winStart = 0; paintTimeline({ timelineOnly: true });
   });
 
-  /* 面板盖在画布上会把滚轮吃掉：除时间轴之外，滚轮转发给画布，
-     否则鼠标停在面板上就缩不了工作流。只转 wheel。 */
+  /* 面板盖在画布上会把滚轮吃掉：除时间轴与成片下拉列表之外，滚轮转发给画布，
+     否则鼠标停在面板上就缩不了工作流；停在 .bz-pick 里则允许列表自己滚动。 */
   const graphCanvas = () => app.canvas?.canvas || document.querySelector("canvas#graph-canvas");
   root.addEventListener("wheel", (e) => {
-    if (e.target.closest(".bz-view")) return;
+    if (e.target.closest(".bz-view, .bz-pick")) return;
     const cv = graphCanvas();
     if (!cv) return;
     e.preventDefault();
@@ -1348,7 +1511,7 @@ function buildPanel(node) {
     }
     if (drag.mode === "pan") {
       winStart = drag.start - (ptrX(e) - drag.x) / L.ppf;
-      paint();
+      paintTimeline({ debounce: true, timelineOnly: true });
       return;
     }
     setFrame(xToFrame(ptrX(e), L), { bub: true });
@@ -1356,22 +1519,25 @@ function buildPanel(node) {
 
   function endDrag() {
     if (!drag) return;
+    const mode = drag.mode;
     drag = null;
     el.view.classList.remove("bz-panning", "bz-live");
     hideBub();
     hideStripFrame();
-    writeState(node, st);   // 拖动期间攒着的状态，松手这一次落进工作流
-    paint();          // 松手补一张清晰的大图
+    flushWriteState(); // 拖动期间攒着的状态，松手这一次落进工作流
+    if (mode === "pan") paintTimeline({ timelineOnly: true });
+    else paint();      // 松手补一张清晰的大图
   }
   el.view.addEventListener("pointerup", endDrag);
   el.view.addEventListener("pointercancel", endDrag);
   el.view.addEventListener("pointerleave", () => { if (!drag) hideBub(); });
 
-  /* 键盘微调：← → 走 1 帧，Shift 走 10 帧 */
+  /* 键盘微调：← → 走 1 帧，Shift 走 10 帧（防抖落盘，长按不触发全图序列化） */
   el.view.addEventListener("keydown", (e) => {
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
     if (!st.video || st.total < 2) return;
-    setFrame(st.frame + (e.key === "ArrowLeft" ? -1 : 1) * (e.shiftKey ? 10 : 1), { bub: true });
+    setFrame(st.frame + (e.key === "ArrowLeft" ? -1 : 1) * (e.shiftKey ? 10 : 1),
+             { bub: true, deferWrite: true });
     e.preventDefault();
     e.stopPropagation();
   });
@@ -1379,7 +1545,10 @@ function buildPanel(node) {
   /* ---------- 按钮 ---------- */
 
   el.navs.forEach((b) => {
-    b.onclick = () => setFrame(st.frame + Number(b.dataset.d), { bub: true });
+    b.onclick = () => setFrame(st.frame + Number(b.dataset.d), { bub: true, deferWrite: true });
+  });
+  el.steps.forEach((b) => {
+    b.onclick = () => setFrame(st.frame + Number(b.dataset.step), { bub: true, deferWrite: true });
   });
   el.tail.onclick = () => setFrame(st.total - 1, { bub: true });
 
@@ -1424,6 +1593,102 @@ function buildPanel(node) {
     });
   }
 
+  const DROP_VIDEO_RE = /\.(mp4|mov|mkv|webm|avi|m4v)$/i;
+
+  function isVideoFile(f) {
+    if (!f) return false;
+    return DROP_VIDEO_RE.test(f.name || "") || String(f.type || "").startsWith("video/");
+  }
+
+  /* 外部视频上传并自动载入时间轴：使用 XHR 获取真实上传百分比进度 */
+  async function uploadExternalVideo(file) {
+    if (busy) return;
+    if (!isVideoFile(file)) {
+      setMsg("仅支持拖入视频文件（MP4 / MOV / MKV / WEBM / AVI）", "err");
+      return;
+    }
+    let uploadedKey = "";
+    await withBusy(async () => {
+      try {
+        renderMsg(`正在导入外部视频 ${file.name}…`, "");
+        const url = typeof api.apiURL === "function" ? api.apiURL(`${API}/upload`) : `${API}/upload`;
+        const out = await new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open("POST", url);
+          xhr.upload.onprogress = (ev) => {
+            if (ev.lengthComputable && ev.total > 0) {
+              const pct = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
+              renderMsg(`导入外部视频 ${file.name} (${pct}%)…`, "");
+            }
+          };
+          xhr.onload = () => {
+            let data = null;
+            try { data = JSON.parse(xhr.responseText || "{}"); } catch (_) {}
+            if (xhr.status >= 200 && xhr.status < 300 && data?.video) resolve(data);
+            else reject(new Error(data?.error || `上传失败 (${xhr.status})`));
+          };
+          xhr.onerror = () => reject(new Error("网络异常，外部视频上传失败"));
+          const fd = new FormData();
+          fd.append("file", file, file.name || "external_video.mp4");
+          xhr.send(fd);
+        });
+        uploadedKey = out.video;
+      } catch (e) {
+        setMsg(String(e?.message || e), "err");
+      }
+    });
+    if (uploadedKey) {
+      await loadVideo(uploadedKey);
+    }
+  }
+
+  if (el.fileIn) {
+    el.fileIn.onchange = () => {
+      const f = el.fileIn.files?.[0];
+      el.fileIn.value = "";
+      if (f) uploadExternalVideo(f);
+    };
+  }
+
+  /* 面板级视频拖放拦截：阻止冒泡到 ComfyUI 画布，避免误触发画布「拖视频还原工作流」 */
+  let dropDepth = 0;
+  const hasFileDrag = (e) => Array.from(e.dataTransfer?.types || []).includes("Files");
+  const clearDropMask = () => { dropDepth = 0; if (el.dropMask) el.dropMask.hidden = true; };
+
+  root.addEventListener("dragenter", (e) => {
+    if (!hasFileDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dropDepth += 1;
+    if (el.dropMask) el.dropMask.hidden = false;
+  });
+  root.addEventListener("dragover", (e) => {
+    if (!hasFileDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    if (el.dropMask) el.dropMask.hidden = false;
+  });
+  root.addEventListener("dragleave", (e) => {
+    if (!hasFileDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dropDepth = Math.max(0, dropDepth - 1);
+    if (dropDepth === 0 && el.dropMask) el.dropMask.hidden = true;
+  });
+  root.addEventListener("drop", (e) => {
+    if (!hasFileDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    clearDropMask();
+    const files = Array.from(e.dataTransfer?.files || []);
+    if (!files.length) return;
+    const vid = files.find(isVideoFile) || files[0];
+    uploadExternalVideo(vid);
+  });
+  window.addEventListener("dragend", clearDropMask, { signal: editEvents.signal });
+  window.addEventListener("drop", clearDropMask, { signal: editEvents.signal });
+
   /* 列出 output 最近的成片让用户挑 —— 之前写死 limit=1，想用上上段的成片
      只能重新生成一次。后端本来支持到 50，白放着。 */
   async function openPick() {
@@ -1432,26 +1697,39 @@ function buildPanel(node) {
     try {
       const r = await api.fetchApi("/cglide/recent_outputs?limit=10&type=output");
       list = await r.json();
-    } catch (e) { setMsg(String(e?.message || e), "err"); return; }
-    if (!Array.isArray(list) || !list.length) {
-      setMsg("output 目录里还没有成片", "err");
-      return;
-    }
+    } catch (e) { setMsg(String(e?.message || e), "err"); list = []; }
     el.pickList.innerHTML = "";
-    for (const one of list) {
-      const video = one.subfolder ? `${one.subfolder}/${one.name}` : one.name;
-      const row = document.createElement("div");
-      row.className = "bz-pick-row" + (video === st.video ? " on" : "");
-      const nm = document.createElement("span");
-      nm.className = "bz-pick-nm";
-      nm.textContent = one.name;
-      nm.title = video;
-      const tm = document.createElement("span");
-      tm.className = "bz-pick-tm";
-      tm.textContent = relTime(one.mtime);
-      row.append(nm, tm);
-      row.onclick = () => { el.pickList.hidden = true; loadVideo(video); };
-      el.pickList.appendChild(row);
+
+    const localBtn = document.createElement("div");
+    localBtn.className = "bz-pick-local";
+    localBtn.innerHTML = "<span>📁 从电脑选择外部视频…</span><span>也可直接拖入面板</span>";
+    localBtn.onclick = () => {
+      el.pickList.hidden = true;
+      el.fileIn?.click();
+    };
+    el.pickList.appendChild(localBtn);
+
+    if (Array.isArray(list) && list.length) {
+      for (const one of list) {
+        const video = one.subfolder ? `${one.subfolder}/${one.name}` : one.name;
+        const row = document.createElement("div");
+        row.className = "bz-pick-row" + (video === st.video ? " on" : "");
+        const nm = document.createElement("span");
+        nm.className = "bz-pick-nm";
+        nm.textContent = one.name;
+        nm.title = video;
+        const tm = document.createElement("span");
+        tm.className = "bz-pick-tm";
+        tm.textContent = relTime(one.mtime);
+        row.append(nm, tm);
+        row.onclick = () => { el.pickList.hidden = true; loadVideo(video); };
+        el.pickList.appendChild(row);
+      }
+    } else {
+      const empty = document.createElement("div");
+      empty.className = "bz-pick-empty";
+      empty.textContent = "output 目录暂无成片，可点上方导入或直接拖入视频";
+      el.pickList.appendChild(empty);
     }
     el.pickList.hidden = false;
   }
@@ -1725,19 +2003,24 @@ function buildPanel(node) {
   };
 
   let raf = 0;
+  let lastRootW = 0;
   const ro = new ResizeObserver(() => {
     if (raf) return;
     raf = requestAnimationFrame(() => {
       raf = 0;
+      const rw = root.clientWidth;
+      if (rw > 0) root.classList.toggle("is-narrow", rw < NARROW_W);
+      const wChanged = rw > 0 && Math.abs(rw - lastRootW) > 1;
+      lastRootW = rw;
       measure();
       const L = layout();
       if (buf && L && buf.cellW !== L.cellW) buf = null;
-      if (L) { ensureStrip(L); paintPlay(L); paintZoom(); }
-      // 宽度/内容变化后让官方重新分摊高度（v2 不发 onResize 的路径也要走）。
-      // 这里不做全量重绘：重绘会让 Vue 重排 DOM 容器 → 再次触发 ResizeObserver，
-      // 无条件重绘会变成刷屏循环，搓帧直接卡住（源帧窗口没有实时预览）。
-      node.onResize?.(node.size);
-      fit();
+      if (L) { ensureStrip(L, { debounce: wChanged }); paintPlay(L); paintZoom(); }
+      if (wChanged) {
+        // 宽度变化后让官方重新分摊高度（v2 不发 onResize 的路径也要走）
+        node.onResize?.(node.size);
+        fit();
+      }
     });
   });
   ro.observe(el.view);
@@ -1746,22 +2029,27 @@ function buildPanel(node) {
   const prevRemoved = node.onRemoved;
   node.onRemoved = function () {
     editEvents.abort();
+    offCast();
     offRack();
     offDesk();
     ro.disconnect();
     cancelAnimationFrame(raf);
     clearTimeout(noteTimer);
+    clearTimeout(stripTimer);
+    clearTimeout(writeTimer);
     return prevRemoved?.apply(this, arguments);
   };
 
   function refresh() {
     editing = null;
     st = readState(node);
+    applyTheme(node.properties?.bztTheme === "dark");
     buf = null;
     tgtShown = "";
     errMsg = "";
     noteMsg = "";
     clearTimeout(noteTimer);
+    clearTimeout(stripTimer);
     hideStripFrame();
     el.pic.hidden = true;
     paint();
@@ -1862,12 +2150,40 @@ app.registerExtension({
       setTimeout(hideStrayWrappers, 250);
       this._bztTidy = hideStrayWrappers;
 
-      // 初值只给接近的固定高度，随后由 fit() 按「内容自然高 − 可见高」的差值收敛
-      const w0 = Math.max(this.size?.[0] || 0, MIN_WIDTH);
-      this.setSize?.([w0, 300]);
+      // 宽度真值双写 + onResize 单一写入口守护（防 Alt 复制 / Vue 默认布局压窄宽度）
+      const savedW = Number(this.properties?.bztW || 0);
+      const w0 = Math.max(savedW || this.size?.[0] || DEFAULT_WIDTH, MIN_WIDTH);
+      this.properties = this.properties || {};
+      if (!savedW) this.properties.bztW = w0;
+      this.setSize?.([w0, 360]);
       this.setDirtyCanvas?.(true, true);
       this._bztFit = panel.fit;
       requestAnimationFrame(() => panel.fit(true));
+      return r;
+    };
+
+    const onResize = nodeType.prototype.onResize;
+    nodeType.prototype.onResize = function (size) {
+      const r = onResize?.apply(this, arguments);
+      if (this._bz_fixingW || !size) return r;
+      const curW = Number(size[0] || 0);
+      if (app.canvas?.resizing_node === this) {
+        if (curW >= MIN_WIDTH) {
+          this.properties = this.properties || {};
+          this.properties.bztW = Math.round(curW);
+        }
+      } else {
+        const wantW = Math.max(Number(this.properties?.bztW || 0) || DEFAULT_WIDTH, MIN_WIDTH);
+        if (curW > 0 && Math.abs(curW - wantW) > 2) {
+          this._bz_fixingW = true;
+          try {
+            this.setSize?.([wantW, size[1]]);
+            this.setDirtyCanvas?.(true, true);
+          } finally {
+            this._bz_fixingW = false;
+          }
+        }
+      }
       return r;
     };
 
@@ -1880,6 +2196,12 @@ app.registerExtension({
         if (!this.properties?.bzt && Array.isArray(saved) && saved[0]) {
           try { this.properties = { ...(this.properties || {}), bzt: JSON.parse(saved[0]) }; }
           catch (_) { /* 同上 */ }
+        }
+        const savedW = Number(this.properties?.bztW || 0);
+        if (savedW >= MIN_WIDTH && this.size && Math.abs(this.size[0] - savedW) > 2) {
+          this._bz_fixingW = true;
+          try { this.setSize?.([savedW, this.size[1]]); }
+          finally { this._bz_fixingW = false; }
         }
         requestAnimationFrame(() => {
           hideState(this);

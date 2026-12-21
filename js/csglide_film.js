@@ -1919,6 +1919,8 @@ export function createFilmMonitor(opts = {}) {
        后轴上一直有两个胶囊"的来源。dropSegLayers 先摘 DOM 再清表。 */
     dropSegLayers();
     el.segs.innerHTML = "";
+    /* 分镜轨同步重置：立刻清空旧工程分镜锚并切换到新工程，不留 1.5s 轮询空窗。 */
+    try { if (boardLaneApi && typeof boardLaneApi.refresh === "function") boardLaneApi.refresh(); } catch (_) {}
     /* 立刻重画一次：把空态占位（「还没有任何段落」）铺回轴上 —— 只留一条
        空白轴和"面板坏了"在视觉上没有区别。 */
     try { renderSegs(); } catch (_) { /* 布局还没就绪 */ }

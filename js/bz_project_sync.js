@@ -128,16 +128,19 @@ export async function getProject(name) {
   }
 }
 
-/** 媒体架段槽位落库。rack = {slots,fps,audio_out}（某一段的快照）。 */
-export function saveRack(name, cid, rack) {
+/** 媒体架段槽位落库。rack = {slots,fps,audio_out}（某一段的快照）。
+ *  opts.allowEmpty=true 仅在用户主动清空/删光槽位时传入，非主动清空的空包会被后端拒绝。 */
+export function saveRack(name, cid, rack, opts) {
   if (!name || !cid || !rack) return Promise.resolve(null);
-  return postJSON("/cglide/store/rack", {
+  const body = {
     name,
     cid: String(cid),
     slots: rack.slots || { images: [], videos: [], audios: [] },
     fps: rack.fps || 0,
     audio_out: rack.audio_out || 0,
-  }).catch((e) => {
+  };
+  if (opts && opts.allowEmpty) body.allow_empty = 1;
+  return postJSON("/cglide/store/rack", body).catch((e) => {
     if (e && (e.status === 404 || e.status === 405)) return null;   // 已弹横幅，不刷屏
     console.warn("[状态库] rack 落库失败", name, cid, e);
     return null;
@@ -311,6 +314,10 @@ const hydrateInflight = new WeakMap();
 
 /* project 结果短缓存（hydrate 与自愈轮询共用，避免重复请求）。 */
 let projCache = { name: "", at: 0, data: null };
+/** 清空跨标签页短缓存：切换 ComfyUI 工作流标签页或新建工程时调用，防旧页缓存串入新页。 */
+export function clearProjectCache() {
+  projCache = { name: "", at: 0, data: null };
+}
 /* 同片名在途请求复用：原来 getProject 一旦挂起，缓存不更新、3s 后又发一个，
    几分钟堆积上百个 inflight、耗尽连接。pending 期间一律等同一个 Promise。 */
 const projInflight = new Map();
@@ -375,6 +382,7 @@ async function _hydrateFromStore(castNode, force) {
 
     /* 1) 库内段数据覆盖工作流内存快照（state / rack 都以库为权威）。
           只覆盖工作流里已有的段，不凭空造段（段列表以工作流 / 登记为准）。 */
+    if (data.project_uid) proj.uid = String(data.project_uid);
     const rackByCid = data.racks || {};
     (data.clips || []).forEach((clip) => {
       if (!clip || !clip.id) return;
@@ -480,6 +488,7 @@ async function applyProjectBundle(castNode, name, data, opts) {
   const racks = data.racks || {};
   /* 重建工程。 */
   p.name = name;
+  if (data.project_uid) p.uid = String(data.project_uid);
   p.shots = clips.map((c) => {
     if (!c || !c.id) return null;
     const st = c.state && typeof c.state === "object"
@@ -582,14 +591,51 @@ export async function switchToProject(castNode, name) {
   const oldName = p.name || "";
   if (oldName === name) return;
 
-  /* 1) 当前段收口（面板 state + 媒体架快照写回 shot）。 */
+  /* 1) 当前段收口（面板 state + 媒体架快照写回 shot）。
+        若当前段尚未签发真 clip_（新工程刚摆图还未点过生成），先自动登记真段号并
+        迁移媒体架/文案台临时记忆，再冲刷全部在途写 —— 杜绝切去历史工程后新工程素材被清空。 */
   try { ui.stash && ui.stash(); } catch (_) {}
+  try {
+    const curShot = (p.idx >= 0 && p.shots[p.idx]) ? p.shots[p.idx] : p.shots[0];
+    if (curShot && !curShot.clip && typeof ui.registerShot === "function") {
+      const rnNow = rackNodeOf(castNode);
+      const dnNow = deskNodeOf(castNode);
+      const hasRackContent = !!(rnNow && rnNow.gmr && rnNow.gmr.st && rackHasFile(rnNow.gmr.st));
+      const hasDeskContent = !!(dnNow && dnNow.deskUI && typeof dnNow.deskUI.snapshot === "function"
+        && (dnNow.deskUI.snapshot().global || Object.values(dnNow.deskUI.snapshot().segs || {}).some(Boolean)));
+      if (hasRackContent || hasDeskContent) {
+        const oldTmp = curShot.id ? String(curShot.id) : "";
+        await ui.registerShot(curShot);
+        if (curShot.clip) {
+          if (rnNow && rnNow.gmr) {
+            if (oldTmp && typeof rnNow.gmr.claimSegRack === "function") {
+              try { rnNow.gmr.claimSegRack(oldTmp, curShot.clip); } catch (_) {}
+              try { rnNow.gmr.claimSegRack("__new__" + oldTmp, curShot.clip); } catch (_) {}
+            }
+            if (typeof rnNow.gmr.saveSegRack === "function") {
+              try { rnNow.gmr.saveSegRack(curShot.clip); } catch (_) {}
+            }
+          }
+          if (dnNow && dnNow.deskUI && oldTmp && typeof dnNow.deskUI.claimSeg === "function") {
+            try { dnNow.deskUI.claimSeg("__new__" + oldTmp, curShot.clip); } catch (_) {}
+          }
+        }
+      }
+    }
+  } catch (_) {}
+  if (oldName) {
+    try { await projectStore.flushWrites(oldName); } catch (_) {}
+  }
 
-  /* 2) 拉目标工程整包。 */
-  const data = await fetchBundle(name);
-
-  /* 3)~6) 重建：段列表 / 媒体架 / 文案台 / 面板 / 广播 / 监视器（共用实现）。 */
-  const rebuilt = await applyProjectBundle(castNode, name, data);
+  /* 2)~6) 拉包与重建全程持有切工程守卫，避免异步拉包窗口内任何节点回写串库。 */
+  beginProjectSwitch();
+  let data, rebuilt;
+  try {
+    data = await fetchBundle(name);
+    rebuilt = await applyProjectBundle(castNode, name, data);
+  } finally {
+    endProjectSwitch();
+  }
 
   const note = data.backend === "json"
     ? "（老工程：媒体架/文案台当时没归档，只恢复了导演台参数）"

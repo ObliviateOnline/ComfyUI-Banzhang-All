@@ -15,10 +15,14 @@ banzhang_nvidia_vfx.py。
 改编自 Apache-2.0 协议的 Comfy-Org/ComfyUI_Nvidia_VFX_Nodes，
 2026-10-09 并入班长全家桶。
 """
+from contextlib import ExitStack
+import gc
 import math
 import os
+import queue
 import subprocess
 import sys
+import threading
 from importlib import import_module, invalidate_caches
 
 import numpy as np
@@ -43,6 +47,8 @@ MAX_BATCH_PIXELS = 1024 * 1024 * 16
 
 # 万能智能档位：按是否放大 + 采样帧噪点/清晰度自动匹配最佳底层档位
 AUTO_QUALITY = "智能自动(推荐)"
+# 多级流水线中用于跳过某一步的选项
+STAGE_OFF = "关闭"
 
 # 超分档位：中文显示名 → SDK 内部名。
 # 档位分五组，默认「智能自动(推荐)」可应对所有常见场景，其余保留供手动微调及旧工作流兼容：
@@ -537,6 +543,324 @@ def super_resolution_stream(frames_iter, total, in_w, in_h, sink,
     note = f"{in_w}x{in_h} → {out_w}x{out_h}，共 {done} 帧，档位：{quality}"
     if sdk_quality.startswith(("DENOISE_", "DEBLUR_")):
         note += "（该档位保持原尺寸）"
+    return out_w, out_h, note
+
+
+# --------------------------------------------------------- 1b. 多级直通流水线
+
+def _normalize_pipeline_stages(stages) -> list:
+    """过滤关闭项与空项，返回实际要执行的档位列表。"""
+    if not stages:
+        return []
+    result = []
+    for item in stages:
+        label = str(item or "").strip()
+        if not label or label == STAGE_OFF:
+            continue
+        if label not in QUALITY_LEVELS:
+            raise NvidiaVFXError(f"不支持的处理档位：{label}")
+        result.append(label)
+    return result
+
+
+def plan_pipeline_stages(in_h: int, in_w: int, resize_type: str, scale: float,
+                         target_w: int, target_h: int, stages,
+                         sample_frames=None) -> tuple:
+    """规划多级 RTX 串联流水线每一步的真实档位与输出尺寸。
+
+    返回 (planned, final_w, final_h, auto_notes)：
+      - planned: [(显示档位名, sdk_quality, step_w, step_h), ...]
+      - final_w, final_h: 最终输出宽高（8 的倍数；若全关闭则为原尺寸）
+      - auto_notes: 智能自动档位解析日志列表
+    """
+    active = _normalize_pipeline_stages(stages)
+    if not active:
+        return [], int(in_w), int(in_h), []
+
+    cur_w, cur_h = int(in_w), int(in_h)
+    scaled_once = False
+    scaled_w, scaled_h = cur_w, cur_h
+    planned = []
+    auto_notes = []
+
+    for label in active:
+        real_label = label
+        if label == AUTO_QUALITY or QUALITY_LEVELS.get(label) == "AUTO":
+            if sample_frames:
+                real_label, reason = resolve_auto_quality(
+                    sample_frames, cur_h, cur_w,
+                    resize_type if not scaled_once else "指定输出尺寸",
+                    scale if not scaled_once else 1.0,
+                    target_w if not scaled_once else cur_w,
+                    target_h if not scaled_once else cur_h,
+                )
+                auto_notes.append(f"{AUTO_QUALITY}→{real_label}({reason})")
+            else:
+                real_label = "常规放大·极致"
+                auto_notes.append(f"{AUTO_QUALITY}→{real_label}")
+
+        sdk_q = QUALITY_LEVELS[real_label]
+        if sdk_q.startswith(("DENOISE_", "DEBLUR_")):
+            step_w, step_h = _plan_output_size(
+                cur_h, cur_w, "按倍数放大", 1.0, cur_w, cur_h, sdk_q
+            )
+        elif not scaled_once:
+            # 首个缩放步按用户指定的原始缩放目标计算；后续再遇缩放步保持该目标尺寸精修，避免连乘爆显存
+            step_w, step_h = _plan_output_size(
+                int(in_h), int(in_w), resize_type, scale, target_w, target_h, sdk_q
+            )
+            scaled_once = True
+            scaled_w, scaled_h = step_w, step_h
+        else:
+            step_w, step_h = scaled_w, scaled_h
+
+        planned.append((real_label, sdk_q, step_w, step_h))
+        cur_w, cur_h = step_w, step_h
+
+    return planned, cur_w, cur_h, auto_notes
+
+
+def _run_effects_chain(frame: torch.Tensor, effects: list,
+                       destination: torch.Tensor, sdk_encoding: str) -> None:
+    """单帧在 GPU 显存内依次穿过多个 RTX 效果器，零 CPU 往返。"""
+    cur = frame
+    last_idx = len(effects) - 1
+    for idx, eff in enumerate(effects):
+        res_img = eff.run(cur).image
+        if idx < last_idx:
+            # 必须 clone 脱离上一效果器的内部复用缓冲区，格式与下一效果器输入完全一致
+            cur = torch.from_dlpack(res_img).clone().contiguous()
+        else:
+            copy_effect_output(res_img, destination, sdk_encoding)
+
+
+def _ensure_vram_for_pipeline(device_index: int, num_stages: int, peak_pixels: int) -> None:
+    """多级效果器同时常驻显存前，先确保有足够物理空闲显存，杜绝掉进 Windows 共享内存暴跌 10 倍速。"""
+    try:
+        # 1080p/2K 每实例 ~1.2GB，4K/5K 每实例 ~2.0-2.5GB，再留 1.5GB 缓冲防 WDDM 分页
+        per_stage_gb = 2.2 if peak_pixels >= 3840 * 2160 else (1.5 if peak_pixels >= 1920 * 1080 else 0.8)
+        need_bytes = int((num_stages * per_stage_gb + 1.5) * (1024 ** 3))
+        free_bytes, total_bytes = torch.cuda.mem_get_info(device_index)
+        need_bytes = min(need_bytes, int(total_bytes * 0.75))
+        if free_bytes >= need_bytes:
+            return
+        import comfy.model_management as mm
+        mm.soft_empty_cache()
+        free_bytes, _ = torch.cuda.mem_get_info(device_index)
+        if free_bytes >= need_bytes:
+            return
+        print(
+            f"[班长RTX特效] 空闲显存 {free_bytes / (1024 ** 3):.1f}GB 不足（多级需约 "
+            f"{need_bytes / (1024 ** 3):.1f}GB），先释放 ComfyUI 缓存模型防掉共享内存降速...",
+            flush=True,
+        )
+        mm.unload_all_models()
+        gc.collect()
+        mm.soft_empty_cache()
+    except Exception:
+        pass
+
+
+def super_resolution_pipeline(images, stages, resize_type="按倍数放大", scale=2.0,
+                              width=1920, height=1080, strength=1.0,
+                              encoding="8位", progress=None):
+    """多级 GPU 直通超分/去模糊/降噪（图像批次）：单次上卡，逐帧直通全部启用步骤。"""
+    require_sdk()
+    images, alpha = _split_alpha(images)
+    total, in_h, in_w, channels = images.shape
+
+    need_auto = any(
+        (str(s or "").strip() == AUTO_QUALITY or QUALITY_LEVELS.get(str(s or "").strip()) == "AUTO")
+        for s in (stages or [])
+    )
+    samples = [images[i] for i in _sample_indices(total, 5)] if need_auto else None
+    planned, out_w, out_h, auto_notes = plan_pipeline_stages(
+        in_h, in_w, resize_type, scale, width, height, stages, sample_frames=samples
+    )
+    if not planned:
+        if alpha is not None:
+            images = torch.cat((images, alpha), dim=-1)
+        return images, f"{in_w}x{in_h}，共 {total} 帧，所有步骤均为「{STAGE_OFF}」，已原样透传"
+
+    sdk_encoding = ENCODINGS[encoding]
+    output = torch.empty((total, out_h, out_w, channels), device=images.device, dtype=images.dtype)
+    device, index = get_effect_device()
+    peak_pixels = max(in_w * in_h, max(sw * sh for _, _, sw, sh in planned))
+    _ensure_vram_for_pipeline(index, len(planned), peak_pixels)
+    chunk = max(1, MAX_BATCH_PIXELS // max(1, peak_pixels))
+
+    with torch.cuda.device(device), ExitStack() as stack:
+        effects = []
+        for _, sdk_q, step_w, step_h in planned:
+            eff = stack.enter_context(nvvfx.VideoSuperRes(
+                quality=nvvfx.QualityLevel[sdk_q],
+                strength=strength,
+                device=index,
+                image_encoding=nvvfx.ImageEncoding[sdk_encoding],
+            ))
+            eff.output_width = step_w
+            eff.output_height = step_h
+            eff.load()
+            effects.append(eff)
+
+        done = 0
+        for start in range(0, total, chunk):
+            batch = images[start:start + chunk].to(device=device, dtype=torch.float32)
+            if sdk_encoding == "RGB10A2":
+                batch = pack_rgb10a2(batch)
+            else:
+                batch = batch.movedim(-1, 1).contiguous()
+            for offset, frame in enumerate(batch):
+                _run_effects_chain(frame, effects, output[start + offset], sdk_encoding)
+                done += 1
+                _tick(progress, done, total)
+
+    if alpha is not None:
+        if out_h != in_h or out_w != in_w:
+            alpha = F.interpolate(
+                alpha.movedim(-1, 1), size=(out_h, out_w), mode="bilinear",
+                align_corners=False
+            ).movedim(1, -1)
+        output = torch.cat((output, alpha), dim=-1)
+
+    chain_desc = " → ".join(label for label, _, _, _ in planned)
+    note = f"{in_w}x{in_h} → {out_w}x{out_h}，共 {total} 帧，多级流水线：{chain_desc}"
+    if auto_notes:
+        note += "（" + "；".join(auto_notes) + "）"
+    return output, note
+
+
+def super_resolution_pipeline_stream(frames_iter, total, in_w, in_h, sink, stages,
+                                     resize_type="按倍数放大", scale=2.0,
+                                     width=1920, height=1080, strength=1.0,
+                                     encoding="8位", progress=None, planned=None):
+    """流式多级 GPU 直通流水线：单次解码 → GPU 显存逐帧连过全部步骤 → 单次编码。"""
+    require_sdk()
+    if planned is None:
+        planned, out_w, out_h, _ = plan_pipeline_stages(
+            in_h, in_w, resize_type, scale, width, height, stages
+        )
+    else:
+        out_w, out_h = (planned[-1][2], planned[-1][3]) if planned else (int(in_w), int(in_h))
+
+    if not planned:
+        done = 0
+        for frame in frames_iter:
+            sink(np.ascontiguousarray(frame[..., :3]))
+            done += 1
+            if done % 16 == 0 or done == total:
+                _tick(progress, done, total)
+        return int(in_w), int(in_h), f"{in_w}x{in_h}，共 {done} 帧，所有步骤均为「{STAGE_OFF}」，原样直通"
+
+    sdk_encoding = ENCODINGS[encoding]
+    device, index = get_effect_device()
+    peak_pixels = max(in_w * in_h, max(sw * sh for _, _, sw, sh in planned))
+    _ensure_vram_for_pipeline(index, len(planned), peak_pixels)
+    # 有界队列并行：解码线程 -> GPU 多级直通 -> 编码线程，避免三者串行互等
+    q_depth = 3 if peak_pixels >= 3840 * 2160 else 6
+    in_q: queue.Queue = queue.Queue(maxsize=q_depth)
+    out_q: queue.Queue = queue.Queue(maxsize=q_depth)
+    stop_evt = threading.Event()
+    worker_err: list = []
+    _EOF = object()
+
+    def _put_safe(q_obj, item) -> bool:
+        while not stop_evt.is_set():
+            try:
+                q_obj.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _reader_worker():
+        try:
+            for frame in frames_iter:
+                if stop_evt.is_set():
+                    break
+                if not _put_safe(in_q, frame):
+                    break
+        except BaseException as exc:
+            worker_err.append(exc)
+            stop_evt.set()
+        finally:
+            try:
+                in_q.put(_EOF, timeout=1.0)
+            except Exception:
+                pass
+
+    def _writer_worker():
+        try:
+            while True:
+                item = out_q.get()
+                if item is _EOF:
+                    break
+                sink(item)
+        except BaseException as exc:
+            worker_err.append(exc)
+            stop_evt.set()
+
+    done = 0
+    reader_t = threading.Thread(target=_reader_worker, daemon=True)
+    writer_t = threading.Thread(target=_writer_worker, daemon=True)
+    reader_t.start()
+    writer_t.start()
+
+    try:
+        with torch.cuda.device(device), ExitStack() as stack:
+            effects = []
+            for _, sdk_q, step_w, step_h in planned:
+                eff = stack.enter_context(nvvfx.VideoSuperRes(
+                    quality=nvvfx.QualityLevel[sdk_q],
+                    strength=strength,
+                    device=index,
+                    image_encoding=nvvfx.ImageEncoding[sdk_encoding],
+                ))
+                eff.output_width = step_w
+                eff.output_height = step_h
+                eff.load()
+                effects.append(eff)
+
+            out_buf = torch.empty((out_h, out_w, 3), device=device, dtype=torch.float32)
+
+            while True:
+                if worker_err:
+                    raise worker_err[0]
+                frame = in_q.get()
+                if frame is _EOF:
+                    break
+                if worker_err:
+                    raise worker_err[0]
+                rgb_np = np.ascontiguousarray(frame[..., :3])
+                t = torch.from_numpy(rgb_np).to(device=device, dtype=torch.float32, non_blocking=True).div_(255.0)
+                if sdk_encoding == "RGB10A2":
+                    t = pack_rgb10a2(t)
+                else:
+                    t = t.movedim(-1, 0).contiguous()
+                _run_effects_chain(t, effects, out_buf, sdk_encoding)
+                out_u8 = out_buf.mul(255.0).round_().clamp_(0, 255).to(torch.uint8).cpu().numpy()
+                if not _put_safe(out_q, np.ascontiguousarray(out_u8)):
+                    if worker_err:
+                        raise worker_err[0]
+                    break
+                done += 1
+                _tick(progress, done, total)
+    except BaseException:
+        stop_evt.set()
+        raise
+    finally:
+        try:
+            out_q.put(_EOF, timeout=1.0)
+        except Exception:
+            pass
+        writer_t.join(timeout=30.0)
+        stop_evt.set()
+        reader_t.join(timeout=5.0)
+        if worker_err:
+            raise worker_err[0]
+
+    chain_desc = " → ".join(label for label, _, _, _ in planned)
+    note = f"{in_w}x{in_h} → {out_w}x{out_h}，共 {done} 帧，多级流水线：{chain_desc}"
     return out_w, out_h, note
 
 

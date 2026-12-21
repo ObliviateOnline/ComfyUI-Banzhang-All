@@ -53,6 +53,7 @@ export function buildTrim({ slot, isVideo, media, commit }) {
     const drawWhenReady = () => peaksFor(slot.file).then((pk) => {
       if (wave.isConnected) drawWave(wave, pk);   /* 卡已淘汰就别画了 */
     });
+    wave.__gmrRedraw = drawWhenReady;
     if (window.requestIdleCallback) {
       window.requestIdleCallback(drawWhenReady, { timeout: 300 });
     } else {
@@ -63,10 +64,15 @@ export function buildTrim({ slot, isVideo, media, commit }) {
       ro.observe(track);
     } catch (e) { /* 旧浏览器：静态绘制即可 */ }
   }
-  /* 卡被增量缓存淘汰/销毁时必须断开观察器：旧实现每次重建修剪条都新建一个
-     ResizeObserver 且从不 disconnect，反复切段会累积大量死观察器，画布尺寸
-     一变全部触发回调（脱离 DOM 的 canvas 也空跑）——「越切越卡」的泄漏点。 */
-  wrap.__gcastDestroy = () => { try { ro && ro.disconnect(); } catch (e) {} };
+  /* 销毁清理列表：收集本条修剪条所有观察器、rAF、试听态与拖拽全局监听。 */
+  const cleanups = [];
+  wrap.__gcastDestroy = () => {
+    try { ro && ro.disconnect(); } catch (_) {}
+    if (raf) { cancelAnimationFrame(raf); raf = 0; }
+    if (seekReq) { cancelAnimationFrame(seekReq); seekReq = 0; }
+    if (media && !media.paused) { try { media.pause(); } catch (_) {} }
+    for (const fn of cleanups.splice(0)) { try { fn(); } catch (_) {} }
+  };
 
   /* 只播放选区，到达终点即停 */
   let raf = 0;
@@ -153,14 +159,18 @@ export function buildTrim({ slot, isVideo, media, commit }) {
     };
     const move = (e) => { if (!dragging) return; e.preventDefault(); e.stopPropagation(); apply(e.clientX); };
     const moveMouse = (e) => { if (dragging) apply(e.clientX); };
-    const up = (e) => {
-      if (!dragging) return;
+    const detachDrag = () => {
       dragging = false;
-      try { handle.releasePointerCapture(e.pointerId); } catch (_) {}
       document.removeEventListener("pointermove", move, true);
       document.removeEventListener("pointerup", up, true);
       document.removeEventListener("mousemove", moveMouse, true);
       document.removeEventListener("mouseup", up, true);
+    };
+    cleanups.push(detachDrag);
+    const up = (e) => {
+      if (!dragging) return;
+      try { handle.releasePointerCapture(e.pointerId); } catch (_) {}
+      detachDrag();
       commit();
     };
     handle.addEventListener("pointerdown", (e) => {
@@ -205,15 +215,19 @@ export function buildTrim({ slot, isVideo, media, commit }) {
     };
     const sMove = (e) => { if (!sliding) return; e.preventDefault(); e.stopPropagation(); place(e.clientX); };
     const sMoveMouse = (e) => { if (sliding) place(e.clientX); };
-    const sUp = (e) => {
-      if (!sliding) return;
+    const detachSlide = () => {
       sliding = false;
       track.classList.remove("sliding");
-      try { track.releasePointerCapture(e.pointerId); } catch (_) {}
       document.removeEventListener("pointermove", sMove, true);
       document.removeEventListener("pointerup", sUp, true);
       document.removeEventListener("mousemove", sMoveMouse, true);
       document.removeEventListener("mouseup", sUp, true);
+    };
+    cleanups.push(detachSlide);
+    const sUp = (e) => {
+      if (!sliding) return;
+      try { track.releasePointerCapture(e.pointerId); } catch (_) {}
+      detachSlide();
       commit();
     };
     track.addEventListener("pointerdown", (e) => {

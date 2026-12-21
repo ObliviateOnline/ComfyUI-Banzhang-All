@@ -249,6 +249,9 @@ export const tempKeyOf = (shot) => TEMP_PREFIX + (String(shot || "") || "?");
 export const isTempKey = (k) => String(k || "").startsWith(TEMP_PREFIX);
 
 const _pushes = new Map();
+export function hasPendingSegWrite(name, cid) {
+  return !!(name && cid && _pushes.has(ck(name, cid)));
+}
 export async function flushSegWrites(name, cid) {
   const pending = _pushes.get(ck(name, cid));
   if (pending) await pending.catch(() => {});

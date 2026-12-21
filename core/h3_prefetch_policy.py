@@ -273,8 +273,10 @@ class _Budget:
         self.limit = limit * MIB
         self.headroom = headroom * MIB
         self.shares = {}
+        self.probe = None
+        self.returned = 0
 
-    def apply(self, model, *, adaptive=False):
+    def apply(self, model, *, adaptive=False, elastic=False):
         arenas = {}
         for block in model.blocks:
             for module in block.modules():
@@ -285,13 +287,19 @@ class _Budget:
             if adaptive:
                 LOG.warning("当前模型没有可管理的动态权重页，保留原生权重管理。")
             return
-        free, _ = torch.cuda.mem_get_info(self.device)
+        free, total = torch.cuda.mem_get_info(self.device)
+        if elastic and self.probe:
+            free = self.probe.residency(free, total, self.returned)
         loaded = sum(a.loaded_size() for a in arenas)
         # 上游模型刚卸载时 PyTorch 缓存池常攥着数 GB 空闲块，mem_get_info 看不到它们；
-        # 若算出的预算明显低于目标上限，先零代价归还空闲缓存块再重测，防止把大卡误压成几百 MB。
-        if free + loaded - self.headroom < self.limit:
+        # 智能档上限按总容量推导，桌面占用通常使其无法达到。只有缓存池值得回收才同步。
+        if free + loaded - self.headroom < self.limit and (
+                not elastic or torch.cuda.memory_reserved(self.device)
+                - torch.cuda.memory_allocated(self.device) >= 8 * PAGE):
             mm.soft_empty_cache()
-            free, _ = torch.cuda.mem_get_info(self.device)
+            free, total = torch.cuda.mem_get_info(self.device)
+            if elastic and self.probe:
+                free = self.probe.residency(free, total, self.returned)
         # 预算与整卡峰值分开：权重最多占「可用＋已驻留－激活/工作区/搬运余量」
         budget = min(self.limit, max(0, free + loaded - self.headroom))
         if adaptive and budget < PAGE * len(arenas):
@@ -302,18 +310,39 @@ class _Budget:
                      free / MIB, self.headroom / MIB)
             return
         first = not self.shares
-        total_max = sum(a.max_size for a in arenas) or 1
+        if elastic:
+            # 每区保底一页，剩余按已分配页数分摊。不能按放大过的虚拟地址容量分。
+            pages = {a: max(1, ((getattr(a, "offset", 0) or a.max_size) + PAGE - 1) // PAGE)
+                     for a in arenas}
+            remaining = max(0, budget // PAGE - len(arenas))
+            extra = sum(n - 1 for n in pages.values())
+        else:
+            total_max = sum(a.max_size for a in arenas) or 1
         changed = False
         for a in arenas:
-            share = max(PAGE, int(budget * a.max_size / total_max) // PAGE * PAGE)
+            if elastic:
+                count = pages[a] - 1
+                take = min(count, remaining * count // max(1, extra))
+                share = (1 + take) * PAGE
+                remaining -= take
+                extra -= count
+            else:
+                share = max(PAGE, int(budget * a.max_size / total_max) // PAGE * PAGE)
+            previous = self.shares.get(a)
             self.shares[a] = share
             a.set_watermark_limit(share)
             # 重新加载会 prioritize 抬回水位；只在水位越界时才降（降水位会同步 CUDA）
-            if a.get_watermark() * PAGE > share:
+            current = a.get_watermark() * PAGE
+            if current > share:
                 before = a.loaded_size()
                 a.set_watermark(share)
                 LOG.info("权重驻留预算：常驻 %.0f -> %.0f MiB（预算 %.0f MiB，余量 %.0f MiB）。",
                          before / MIB, a.loaded_size() / MIB, share / MIB, self.headroom / MIB)
+                changed = True
+            elif elastic and previous is not None and share > previous and current < share:
+                # 只放宽本次采样自己压低的水位。由宿主按需填页，不主动复制模型。
+                a.set_watermark(share)
+                LOG.info("权重驻留预算回升：%.0f → %.0f MiB。", current / MIB, share / MIB)
                 changed = True
         if first and not changed:
             LOG.info("权重驻留预算 %.0f MiB 不低于当前常驻 %.0f MiB，本次无需回收。",

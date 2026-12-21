@@ -453,7 +453,7 @@ export function installCards(ui) {
      再也压不住；同时吼一声，让人去硬刷新把全套样式拿全。样式正常时零成本
      （三次 getComputedStyle），补过的值与 RACK_CSS 里的规则逐字一致，硬刷新
      后视觉无差异。 */
-  const MED_COLS = "repeat(auto-fit, minmax(180px, 1fr))";
+  const MED_COLS = "repeat(auto-fit, minmax(210px, 1fr))";
   function healOne(grid, cols) {
     if (!grid || !grid.isConnected) return false;   // 没上文档算不出样式，别误诊
     let cs = null;
@@ -477,4 +477,12 @@ export function installCards(ui) {
     }
     return bad.length;
   }
+
+  ui.destroyCards = () => {
+    if (heavyObs) { try { heavyObs.disconnect(); } catch (_) {} heavyObs = null; }
+    for (const kind of ["videos", "audios"]) {
+      for (const hit of mediaCardCache[kind].values()) destroyEntry(hit);
+      mediaCardCache[kind].clear();
+    }
+  };
 }
