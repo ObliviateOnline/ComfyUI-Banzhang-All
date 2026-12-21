@@ -39,18 +39,6 @@ The codes below are **donation QR codes**; the WeChat QR code in "Contact & Upda
 
 <a href="assets/omni-model-loader.png"><img src="assets/omni-model-loader.png" width="560" alt="Omni Model Loader"></a>
 
-**Music-video production**: 4-segment continuation with audio waveform alignment, beat-based shot planning and per-segment preview.
-
-<a href="assets/mv-studio.png"><img src="assets/mv-studio.png" width="560" alt="MV production"></a>
-
-**Image-driven generation**: multi-image references flow through Director Studio to drive H3 video output.
-
-<a href="assets/image-driven.jpg"><img src="assets/image-driven.jpg" width="560" alt="Image-driven generation"></a>
-
-**Seamless multi-segment continuation**: timeline-aligned chaining with per-segment parameters and one-click full-film render.
-
-<a href="assets/seamless-continuation.jpg"><img src="assets/seamless-continuation.jpg" width="560" alt="Seamless multi-segment continuation"></a>
-
 ## External Components & Licenses
 
 - **Model mirrors**: the author keeps all models required by this pack in one place, ready to download:
@@ -261,18 +249,6 @@ Please open a GitHub Issue and include your ComfyUI version plus the last lines 
 **万能模型中枢**：UNet、CLIP、视频 VAE 与音频 VAE 四路加载集中在一个节点，并自动识别与路由。
 
 <a href="assets/omni-model-loader.png"><img src="assets/omni-model-loader.png" width="560" alt="万能模型中枢"></a>
-
-**MV 视频制作**：4 段续写配合音频波形，按节拍排片与逐段预览。
-
-<a href="assets/mv-studio.png"><img src="assets/mv-studio.png" width="560" alt="MV 视频制作"></a>
-
-**图片驱动生成**：多张参考图经导演台驱动 H3 视频产出。
-
-<a href="assets/image-driven.jpg"><img src="assets/image-driven.jpg" width="560" alt="图片驱动生成"></a>
-
-**多段无缝续接**：时间轴对齐续写，逐段参数独立，一键渲染全片。
-
-<a href="assets/seamless-continuation.jpg"><img src="assets/seamless-continuation.jpg" width="560" alt="多段无缝续接"></a>
 
 ## 外部组件与许可说明
 
