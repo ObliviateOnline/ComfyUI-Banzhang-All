@@ -69,6 +69,12 @@ Three ready-to-use workflows live in [`workflows/`](workflows/) — download a J
 
 ## Changelog
 
+### v2.2.5 — 2026-12-21
+
+- New: **per-stage live film collection** — each finished segment is archived to the timeline and monitor immediately, with the stage indicator updating live.
+- Fixed: **Upscale Pro stage orchestration** — disabling pass 1 while enabling pass 2/3 no longer fails archive-stage resolution; `BanZhang_MMH3_UpscalePro` is now recognized by decode and ticket logic.
+- Updated: **README UI previews** — added Tela engine, Omni Model Loader and a combined Director Studio / Desk / Media Rack screenshot; removed five outdated preview images.
+
 ### v2.2.4 — 2026-12-21
 
 - New: **RTX multi-stage refinement** — 1–3 GPU stages with VRAM-aware loading, parallel streaming and H.264 preview output.
@@ -279,6 +285,12 @@ Please open a GitHub Issue and include your ComfyUI version plus the last lines 
 [`workflows/`](workflows/) 目录提供三个成品工作流，下载 JSON 直接拖进 ComfyUI 即可使用：标准三采、Tela 三采引擎、ACE Music 一键流。
 
 ## 更新日志
+
+### v2.2.5 — 2026-12-21
+
+- 新增：**逐阶实时收片** —— 每段成片落盘后立即进时间轴与监视器，阶段状态灯同步刷新。
+- 修复：**终极放大 Pro 阶段编排** —— 关一采开二采／三采不再报存档档位判定失败；`BanZhang_MMH3_UpscalePro` 已纳入解码与票据识别。
+- 更新：**README 界面预览** —— 新增 Tela 引擎、万能模型中枢与导演台／文案台／媒体架三栏总览图，移除五张旧预览图。
 
 ### v2.2.4 — 2026-12-21
 

@@ -237,8 +237,9 @@ export function planExecution(output, snapshot, options) {
       }
     }
     for (const e of edgesInto(id)) {
-      // 放大参数的顺序等待只约束本次在跑的一采，读档任务不依赖它。
-      if (nodes[id]?.class_type === "BanZhang_MMH3_UpscaleParams" && e.name === "🔗 顺序等待"
+      // 放大参数 / 终极放大 Pro 的顺序等待只约束本次在跑的上游阶段，关闭上游或读档任务不依赖它。
+      if ((nodes[id]?.class_type === "BanZhang_MMH3_UpscaleParams"
+        || nodes[id]?.class_type === "BanZhang_MMH3_UpscalePro") && e.name === "🔗 顺序等待"
         && (off.has(e.from) || archivedFirst.size && firstMembers.has(e.from))) {
         delete spec.inputs[e.name];
         continue;

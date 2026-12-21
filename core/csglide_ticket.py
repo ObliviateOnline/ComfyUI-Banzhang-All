@@ -305,7 +305,7 @@ def ticket_from_prompt(prompt, node_id=None):
 #   0 个 → s1（一采）；1 个 → s2（二采）；≥2 个 → s3（三采-latent，复用终极放大）。
 # 三采 RelayVSR 是像素域超分、不接 latent 到解码，天然不进这个判定（它的 s3
 # 由收片方 _declare_film_identity 认出 RelayVSR 自报）。
-UPSCALE_TYPES = ("BanZhang_MMH3_Upscale",)
+UPSCALE_TYPES = ("BanZhang_MMH3_Upscale", "BanZhang_MMH3_UpscalePro")
 
 # 导演台各输出口「本身已是第几采」（用放大个数表示的基阶段）。
 # 单阶段提交时上游历史在导演台读档口被截断，纯数可见放大个数会少算 —— 读档口

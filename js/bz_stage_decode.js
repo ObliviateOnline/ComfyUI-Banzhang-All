@@ -12,7 +12,7 @@
  * 本模块只读图、不改图，纯函数，可独立自测。改接线在 bz_stage_orchestrator.js。
  */
 
-export const UPSCALE_TYPES = ["BanZhang_MMH3_Upscale"];
+export const UPSCALE_TYPES = ["BanZhang_MMH3_Upscale", "BanZhang_MMH3_UpscalePro"];
 export const CAST_TYPES = ["CSGlideCastCS", "CSGlideCastLegacyCS"];
 /* 导演台各输出口「本身已是第几采」（放大个数表示的基阶段）。
  * 口号按 RETURN_TYPES 序号（nodes/csglide_cast.py）：3 潜空间(活一采)=0、
