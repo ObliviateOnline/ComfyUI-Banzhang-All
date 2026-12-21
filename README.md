@@ -31,6 +31,10 @@ The codes below are **donation QR codes**; the WeChat QR code in "Contact & Upda
 
 <a href="assets/director-studio.jpg"><img src="assets/director-studio.jpg" width="560" alt="H3 Director Studio"></a>
 
+**Tela three-pass engine**: a compact control room for model and LoRA assets, sampling, Sigmas, VRAM budget and live render status.
+
+<a href="assets/tela-engine.png"><img src="assets/tela-engine.png" width="560" alt="Tela three-pass engine"></a>
+
 **H3 Desk + Media Rack**: segmented script editing and reference asset management.
 
 <a href="assets/desk-media-rack.png"><img src="assets/desk-media-rack.png" width="560" alt="H3 Desk & Media Rack"></a>
@@ -249,6 +253,10 @@ Please open a GitHub Issue and include your ComfyUI version plus the last lines 
 **H3 导演台**：多段续写、成片监视、时间轴与参数集中在一处。
 
 <a href="assets/director-studio.jpg"><img src="assets/director-studio.jpg" width="560" alt="H3 导演台"></a>
+
+**Tela 三采引擎**：模型与 LoRA 资产、采样、Sigma 曲线、显存预算与实时渲染状态集中在一个紧凑面板。
+
+<a href="assets/tela-engine.png"><img src="assets/tela-engine.png" width="560" alt="Tela 三采引擎"></a>
 
 **H3 文案台 ＋ H3 媒体架**：分段文案编辑与参考素材管理。
 
