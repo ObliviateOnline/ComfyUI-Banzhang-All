@@ -27,17 +27,17 @@ The codes below are **donation QR codes**; the WeChat QR code in "Contact & Upda
 
 ## UI Preview
 
-**H3 Director Studio**: multi-segment continuation, final-film monitor, timeline and parameters in one place.
+**H3 Director Studio + Desk + Media Rack**: multi-segment continuation, final-film monitor, script editing and reference asset management in one workflow.
 
-<a href="assets/director-studio.jpg"><img src="assets/director-studio.jpg" width="560" alt="H3 Director Studio"></a>
+<a href="assets/three-panels.png"><img src="assets/three-panels.png" width="560" alt="H3 Director Studio, Desk and Media Rack"></a>
 
 **Tela three-pass engine**: a compact control room for model and LoRA assets, sampling, Sigmas, VRAM budget and live render status.
 
 <a href="assets/tela-engine.png"><img src="assets/tela-engine.png" width="560" alt="Tela three-pass engine"></a>
 
-**H3 Desk + Media Rack**: segmented script editing and reference asset management.
+**Omni Model Loader**: UNet, CLIP, video VAE and audio VAE loading in one node, with automatic compatibility routing.
 
-<a href="assets/desk-media-rack.png"><img src="assets/desk-media-rack.png" width="560" alt="H3 Desk & Media Rack"></a>
+<a href="assets/omni-model-loader.png"><img src="assets/omni-model-loader.png" width="560" alt="Omni Model Loader"></a>
 
 **Music-video production**: 4-segment continuation with audio waveform alignment, beat-based shot planning and per-segment preview.
 
@@ -250,17 +250,17 @@ Please open a GitHub Issue and include your ComfyUI version plus the last lines 
 
 ## 界面预览
 
-**H3 导演台**：多段续写、成片监视、时间轴与参数集中在一处。
+**H3 导演台 ＋ 文案台 ＋ 媒体架**：多段续写、成片监视、分段文案编辑与参考素材管理在同一条工作流里。
 
-<a href="assets/director-studio.jpg"><img src="assets/director-studio.jpg" width="560" alt="H3 导演台"></a>
+<a href="assets/three-panels.png"><img src="assets/three-panels.png" width="560" alt="H3 导演台、文案台与媒体架"></a>
 
 **Tela 三采引擎**：模型与 LoRA 资产、采样、Sigma 曲线、显存预算与实时渲染状态集中在一个紧凑面板。
 
 <a href="assets/tela-engine.png"><img src="assets/tela-engine.png" width="560" alt="Tela 三采引擎"></a>
 
-**H3 文案台 ＋ H3 媒体架**：分段文案编辑与参考素材管理。
+**万能模型中枢**：UNet、CLIP、视频 VAE 与音频 VAE 四路加载集中在一个节点，并自动识别与路由。
 
-<a href="assets/desk-media-rack.png"><img src="assets/desk-media-rack.png" width="560" alt="H3 文案台与媒体架"></a>
+<a href="assets/omni-model-loader.png"><img src="assets/omni-model-loader.png" width="560" alt="万能模型中枢"></a>
 
 **MV 视频制作**：4 段续写配合音频波形，按节拍排片与逐段预览。
 

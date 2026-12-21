@@ -2591,6 +2591,112 @@ def _identity_from_history(entry):
 
 
 @chainlocked
+def collect_stage_live(name, cid, stage, src_path, graph, node_id=""):
+    """单阶段出片即实时入档：一采落盘立刻进时间轴与监视器，二采/三采落盘自动替换。
+
+    与整轮收片 collect_run 分工明确：
+    · 本函数在视频合并节点落盘后立即执行，只登记当前刚完成的阶段片、推进当前阶段
+      并刷新 clip.film 与前端监视器；
+    · 不写 run_receipt、不发 run_collected（避免整图尚未跑完就误触发「自动推送整片」
+      或挡住整轮结束时的正式 collect_run 幂等回执）。
+    """
+    name = str(name or "").strip()
+    cid = str(cid or "").strip()
+    stage = str(stage or "").strip()
+    if not name or not cid or not is_valid_stage(stage):
+        return None
+    if not src_path or not os.path.isfile(src_path):
+        return None
+    graph = graph if isinstance(graph, dict) else {}
+
+    group_mode = False
+    for _spec in graph.values():
+        if isinstance(_spec, dict) and _spec.get("class_type") == "CSGlideCastCS":
+            raw = (_spec.get("inputs") or {}).get("h3_data")
+            if isinstance(raw, str) and raw.strip():
+                try:
+                    _hd = json.loads(raw)
+                    if _hd.get("push_film_latent") is True:
+                        return None
+                    _sf = _hd.get("stage_flow") or {}
+                    group_mode = bool(isinstance(_sf, dict) and _sf.get("stages"))
+                except Exception:
+                    group_mode = False
+            break
+
+    chain_doc = load_chain(name) or {}
+    if cid not in [str(c) for c in (chain_doc.get("order") or [])]:
+        return None
+    meta = load_clip(name, cid)
+    if meta is None:
+        return None
+
+    from .core.csglide_ticket import prompt_fingerprint
+    take = _take_for_fingerprint(
+        meta,
+        prompt_fingerprint(graph),
+        any((s or {}).get("class_type") == "BanZhang_H3VAEDecodeFast" for s in graph.values()),
+    )
+    is_current_take = take == max(1, int(meta.get("current_take") or 1))
+
+    cont_path = clip_cont(name, cid, take, stage)
+    if not os.path.isfile(cont_path):
+        if stage == "s3":
+            for lower in ("s2", "s1"):
+                cp = clip_cont(name, cid, take, lower)
+                if os.path.isfile(cp):
+                    cont_path = cp
+                    break
+            else:
+                return None
+        else:
+            return None
+
+    dest = clip_film(name, cid, take, stage)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    if os.path.abspath(src_path) != os.path.abspath(dest):
+        shutil.copy2(src_path, dest)
+    vinfo = probe_film_info(dest)
+    frames = int(vinfo.get("frames") or 0)
+    if frames <= 0:
+        return None
+
+    take_params = dict(meta.get("take_params") or {})
+    rec = dict(take_params.get(str(take)) or {})
+    films = dict(rec.get("films") or {})
+    films[_film_key(stage)] = dest
+    rec.update({
+        "source_node": str(node_id or ""),
+        "role": "segment_film",
+        "w": int(vinfo.get("width") or 0),
+        "h": int(vinfo.get("height") or 0),
+        "cont_saved": cont_path,
+        "cont_saved_of": cid,
+        "films": films,
+    })
+    take_params[str(take)] = rec
+    update_clip(name, cid, {"take_params": take_params})
+
+    if group_mode and is_current_take and current_stage(name) != stage:
+        try:
+            set_stage(name, stage)
+        except Exception as exc:
+            print("[H3 档案] 逐阶实时收片切阶段到 %s 失败：%s" % (stage, exc))
+
+    if is_current_take:
+        clip_from, clip_to, head_trim = _span_of(name, cid)
+        show_path = film_pick(name, cid, take, stage, fallback=dest)
+        set_film(name, cid, show_path, frames=frames,
+                 head=_compute_film_head(clip_from, clip_to, frames,
+                                         head_trim=head_trim))
+
+    ws_broadcast("film", name, cid, stage=stage, take=take, live=True)
+    schedule_prewarm(name)
+    print("[H3 档案] 逐阶实时收片：%s / %s（%s, v%d, %d 帧）" % (name, cid, stage, take, frames))
+    return {"stage": stage, "take": take, "path": dest, "frames": frames}
+
+
+@chainlocked
 def collect_run(name, cid, prompt_id):
     """按 prompt_id 从服务端历史中确认本次分段片，统一归档并写中央回执。
 

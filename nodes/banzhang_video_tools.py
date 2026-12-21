@@ -1369,6 +1369,22 @@ def _declare_film_identity(prompt, node_id):
             "bz_arch_why": "存档节点已并入 VAE 快速解码，改按阶段认片"}
 
 
+def _try_live_collect_stage(declare, file_path, prompt_data, node_id):
+    """分段片落盘后立刻推送到导演台档案，让时间轴和监视器逐阶实时更新。"""
+    if not isinstance(declare, dict) or declare.get("bz_role") != "segment":
+        return
+    name = declare.get("bz_name") or ""
+    cid = declare.get("bz_cid") or ""
+    stage = declare.get("bz_stage") or ""
+    if not (name and cid and stage and file_path):
+        return
+    try:
+        from .. import csglide_chain as _cc
+        _cc.collect_stage_live(name, cid, stage, file_path, prompt_data, node_id=str(node_id or ""))
+    except Exception as _exc:
+        print("[H3 档案] 逐阶实时收片跳过（%s / %s）：%s" % (cid, stage, _exc))
+
+
 提示音静音项 = "🔇 不播放提示音"
 
 
@@ -1597,6 +1613,7 @@ class banzhangVideoCombine:
             abs_path = ""
 
         _declare = _declare_film_identity(prompt_data, node_id)
+        _try_live_collect_stage(_declare, file_path, prompt_data, node_id)
         return {
             "ui": {
                 "painter_output": [dict(
@@ -2202,6 +2219,7 @@ class banzhangVideoCombine:
         detail_report = self._出片报告(ctx)
         self._响提示音(ctx["提示音"])
         _declare = _declare_film_identity(ctx["prompt"], ctx["node_id"])
+        _try_live_collect_stage(_declare, ctx["file_path"], ctx["prompt"], ctx["node_id"])
         return {
             "ui": {
                 "painter_output": [dict(

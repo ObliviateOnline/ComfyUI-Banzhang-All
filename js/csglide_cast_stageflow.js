@@ -392,7 +392,14 @@ export function installStageFlowUI(ui) {
       return;
     }
     /* 自动收片在后台线程完成（晚于 execution_success），收到落盘事件后再刷新
-       阶段状态灯，消除状态灯停在「待运行」的竞态。 */
+       阶段状态灯，消除状态灯停在「待运行」的竞态。
+       逐阶实时收片（live: true）发生在一采/二采/三采刚写盘时：立即撤掉采样遮罩并
+       同步拓扑选中态，让监视器与时间轴第一时间展示刚出片的阶段成片。 */
+    if (d.type === "film" && d.live) {
+      try { ui.clearLive?.(); } catch (_) {}
+      void refreshFiles({ syncSelection: true });
+      return;
+    }
     if (d.type === "run_collected" || d.type === "film" || d.type === "stage" || d.type === "clip_updated") {
       void refreshFiles();
     }
