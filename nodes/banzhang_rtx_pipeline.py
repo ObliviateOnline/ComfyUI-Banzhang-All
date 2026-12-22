@@ -80,16 +80,27 @@ class _GpuStreamEncoder(StreamEncoder):
             super().__init__(width, height, fps, audio_input, source_video, n_frames)
             return
 
+        fps_frac = Fraction(fps)
+        # 每秒 1 个关键帧 + 禁用 B 帧重排（无负 DTS），防止 2.8K~5K 高分辨率视频在浏览器预览黑屏或卡死
+        gop = str(max(12, min(48, int(round(float(fps_frac) or 24.0)))))
         caps = _detect_nvenc_encoders(ffmpeg)
         # H.264 NVENC 硬件上限 4096x4096；超过 4K 改用高速 libx264（避免 H.265 在浏览器预览黑屏）
         if max(int(width), int(height)) <= 4096 and "h264_nvenc" in caps:
             codec_label = "h264_nvenc(GPU硬编)"
-            v_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19", "-b:v", "0"]
+            v_args = [
+                "-c:v", "h264_nvenc", "-preset", "p4", "-profile:v", "high",
+                "-rc", "vbr", "-cq", "20", "-b:v", "0",
+                "-maxrate", "20M", "-bufsize", "40M",
+                "-g", gop, "-bf", "0", "-forced-idr", "1",
+            ]
         else:
             codec_label = "libx264_veryfast(H.264高速)"
-            v_args = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
+            v_args = [
+                "-c:v", "libx264", "-preset", "veryfast", "-profile:v", "high",
+                "-crf", "18", "-maxrate", "30M", "-bufsize", "60M",
+                "-g", gop, "-bf", "0",
+            ]
 
-        fps_frac = Fraction(fps)
         self.width = int(width)
         self.height = int(height)
         self.source = None

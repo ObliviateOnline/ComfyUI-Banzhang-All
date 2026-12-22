@@ -271,7 +271,7 @@ class CSGlideH3MediaRack:
                     stat = None
                 stamps.append((ref, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
                               if stat else (ref, None))
-        return json.dumps([rack_data, stamps], ensure_ascii=False)
+        return json.dumps([data, stamps], ensure_ascii=False, sort_keys=True)
 
 
 class CSGlideMediaRackVideoFrames:

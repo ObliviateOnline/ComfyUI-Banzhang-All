@@ -142,10 +142,11 @@ def _release_aimdo_vbar(aggressive: bool = True) -> tuple[int, int]:
 
     freed = 0
     n = 0
+    seen = set()
     try:
         loaded = list(comfy.model_management.current_loaded_models)
     except Exception:
-        return 0, 0
+        loaded = []
 
     for lm in loaded:
         patcher = getattr(lm, "model", None)
@@ -154,14 +155,46 @@ def _release_aimdo_vbar(aggressive: bool = True) -> tuple[int, int]:
         # 这里只回收驻留页，模型由后续的 unload_all_models 统一卸载。
         try:
             vbar = patcher._vbar_get()
-            if vbar is None:
+            if vbar is None or id(vbar) in seen:
                 continue
+            seen.add(id(vbar))
             released = vbar.free_memory(1 << 62)
             if released > 0:
                 freed += released
                 n += 1
         except Exception as e:
             print(f"[净化] ⚠️ VBAR 驻留页回收失败：{e}")
+
+    # 兜底扫描：已从 current_loaded_models 摘出、但仍被节点输出缓存持有的存活 ModelVBAR
+    # 不会出现在上面的列表里，必须从存活对象中补扫回收，否则会长期留底数 GB 专用显存。
+    if aggressive:
+        try:
+            import comfy_aimdo.model_vbar as mvbar
+            vbar_cls = getattr(mvbar, "ModelVBAR", None)
+            if isinstance(vbar_cls, type):
+                ghost_n = 0
+                ghost_freed = 0
+                for obj in gc.get_objects():
+                    if not isinstance(obj, vbar_cls) or id(obj) in seen:
+                        continue
+                    seen.add(id(obj))
+                    if not getattr(obj, "_ptr", None):
+                        continue
+                    try:
+                        if obj.loaded_size() <= 0:
+                            continue
+                        released = obj.free_memory(1 << 62)
+                        if released > 0:
+                            ghost_freed += released
+                            ghost_n += 1
+                    except Exception:
+                        pass
+                if ghost_n > 0:
+                    freed += ghost_freed
+                    n += ghost_n
+                    print(f"[净化] 👻 回收离群 VBAR 驻留页：{ghost_n} 个 / 约 {ghost_freed/1024**3:.2f} GB")
+        except Exception:
+            pass
 
     # 收尾：让 aimdo 立刻回收已释放的页，并复位水位线（否则它会按旧水位继续占）
     if aggressive and n:
@@ -176,6 +209,52 @@ def _release_aimdo_vbar(aggressive: bool = True) -> tuple[int, int]:
             aimdo_control.analyze()
         except Exception:
             pass
+    return n, freed
+
+
+def _release_aimdo_pinned_ram() -> tuple[int, int]:
+    """释放动态模型在主机侧钉住的 AIMDO 锁页内存（HostBuffer）。
+
+    Windows 下 SetProcessWorkingSetSize 裁不动 cudaHostRegister 锁页内存；
+    只有调 partially_unload_ram(1e32) 才会真正把 10 GB 级锁页与共享 GPU 内存还给系统。
+    权重仍在原 safetensors 中，下次运行可自动按需读回，完全可逆。
+    """
+    if not aimdo_enabled():
+        return 0, 0
+    cls = _dynamic_patcher_class()
+    if cls is None:
+        return 0, 0
+    freed = 0
+    n = 0
+    seen = set()
+    candidates = []
+    try:
+        for lm in list(comfy.model_management.current_loaded_models):
+            patcher = getattr(lm, "model", None)
+            if isinstance(patcher, cls) and id(patcher) not in seen:
+                seen.add(id(patcher))
+                candidates.append(patcher)
+    except Exception:
+        pass
+    try:
+        for obj in gc.get_objects():
+            if isinstance(obj, cls) and id(obj) not in seen:
+                seen.add(id(obj))
+                candidates.append(obj)
+    except Exception:
+        pass
+    for patcher in candidates:
+        try:
+            if not getattr(patcher, "is_dynamic", lambda: False)():
+                continue
+            r = int(patcher.partially_unload_ram(1e32) or 0)
+            if r > 0:
+                freed += r
+                n += 1
+        except Exception:
+            pass
+    if n > 0:
+        print(f"[净化] 🔓 释放主机锁页内存：{n} 个模型 / 约 {freed/1024**3:.2f} GB")
     return n, freed
 
 
@@ -644,12 +723,24 @@ def 执行深度清理(卸载模型=True, 清理缓存=True, 裁工作集_=False
             # _release_aimdo_vbar 的循环源就是这个列表 —— 放在 unload 后面调，
             # 列表已空，永远返回 0 个 0 字节（20261112 用户报「开了卸载也卸不掉」
             # 正是顺序反了：先摘了清单，腾页找不到模型）。先收页，再让 unload 摘 patcher。
+            if 裁工作集_:
+                try:
+                    _release_aimdo_pinned_ram()
+                except Exception as e:
+                    print(f"[净化] ⚠️ 锁页内存回收出错: {e}")
+
             try:
                 un, fr = _release_aimdo_vbar(aggressive=True)
                 卸载页数 += un
                 释放字节 += fr
             except Exception as e:
                 print(f"[净化] ⚠️ VBAR 回收出错: {e}")
+
+            if hasattr(模型管理器, "reset_cast_buffers"):
+                try:
+                    模型管理器.reset_cast_buffers()
+                except Exception:
+                    pass
 
             模型管理器.unload_all_models()
             try:
@@ -770,8 +861,24 @@ class BanZhang_VRAM_Cleaner_Node:
         except Exception:
             pass
 
+        aimdo_left = ""
+        try:
+            if aimdo_enabled():
+                import comfy_aimdo.control as _aimdo_ctl
+                _aimdo_bytes = int(_aimdo_ctl.get_total_vram_usage())
+                aimdo_left = f" | AIMDO剩余: {_aimdo_bytes/1024**3:.2f} GB"
+        except Exception:
+            pass
+        torch_left = ""
+        try:
+            if torch.cuda.is_available():
+                _torch_bytes = int(torch.cuda.memory_reserved())
+                torch_left = f" | Torch剩余: {_torch_bytes/1024**3:.2f} GB"
+        except Exception:
+            pass
         print(f"✨ [班长净化 v7.0] 结束 | VRAM: {gpu_used_after:.2f} GB | 释放: {gpu_diff:.2f} GB"
-              f" | VBAR卸载: {vbar_unloaded} 个 / 约 {vbar_freed/1024**3:.2f} GB")
+              f" | VBAR卸载: {vbar_unloaded} 个 / 约 {vbar_freed/1024**3:.2f} GB"
+              f"{aimdo_left}{torch_left}")
         if 内存前:
             print(f"   🧠 内存工作集: {内存前/1024**3:.2f} → {内存后/1024**3:.2f} GB"
                   f" | 释放: {(内存前-内存后)/1024**3:.2f} GB\n")

@@ -939,7 +939,8 @@ def sprite_jpeg(path: str, cols: int = SPRITE_COLS, cell_w: int = THUMB_WIDTH,
 
     with av.open(path) as c:
         v = c.streams.video[0]
-        v.thread_type = "AUTO"
+        # 后台抽缩略图禁用 FFmpeg frame-threading（AUTO 会起多线程帧解码，遇异常码流易与 GIL 死锁）
+        v.thread_type = "NONE"
         fps = _fps_of(v)
         total = int(getattr(v, "frames", 0) or 0)
         if not total and getattr(c, "duration", None):

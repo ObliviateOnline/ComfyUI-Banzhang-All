@@ -5082,8 +5082,36 @@ def _audio_driver_stamp(raw):
 def first_stage_external_inputs(class_type, inputs, name, cid):
     """补齐中央库和素材中影响一采、但不直接出现在画布上的输入。"""
     if class_type == "CSGlideH3MediaRackCS" and isinstance(inputs.get("rack_data"), str):
-        from .csglide_media_rack import CSGlideH3MediaRack
-        return CSGlideH3MediaRack.IS_CHANGED(inputs["rack_data"])
+        from .csglide_media_rack import CSGlideH3MediaRack, parse_rack_data
+        raw_rack = inputs["rack_data"]
+        # 仅保留当前段实际参与执行的白名单字段，剥离全片 segs/cur/chain 等缓存，
+        # 避免多段运行或切段后关闭一采开二采误报「#257 一采上游输入已变化」。
+        inputs["rack_data"] = parse_rack_data(raw_rack)
+        return CSGlideH3MediaRack.IS_CHANGED(raw_rack)
+    if class_type == "CSGlideDeskCS" and isinstance(inputs.get("desk_data"), str):
+        # 仅保留当前段实际影响输出文本的字段，剥离其他段 segs 与前端元数据。
+        if inputs.get("外接提示词") is not None:
+            inputs["desk_data"] = {"external": True}
+        else:
+            try:
+                st = json.loads(inputs["desk_data"] or "{}")
+            except Exception:
+                st = {}
+            if not isinstance(st, dict):
+                st = {}
+            segs = st.get("segs") if isinstance(st.get("segs"), dict) else {}
+            eff_cid = (st.get("chain") or {}).get("clip") or cid or ""
+            seg_present = bool(eff_cid) and eff_cid in segs
+            seg_text = str(segs.get(eff_cid) or "") if seg_present else ""
+            pending = str(st.get("pending_seg") or "") if (not seg_present and not seg_text) else ""
+            inputs["desk_data"] = {
+                "global": str(st.get("global") or ""),
+                "seg": seg_text,
+                "seg_present": seg_present,
+                "pending_seg": pending,
+                "alias": st.get("alias"),
+            }
+        return None
     if class_type not in ("CSGlideCastCS", "CSGlideCastLegacyCS"):
         return None
     from .. import csglide_chain as chain

@@ -181,17 +181,26 @@ def _smart_plan(state, model, h, options, total, free):
             or not getattr(mm, "device_supports_non_blocking", lambda _: False)(h.device)):
         streams = 0
     host = int(getattr(mm, "extra_reserved_memory", lambda: 0)() // MIB)
-    # 一次采样内记录低水位。遇压立即增大下一次预留，持续宽裕再逐渐释放。
+    # 一次采样内记录低水位：遇压立即清零回收余量并加罚，实测宽裕则按比例快速回补（适配 4 步短采样）。
     samples = state.get("free_samples")
     penalty = state.get("penalty", 0)
+    slack = state.get("slack", 0)
     floor = max(host, 512)
     if samples:
         lowest = min(samples)
         if lowest < floor:
+            slack = 0
             penalty = min(total // 4, penalty + floor - lowest + 128)
-        elif lowest > floor + 512:
-            penalty = max(0, penalty - 128)
+        elif lowest > floor + 256:
+            surplus = (lowest - floor - 128) * 3 // 4
+            if penalty > 0:
+                cut = min(penalty, surplus)
+                penalty -= cut
+                surplus -= cut
+            if surplus > 0:
+                slack = min(total // 4, slack + surplus)
     state["penalty"] = penalty
+    state["slack"] = slack
     state["free_samples"] = []
     attn = model.blocks[0].attn
     fc1 = getattr(getattr(model.blocks[0], "mlp", None), "fc1", None)
@@ -201,7 +210,8 @@ def _smart_plan(state, model, h, options, total, free):
     d = smart.decide(h.shape[0], h.shape[1], h.element_size(), attn.heads, attn.head_dim,
                      ff_width, total, free, loaded, weights, block, streams, ram,
                      host, penalty, page // MIB,
-                     prefer_vram=prefer_vram, no_nvml_pad=no_nvml_pad)
+                     prefer_vram=prefer_vram, no_nvml_pad=no_nvml_pad, slack=slack,
+                     peak_work=state.get("peak_work_mib", 0))
     state["tight"] = d.tight
     state["ram"] = ram
     state["floor_mib"] = floor
@@ -209,9 +219,14 @@ def _smart_plan(state, model, h, options, total, free):
     state["loaded_mib"] = loaded
     if ram.total > 0 and ram.spare == 0 and not state.get("ram_warned"):
         state["ram_warned"] = True
-        LOG.warning("智能显存：系统可用内存或 Windows 提交额度偏紧（可用 %d / 总量 %d MiB），"
-                    "已自动关闭预取与步间缓存；若仍闪退请增大 Windows 虚拟内存（页面文件）。",
+        LOG.warning("智能显存：系统物理可用内存偏紧（可用 %d / 总量 %d MiB），"
+                    "已自动关闭预取与步间缓存；请关闭其他高内存程序。",
                     ram.available, ram.total)
+    elif ram.total > 0 and ram.commit_spare == 0 and not state.get("commit_warned"):
+        state["commit_warned"] = True
+        LOG.warning("智能显存：Windows 虚拟内存提交额度偏紧（剩余提交 %d MiB，物理可用 %d MiB），"
+                    "已自动停用步间缓存但保留只读权重预取；若需步间缓存请增大页面文件。",
+                    ram.commit_available, ram.available)
     if not state["dynamic"] and d.tight and not state.get("static_warned"):
         state["static_warned"] = True
         LOG.warning("智能显存：当前未启用动态显存（静态加载），仅可分块降低计算峰值，"
@@ -230,7 +245,9 @@ def _prepare(state, model, h, options, small):
         mem_alloc = getattr(torch.cuda, "memory_allocated", None)
         if callable(mem_res) and callable(mem_alloc):
             cached_free = max(0, mem_res(h.device) - mem_alloc(h.device))
-            if cached_free >= 8 * policy.PAGE and free * 4 < total * 3:
+            first_step = state.get("last") is None
+            if (first_step and cached_free >= 2 * policy.PAGE) or (
+                    cached_free >= 4 * policy.PAGE and free < total - 256 * MIB):
                 soft_empty = getattr(policy.mm, "soft_empty_cache", None)
                 if callable(soft_empty):
                     soft_empty()
@@ -272,7 +289,11 @@ def _prepare(state, model, h, options, small):
             available -= sum(max(0, cap - a.loaded_size()) for a, cap in shares.items())
         else:
             available = free - max(0, state["weights_mib"] - state["loaded_mib"]) * MIB
-        allow = bool(decision.transfer and state["dynamic"] and available >= p.reserve * MIB)
+        # p.reserve 已包含 decision.transfer；留出一页对齐容差，避免 32 MiB 页边界误差误杀原生预取。
+        min_safe = (state["floor_mib"] + state["block_mib"]) * MIB
+        allow = bool(decision.transfer and state["dynamic"]
+                     and available >= min_safe
+                     and available + policy.PAGE >= p.reserve * MIB)
         opts["prefetch_dynamic_vbars"] = allow
         if not allow and p.chunks > 1 and state["dynamic"]:
             opts["bz_h3_ff_spare"] = max(0, available - (p.reserve - state["block_mib"]) * MIB)
@@ -407,11 +428,29 @@ def attach(patcher, small=False, *, mode=None, selector=None):
         if cache_obj is not None and state.get("tight"):
             cache_obj.windows.clear()
             cache_obj = None
-        if cache_obj is not None and getattr(cache_obj, "enabled", False):
-            def _run_core(_dm, _h, _t_emb, _mod_seg, _layout, _opts):
-                return original(_h, _t_emb, _mod_seg, _layout, _opts)
-            return cache_obj.run_blocks(model, _run_core, h, t_emb, mod_segments, layout, transformer_options)
-        return original(h, t_emb, mod_segments, layout, transformer_options)
+        track_peak = bool(state is not None and state.get("smart") and h.is_cuda and not torch.version.hip)
+        alloc_before = 0
+        if track_peak:
+            try:
+                alloc_before = torch.cuda.memory_allocated(h.device)
+                torch.cuda.reset_peak_memory_stats(h.device)
+            except (RuntimeError, AttributeError):
+                track_peak = False
+        try:
+            if cache_obj is not None and getattr(cache_obj, "enabled", False):
+                def _run_core(_dm, _h, _t_emb, _mod_seg, _layout, _opts):
+                    return original(_h, _t_emb, _mod_seg, _layout, _opts)
+                return cache_obj.run_blocks(model, _run_core, h, t_emb, mod_segments, layout, transformer_options)
+            return original(h, t_emb, mod_segments, layout, transformer_options)
+        finally:
+            if track_peak:
+                try:
+                    peak_delta = max(0, torch.cuda.max_memory_allocated(h.device) - alloc_before) // MIB
+                    if peak_delta > 0:
+                        prev_peak = state.get("peak_work_mib", 0)
+                        state["peak_work_mib"] = max(prev_peak, peak_delta) if prev_peak else peak_delta
+                except (RuntimeError, AttributeError):
+                    pass
 
     patcher.add_object_patch(RUN, run)
     for index, block in enumerate(blocks):

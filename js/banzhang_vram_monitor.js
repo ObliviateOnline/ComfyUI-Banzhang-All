@@ -168,7 +168,18 @@ async function purge(btn) {
         const d = await res.json();
         // 立刻用返回的读数刷新，不等 1.5 秒一次的轮询
         if (d && d.after) apply(d.after);
-        flash(btn, "已清", "done", 1500);
+        let label = "已清";
+        let tip = null;
+        if (d && d.before && d.after) {
+            const gb = (v) => (Number(v || 0) / (1024 ** 3));
+            const dv = gb(d.before.vram_used) - gb(d.after.vram_used);
+            const dr = gb(d.before.ram_used) - gb(d.after.ram_used);
+            if (dv >= 0.2) label = `显-${dv.toFixed(1)}G`;
+            else if (dr >= 0.2) label = `内-${dr.toFixed(1)}G`;
+            tip = `清理完成：显存 ${gb(d.before.vram_used).toFixed(1)}→${gb(d.after.vram_used).toFixed(1)}G`
+                + ` · 内存 ${gb(d.before.ram_used).toFixed(1)}→${gb(d.after.ram_used).toFixed(1)}G`;
+        }
+        flash(btn, label, "done", 2800, tip);
     } catch (e) {
         console.warn("[班长] 净化失败", e);
         flash(btn, "失败", "fail", 2200, "请求没发出去，或者返回的不是 JSON。详见浏览器控制台。");

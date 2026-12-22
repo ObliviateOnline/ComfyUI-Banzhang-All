@@ -1073,7 +1073,6 @@ class BanZhang_MMH3_UpscaleParams:
 
     @classmethod
     def INPUT_TYPES(cls):
-        from ..core.h3_temporal_core import list_temporal_models
         return {
             "required": {
                 # ---- 放大 ----
@@ -1106,24 +1105,9 @@ class BanZhang_MMH3_UpscaleParams:
                                                "且必须小于「每块帧数」（22 帧 ≈ 1 秒）。\n"
                                                "重叠区给相邻窗口提供共同上下文，避免窗口边缘的画面"
                                                "预测比中心弱；给得越大越连贯，但每块重复计算越多。"}),
-                "去拖影": (["关闭", "智能去拖影（推荐）", "强力去拖影"], {
-                    "default": "关闭",
-                    "tooltip": "全自动高速动作去拖影（潜空间闭环，兼容三采与导演台多段续接）：\n"
-                               "· 关闭：原样执行（默认，旧工作流零变化）\n"
-                               "· 智能去拖影（推荐）：自动检测高速动作，平静镜头 0 步跳过；"
-                               "高速段局部膨胀 2 步修完立刻还原回原帧数\n"
-                               "· 强力去拖影：更灵敏阈值，专治重度武打/急甩镜\n"
-                               "（三采自动防重复执行；缺模型时优雅跳过不报错）",
-                }),
-                "去拖影模型": (list_temporal_models(), {
-                    "tooltip": "从 ComfyUI/models/h3_temporal_models/ 读取的时间放大模型\n"
-                               "（推荐下载 minimax_h3_temporal_upscaler_4x_desmear_v2_bf16.safetensors 放入该目录）。\n"
-                               "选「自动（优先V2）」或手动指定具体模型；本机未放模型时不会红框报错，运行时自动跳过。",
-                }),
-                # ⚠ 2026-11-08 精简：本字典从 12 项降到 5 项，2026-12-15 末尾新增「去拖影」「去拖影模型」成 7 项。
+                # ⚠ 2026-11-08 精简：本字典维持 5 项核心参数。
                 #   ComfyUI 的已保存工作流按 widgets_values 的**位置**回填；
-                #   迁移由 js/banzhang_h3_upscale_params.js 的 onConfigure 按旧索引重映射完成
-                #   （5 项 / 6 项 / 9 项 / 12 项老布局），新增参数一律追加到本字典**末尾**并同步更新迁移表。
+                #   迁移由 js/banzhang_h3_upscale_params.js 的 onConfigure 按旧索引重映射完成。
             },
             "optional": {
                 # 纯连接口（不生成 widget，不影响 widgets_values 位置与旧工作流迁移）。
@@ -1140,11 +1124,8 @@ class BanZhang_MMH3_UpscaleParams:
     CATEGORY = "👨‍🏫班长/MiniMax H3"
 
     @classmethod
-    def VALIDATE_INPUTS(cls, 放大模型=None, 去拖影模型=None):
-        """接管「放大模型」与「去拖影模型」校验：
-        - 放行老工作流遗留的 ⚡ 免模型插值标签；
-        - 始终放行「去拖影模型」（即便别人电脑没下该模型也不红框阻断，运行时优雅跳过）。"""
-        _ = 去拖影模型
+    def VALIDATE_INPUTS(cls, 放大模型=None):
+        """接管「放大模型」校验，放行老工作流遗留的 ⚡ 免模型插值标签。"""
         if not isinstance(放大模型, str) or not 放大模型.strip():
             return "请先选择有效的放大模型。"
         if _is_free_model(放大模型):
@@ -1156,10 +1137,9 @@ class BanZhang_MMH3_UpscaleParams:
                 "请确认文件位于 models/latent_upscale_models 目录并刷新节点定义。")
 
     def build(self, 放大模型, 放大倍数=2.0, 显存预设="24 GB",
-              每块帧数=73, 重叠帧数=22, 去拖影="关闭", 去拖影模型="", **kwargs):
+              每块帧数=73, 重叠帧数=22, **kwargs):
         # 「🔗 顺序等待」只用于生成 ComfyUI 拓扑依赖（由 kwargs 接住但不读取）
         _ = kwargs.get("🔗 顺序等待")
-        # 2026-11-08 起界面只留 5 项，2026-12-15 末尾追加「去拖影」「去拖影模型」。
         放大 = {
             "model_name": 放大模型,
             "mode_code": "scale",
@@ -1167,8 +1147,6 @@ class BanZhang_MMH3_UpscaleParams:
             "force_unload": True, "device": "cuda",
             "pre_steps": 0, "pre_denoise": 0.4,
             "temporal_chunk": 0,
-            "desmear_mode": str(去拖影 or "关闭"),
-            "desmear_model": str(去拖影模型 or ""),
         }
 
         # 老工作流的 widgets_values 若因控件增删错位，可能把别的值塞进「显存预设」；
@@ -3124,23 +3102,6 @@ class BanZhang_MMH3_Upscale:
         relay_feather_steps = 0
         relay_s2_tail = None
 
-        # 0.5 傻瓜式潜空间闭环去拖影（由「H3 终极放大参数 -> 去拖影」触发；
-        #     只在首次进入阶段执行，通过 _bz_desmeared 标记避免三采重复跑）
-        desmeared_flag = bool(潜空间.get("_bz_desmeared", False)) if isinstance(潜空间, dict) else False
-        desmear_mode = (放大参数.get("desmear_mode", "关闭") if isinstance(放大参数, dict) else "关闭")
-        desmear_model = (放大参数.get("desmear_model", "") if isinstance(放大参数, dict) else "")
-        if desmear_mode and desmear_mode != "关闭":
-            if desmeared_flag:
-                print("[H3去拖影] 上游阶段已完成去拖影，本阶段自动跳过（避免重复计算）。")
-            else:
-                from ..core.h3_temporal_core import run_latent_closed_loop_desmear
-                video, did_desmear, _ = run_latent_closed_loop_desmear(
-                    模型, 条件, video, audio, mode=desmear_mode, seed=noise.seed,
-                    model_selection=desmear_model,
-                )
-                if did_desmear:
-                    desmeared_flag = True
-
         # 1. 内置放大（方案1A：续接段从上一段输入阶段取末尾垫头进 3D 放大，消除时间卷积边界效应）
         # 仅在显存极度紧张时才把放大结果暂放 CPU；显存充裕时全程留 GPU，消除无意义 CPU 往返。
         keep_video_cpu = False
@@ -3201,9 +3162,6 @@ class BanZhang_MMH3_Upscale:
             out_dev = comfy.model_management.intermediate_device()
             latent_skip = {"samples": comfy.nested_tensor.NestedTensor(
                 (video.to(device=out_dev), audio.to(device=out_dev)))}
-            # Bug 1 修复：仅放大不去噪提前返回时同步透传 _bz_desmeared，防止三采重复去拖影
-            if desmeared_flag:
-                latent_skip["_bz_desmeared"] = True
             if prev_video_mask is not None:
                 pm_fit = _fit_prev_mask(prev_video_mask, video)
                 latent_skip["noise_mask"] = comfy.nested_tensor.NestedTensor(
@@ -3472,8 +3430,6 @@ class BanZhang_MMH3_Upscale:
         # （避免三采/下段反复重载导致内存抖动）；仅清缓存碎片，clone 随作用域结束由 ComfyUI 自然回收。
         comfy.model_management.soft_empty_cache()
         latent_out = {"samples": comfy.nested_tensor.NestedTensor((out_v, out_a))}
-        if desmeared_flag:
-            latent_out["_bz_desmeared"] = True
         if prev_video_mask is not None and relay_lock_steps == 0:
             # 掩码保留契约：上游标好的局部保留区原样带下去，音频整段保留。
             # 跨段接力自己的临时锁头掩码不往外透传，避免干扰下游。
@@ -3544,7 +3500,6 @@ class BanZhang_MMH3_UpscalePro:
 
     @classmethod
     def INPUT_TYPES(cls):
-        from ..core.h3_temporal_core import list_temporal_models
         _samplers = list(comfy.samplers.KSampler.SAMPLERS)
         if "dmad_renoise" not in _samplers:
             _samplers.append("dmad_renoise")
@@ -3555,8 +3510,6 @@ class BanZhang_MMH3_UpscalePro:
                 "潜空间": ("LATENT", {"tooltip": "待增强的 MiniMax H3 AV 潜变量。"}),
                 "放大模型": (scan_models(), {"tooltip": "latent_upscale_models 目录下的 H3 放大模型。"}),
                 "放大倍数": ("FLOAT", {"default": 1.20, "min": 1.0, "max": 4.0, "step": 0.05}),
-                "去拖影": (["关闭", "智能去拖影（推荐）", "强力去拖影"], {"default": "关闭"}),
-                "去拖影模型": (list_temporal_models(),),
                 "Sigma模式": (["自定义序列", "自动调度"], {"default": "自定义序列"}),
                 "自定义Sigmas": ("STRING", {"default": "0.636, 0.318, 0.000"}),
                 "采样器": (_samplers, {"default": "dmad_renoise"}),
@@ -3585,10 +3538,10 @@ class BanZhang_MMH3_UpscalePro:
     CATEGORY = "👨‍🏫班长/MiniMax H3"
 
     @classmethod
-    def VALIDATE_INPUTS(cls, 放大模型=None, 去拖影模型=None):
-        return BanZhang_MMH3_UpscaleParams.VALIDATE_INPUTS(放大模型=放大模型, 去拖影模型=去拖影模型)
+    def VALIDATE_INPUTS(cls, 放大模型=None):
+        return BanZhang_MMH3_UpscaleParams.VALIDATE_INPUTS(放大模型=放大模型)
 
-    def run(self, 模型, 条件, 潜空间, 放大模型, 放大倍数=1.20, 去拖影="关闭", 去拖影模型="",
+    def run(self, 模型, 条件, 潜空间, 放大模型, 放大倍数=1.20,
             Sigma模式="自定义序列", 自定义Sigmas="0.636, 0.318, 0.000",
             采样器="dmad_renoise", 调度器="beta", 步数=2, 去噪强度=0.50, 随机种子=0,
             空间分块=True, 显存预设="12 GB", 时间分块=True, 每块帧数=124, 重叠帧数=22,
@@ -3616,8 +3569,6 @@ class BanZhang_MMH3_UpscalePro:
                 显存预设=显存预设,
                 每块帧数=每块帧数,
                 重叠帧数=重叠帧数,
-                去拖影=去拖影,
-                去拖影模型=去拖影模型,
             )
             eff_sigmas = _parse_custom_sigmas_str(自定义Sigmas) if Sigma模式 == "自定义序列" else None
             _emit_h3up_status(unique_id, "running", 0.45,

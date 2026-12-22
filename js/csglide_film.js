@@ -1358,7 +1358,11 @@ export function createFilmMonitor(opts = {}) {
     const k = memKey || url;
     let p = infoMemo.get(k);
     if (!p) {
-      p = getJSON(url);
+      let timer = 0;
+      const timeoutP = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("ComfyUI 后端无响应或已退出（超时）")), 15000);
+      });
+      p = Promise.race([getJSON(url), timeoutP]).finally(() => { if (timer) clearTimeout(timer); });
       infoMemo.set(k, p);
       p.catch(() => { if (infoMemo.get(k) === p) infoMemo.delete(k); });
     }
@@ -1783,11 +1787,16 @@ export function createFilmMonitor(opts = {}) {
       }
     } catch (err) {
       if (seq !== st.seq || st.dead) return;
+      loadingId = null;
       clearView();
       /* 读不出来≠轴没了：指针留在原地，规划照样可搓（20261010 修）。 */
       el.play.style.display = "";
       setPlayheadAbs(fracOfFrame(st.frame));
-      el.cap.textContent = `读不了这条成片：${err.message}`;
+      const rawMsg = (err && err.message) ? String(err.message) : String(err || "未知错误");
+      const friendly = /failed to fetch|networkerror|load failed/i.test(rawMsg)
+        ? "ComfyUI 后端无响应或已退出，请检查终端窗口"
+        : rawMsg;
+      el.cap.textContent = `读不了这条成片：${friendly}`;
       el.meta.className = "bzf-meta bzf-err";
     }
   }
@@ -4627,31 +4636,58 @@ export function createFilmMonitor(opts = {}) {
     st.playAll = true;
     const valid = () => !st.dead && token === playbackToken && nm === opts.getName() && st.playAll;
     if (wholeMode) { resumeWholePlay(); return; }  /* 恢复整片不重设相同 src */
+    /* 第一性原理：先查一次本地整片缓存（仅读 .sig，约 5~15ms）。
+       命中则一步直达整片连播，避免先播单段再 30ms 后硬切整片造成的开播顿挫。 */
+    const q0 = `${CHAIN}/preview_film?name=${encodeURIComponent(nm)}&ensure=0`;
+    let info = null;
+    try { info = await getJSON(q0); } catch { info = { ok: false }; }
+    if (!valid()) return;
+    if (info && info.ok) {
+      mountWholeInfo(info, st.frame);
+      resumeWholePlay();
+      return;
+    }
+    /* 未命中缓存：先立即播当前段（零等待出画），同时 POST 触发后台拼合整片。 */
     const seg = el.video, src = seg.src;
     /* 播放入口每次强行取消静音会盖过音轨喇叭，读同一份状态。 */
     seg.muted = audioMuted;
     const kickSeg = () => { if (valid() && seg === el.video && src === seg.src) seg.play().catch(() => {}); };
     if (seg.readyState >= 2) kickSeg();
     else seg.addEventListener("loadeddata", kickSeg, { once: true });
-    const q0 = `${CHAIN}/preview_film?name=${encodeURIComponent(nm)}&ensure=0`;
-    let info = null;
-    try { info = await getJSON(q0); } catch { info = { ok: false }; }
-    if (!valid()) return;
-    if (!info.ok) {
-      try { getJSON(`${CHAIN}/prewarm?name=${encodeURIComponent(nm)}`); }
-      catch { /* 忽略 */ }
-      const t0 = Date.now();
-      while (valid() && Date.now() - t0 < WHOLE_WAIT_MS) {
-        await new Promise((r) => setTimeout(r, POLL_MS));
-        if (!valid()) return;
-        try { info = await getJSON(q0); } catch { info = { ok: false }; }
-        if (!valid()) return;
-        if (info.ok) break;
-      }
+    let prewarmErr = "";
+    try {
+      const r = await api.fetchApi(`${CHAIN}/prewarm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: nm }),
+      });
+      if (!r.ok) prewarmErr = `HTTP ${r.status}`;
+    } catch (e) {
+      prewarmErr = (e && e.message) ? e.message : "网络异常";
     }
-    if (info.ok && valid() && !wholeMode) {
+    if (!valid()) return;
+    if (prewarmErr) {
+      if (el.cap) el.cap.textContent = `整片预览预热失败（${prewarmErr}），暂以分段接力播放`;
+      return;
+    }
+    const prevCap = el.cap ? el.cap.textContent : "";
+    if (el.cap) el.cap.textContent = "正在拼合整片预览，拼好后自动无缝连播…";
+    const t0 = Date.now();
+    while (valid() && Date.now() - t0 < WHOLE_WAIT_MS) {
+      await new Promise((r) => setTimeout(r, POLL_MS));
+      if (!valid()) return;
+      try { info = await getJSON(q0); } catch { info = { ok: false }; }
+      if (!valid()) return;
+      if (info && info.ok) break;
+    }
+    if (info && info.ok && valid() && !wholeMode) {
+      if (el.cap && el.cap.textContent.startsWith("正在拼合整片预览")) {
+        el.cap.textContent = prevCap;
+      }
       mountWholeInfo(info, st.frame);
       resumeWholePlay();
+    } else if (valid() && !wholeMode && el.cap && el.cap.textContent.startsWith("正在拼合整片预览")) {
+      el.cap.textContent = "整片预览仍在后台拼合，暂以分段接力播放";
     }
   }
   function exitWhole() {

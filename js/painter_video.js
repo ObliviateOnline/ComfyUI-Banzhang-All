@@ -93,23 +93,28 @@ function bzSetVideoSrc(v, src) {
     // 的旧 src 留在 _bzReleased 里，点播放时盖回旧片
     v._bzResetSeek?.();
     v._bzReleased = null;
+    v._bzRestoring = false;
+    v._bzRestoreCbs = null;
     clearTimeout(v._bzIdleTimer);
     v._bzIdleTimer = null;
     v.src = src;
 }
 function bzReleaseVideoBuffer(v) {
-    if (!v || v._bzScrubbing || !v.getAttribute("src")) return;
+    if (!v || v._bzScrubbing || v._bzRestoring || !v.getAttribute("src")) return;
     // 执行时再判一次：定时器是在「非同步」时刻排下的，到点时可能已经进了同步。
     // 只在排程处判会被跨过，症状是「开着同步，20 秒后画面突然冻住不动」。
     if (window.VideoSyncController?.enabled) return;
+    // 尚未解码出真实画面（readyState < 2）绝不释放：否则截出黑图并销毁 <video>
+    if (v.readyState < 2) return;
     // 没有海报顶着就不许释放：释放会把 video 藏起来，没海报就是纯黑屏。
     // 同步退出后会走到这里（此前 video 是显示态），必须留这道门。
-    if (!v.parentElement?.querySelector("img.bz-still")) return;
+    const img = v.parentElement?.querySelector("img.bz-still");
+    if (!img) return;
+    if (!bzCaptureCurrentFrame(v, img)) return;
     v._bzReleased = { src: v.getAttribute("src"), t: v.currentTime || 0 };
     clearTimeout(v._bzIdleTimer);
     v._bzIdleTimer = null;
     v.pause();                      // onpause 里看到 _bzReleased 已置位，不会重启定时器
-    bzCaptureCurrentFrame(v, v.parentElement.querySelector("img.bz-still"));
     bzShowFrame(v, false);          // 当前帧顶上来，画面不黑也不跳首帧
     v.removeAttribute("src");
     v.load();                       // 真正把已缓冲的媒体数据交还浏览器
@@ -129,30 +134,59 @@ function bzCancelRelease(v) {
     clearTimeout(v._bzIdleTimer);
     v._bzIdleTimer = null;
 }
-// 有人要播放：必要时先把缓冲装回（有 0.3~2s 重载延迟）
+// 有人要播放：必要时先把缓冲装回（加防竞态锁，避免大文件重载期间连点播放导致 seek/play 打架卡死）
 function bzEnsureVideoSrc(v, onReady, restorePosition = true) {
-    const r = v?._bzReleased;
+    if (!v) return;
+    if (v._bzRestoring) {
+        if (onReady) (v._bzRestoreCbs = v._bzRestoreCbs || []).push(onReady);
+        return;
+    }
+    const r = v._bzReleased;
     if (!r) { onReady?.(); return; }
     v._bzReleased = null;
     clearTimeout(v._bzIdleTimer);   // 上一轮排的释放到点会把刚装回的又抽走
     v._bzIdleTimer = null;
     v.src = r.src;
     if (!restorePosition) return;
-    const seek = () => { try { v.currentTime = r.t; } catch (_) {} bzShowFrame(v, true); onReady?.(); };
-    if (v.readyState >= 1) seek();
-    else v.addEventListener("loadedmetadata", seek, { once: true });
+    v._bzRestoring = true;
+    v._bzRestoreCbs = onReady ? [onReady] : [];
+    const flush = (ok) => {
+        if (!v._bzRestoring) return;
+        v._bzRestoring = false;
+        const cbs = v._bzRestoreCbs || [];
+        v._bzRestoreCbs = null;
+        if (ok) {
+            try {
+                if (r.t > 0.01 && Math.abs((v.currentTime || 0) - r.t) > 0.04) v.currentTime = r.t;
+            } catch (_) {}
+            bzShowFrame(v, true);
+            for (const cb of cbs) { try { cb(); } catch (_) {} }
+        }
+    };
+    const onReadyEvt = () => flush(true);
+    const onErrEvt = () => flush(false);
+    // preload="metadata" + HTTP Range 206 下浏览器停在 loadedmetadata，必须在此恢复位置并交由 play() 拉流
+    if (v.readyState >= 1) {
+        flush(true);
+    } else {
+        v.addEventListener("loadedmetadata", onReadyEvt, { once: true });
+        v.addEventListener("error", onErrEvt, { once: true });
+    }
 }
 // 画面只有两个来源：播放中的原片、停下来的那一帧。暂停瞬间直接从原片截，
 // 独立预览从原片截图，同步预览或原片解码失败时才交给后端取帧。
 function bzCaptureCurrentFrame(v, img) {
-    if (!img || img._bzIsStillMode || !v.videoWidth || !v.videoHeight) return false;
+    if (!img || img._bzIsStillMode || !v || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return false;
     try {
+        // 海报仅用于预览占位：按最大边 960px 等比缩放，避免 2.8K/5K 全尺寸同步截图卡死主线程
+        const maxSide = 960;
+        const scale = Math.min(1, maxSide / Math.max(v.videoWidth, v.videoHeight));
         const c = document.createElement("canvas");
-        c.width = v.videoWidth;
-        c.height = v.videoHeight;
+        c.width = Math.max(2, Math.round(v.videoWidth * scale));
+        c.height = Math.max(2, Math.round(v.videoHeight * scale));
         c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
         if (img._bzObjURL) { URL.revokeObjectURL(img._bzObjURL); img._bzObjURL = null; }
-        img.src = c.toDataURL("image/jpeg", 0.92);
+        img.src = c.toDataURL("image/jpeg", 0.90);
         return true;
     } catch (_) { return false; }
 }
@@ -323,7 +357,11 @@ function bzInstallPreviewSeek(node, video, seek, timeText) {
         seek.value = percent;
         paint(percent, video.currentTime);
     };
-    video.addEventListener("loadedmetadata", () => { mediaDuration(); schedule(); });
+    video.addEventListener("loadedmetadata", () => {
+        mediaDuration();
+        if (!target) paint(0, video.currentTime || 0);
+        schedule();
+    });
     for (const event of ["loadeddata", "seeked", "error"]) {
         video.addEventListener(event, schedule);
     }
@@ -2240,11 +2278,11 @@ app.registerExtension({
             const 画面点击 = (e) => {
                 e.preventDefault(); e.stopPropagation();
                 if (video._bzFinishSeekThenPlay?.()) return;
-                if (!video.getAttribute("src")) {
+                if (!video.getAttribute("src") || video._bzRestoring) {
                     bzEnsureVideoSrc(video, () => video.play().catch(() => {}));
                     return;
                 }
-                if (video.paused) video.play();
+                if (video.paused) video.play().catch(() => {});
                 else video.pause();
             };
             video.onclick = 画面点击;
@@ -2314,15 +2352,19 @@ app.registerExtension({
             };
             video.onpause = () => {
                 playBtn.textContent = "▶";
-                if (video._bzReleased || video._bzScrubbing || window.VideoSyncController?.enabled) return;
-                bzReleaseVideoBuffer(video);
+                if (video._bzReleased || video._bzScrubbing || video._bzRestoring || window.VideoSyncController?.enabled) return;
+                // 暂停后仅排 20 秒空闲释放，不再立刻拔掉 src 销毁解码器（避免 2.8K/5K 反复冷启卡死）
+                bzScheduleRelease(video);
             };
 
             playBtn.onclick = (e) => {
                 e.stopPropagation();
                 if (video._bzFinishSeekThenPlay?.()) return;
-                if (!video.getAttribute("src")) { bzEnsureVideoSrc(video, () => video.play().catch(() => {})); return; }
-                video.paused ? video.play() : video.pause();
+                if (!video.getAttribute("src") || video._bzRestoring) {
+                    bzEnsureVideoSrc(video, () => video.play().catch(() => {}));
+                    return;
+                }
+                video.paused ? video.play().catch(() => {}) : video.pause();
             };
 
             bzInstallPreviewSeek(node, video, seek, timeText);
@@ -3230,13 +3272,18 @@ app.registerExtension({
                         }
                         bzReleaseVideoBuffer(v);
                     };
+                    const 待解码后截首帧 = () => {
+                        if (v.readyState >= 2) 截首帧并释放();
+                        else v.addEventListener("loadeddata", 截首帧并释放, { once: true });
+                    };
                     const 显首帧 = () => {
                         try {
                             v.pause();
+                            // preload="metadata" + HTTP Range 206 下必须微移 currentTime 才会触发浏览器下载并解码第 0 帧
                             if (v.currentTime === 0) v.currentTime = 0.001;
                         } catch (_) {}
-                        if (v.seeking) v.addEventListener("seeked", 截首帧并释放, { once: true });
-                        else 截首帧并释放();
+                        if (v.seeking) v.addEventListener("seeked", 待解码后截首帧, { once: true });
+                        else 待解码后截首帧();
                     };
                     if (v.readyState >= 1) 显首帧();
                     else v.addEventListener("loadedmetadata", 显首帧, { once: true });

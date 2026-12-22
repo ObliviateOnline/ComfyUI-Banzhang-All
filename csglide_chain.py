@@ -2610,6 +2610,7 @@ def collect_stage_live(name, cid, stage, src_path, graph, node_id=""):
     graph = graph if isinstance(graph, dict) else {}
 
     group_mode = False
+    video_s3_archive_members = set()
     for _spec in graph.values():
         if isinstance(_spec, dict) and _spec.get("class_type") == "CSGlideCastCS":
             raw = (_spec.get("inputs") or {}).get("h3_data")
@@ -2619,10 +2620,24 @@ def collect_stage_live(name, cid, stage, src_path, graph, node_id=""):
                     if _hd.get("push_film_latent") is True:
                         return None
                     _sf = _hd.get("stage_flow") or {}
-                    group_mode = bool(isinstance(_sf, dict) and _sf.get("stages"))
+                    _stages = _sf.get("stages") if isinstance(_sf, dict) else None
+                    group_mode = bool(_stages)
+                    if isinstance(_stages, list):
+                        for _grp in _stages:
+                            if (isinstance(_grp, dict)
+                                    and _grp.get("kind") == "video"
+                                    and _grp.get("enabled")
+                                    and _grp.get("archive")):
+                                for _m in (_grp.get("members") or []):
+                                    video_s3_archive_members.add(str(_m))
                 except Exception:
                     group_mode = False
             break
+
+    # 与 collect_run 唯一写者裁决对齐：组模式同时启用 latent 三采与视频超分归档源时，
+    # 三采节点不提前抢写 clip_XXXX.s3.mp4 与触发重复预热，避免 4 秒后超分写盘时正面撞车。
+    if stage == "s3" and video_s3_archive_members and str(node_id or "") not in video_s3_archive_members:
+        return None
 
     chain_doc = load_chain(name) or {}
     if cid not in [str(c) for c in (chain_doc.get("order") or [])]:
@@ -2652,10 +2667,7 @@ def collect_stage_live(name, cid, stage, src_path, graph, node_id=""):
         else:
             return None
 
-    dest = clip_film(name, cid, take, stage)
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    if os.path.abspath(src_path) != os.path.abspath(dest):
-        shutil.copy2(src_path, dest)
+    dest = _safe_copy_video(src_path, clip_film(name, cid, take, stage))
     vinfo = probe_film_info(dest)
     frames = int(vinfo.get("frames") or 0)
     if frames <= 0:
@@ -2969,10 +2981,7 @@ def collect_run(name, cid, prompt_id):
         src = _output_path_from_descriptor(v)
         if not os.path.isfile(src):
             raise ValueError("找不到分段视频源文件：%s" % v.get("filename"))
-        d = clip_film(name, cid, take, st)
-        os.makedirs(os.path.dirname(d), exist_ok=True)
-        if os.path.abspath(src) != os.path.abspath(d):
-            shutil.copy2(src, d)
+        d = _safe_copy_video(src, clip_film(name, cid, take, st))
         vi = probe_film_info(d)
         fr = int(vi.get("frames") or 0)
         if fr <= 0:
@@ -4017,6 +4026,46 @@ def _tmp_out(path):
     return "%s.%d-%s.tmp.mp4" % (path, os.getpid(), uuid.uuid4().hex[:8])
 
 
+def _safe_copy_video(src, dest):
+    """原子拷贝成片，杜绝 Windows 下原地截断覆写正在被 PyAV/播放器读取的 MP4。
+
+    流程：
+    1. 先拷贝到同目录临时文件，不触碰目标文件；
+    2. 用 os.replace 原子替换（短重试避开瞬时扫描/抽帧）；
+    3. 若目标仍被 Windows 读句柄长期占用（如浏览器 <video> 播放或后台解码），
+       不抛占用错误，改为落盘为不可变版本文件并返回真实路径，由调用方写入 DB 指针。
+    """
+    src_abs = os.path.abspath(src)
+    dest_abs = os.path.abspath(dest)
+    if src_abs == dest_abs:
+        return dest
+    parent = os.path.dirname(dest_abs)
+    os.makedirs(parent, exist_ok=True)
+    base, ext = os.path.splitext(dest_abs)
+    tag = uuid.uuid4().hex[:8]
+    tmp = "%s.%d.%s.tmp%s" % (base, os.getpid(), tag, ext or ".mp4")
+    try:
+        shutil.copy2(src_abs, tmp)
+        for i in range(3):
+            try:
+                os.replace(tmp, dest_abs)
+                return dest
+            except PermissionError:
+                time.sleep(0.15 * (i + 1))
+        alt = "%s.%s%s" % (base, tag, ext or ".mp4")
+        os.replace(tmp, alt)
+        print("[H3 档案] 目标成片正被读取占用（%s），已自动改写独立版本文件：%s"
+              % (os.path.basename(dest_abs), os.path.basename(alt)))
+        return alt
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _replace_retry(src, dst, tries=4):
     """Windows 上 os.replace 会因为目标被别的进程打开（播放器 / 缩略图 /
     杀毒扫描）直接 WinError 32 —— 这跟"写失败"是两回事，重试几次多半就过。
@@ -4568,14 +4617,19 @@ def preview_film(name, ensure=True):
     out = os.path.join(d, "_preview.mp4")
     side = out + ".sig"
     cached_sig = None
-    if os.path.isfile(out):
+    cached_path = out
+    if os.path.isfile(side):
         try:
             with open(side, encoding="utf-8") as fh:
-                cached_sig = fh.read().strip()
+                lines = [ln.strip() for ln in fh.read().splitlines() if ln.strip()]
+            if lines:
+                cached_sig = lines[0]
+            if len(lines) >= 2 and os.path.isfile(lines[1]):
+                cached_path = lines[1]
         except OSError:
             cached_sig = None
-    if os.path.isfile(out) and cached_sig == sig:
-        return dict(base, ok=True, path=out, frames=frames_total,
+    if cached_sig == sig and os.path.isfile(cached_path):
+        return dict(base, ok=True, path=cached_path, frames=frames_total,
                     seconds=(frames_total / fps) if fps else 0.0,
                     signature=sig, cached=True, clips=len(rows))
     if not ensure:
@@ -4588,23 +4642,40 @@ def preview_film(name, ensure=True):
     for r in rows:
         skip, net = _seg_cut(r)
         jobs.append((r["film"], fps, skip, net))
+    # 写盘一律先落独立临时文件再原子替换/COW，避免覆盖正在被监视器播放的 _preview.mp4。
+    tmp_out = _tmp_out(out)
     # 快速路径：一条 ffmpeg、只重编码一次；走不通（混合音频 / 参数不一致 / 失败）
     # 回退"逐段播放版 + concat 流复制"的稳妥路径。
     res = None
     fast = getattr(jp, "concat_preview_fast", None)
     if fast is not None:
         try:
-            res = fast(jobs, out,
+            res = fast(jobs, tmp_out,
                        seam_frames=getattr(jp, "SEAM_BLEND_FRAMES", 4))
         except Exception as exc:
             res = {"ok": False, "why": "fast_exc", "detail": repr(exc)}
     if not (res and res.get("ok")):
         try:
-            res = jp.concat_play_films(jobs, out)
+            if os.path.isfile(tmp_out):
+                os.remove(tmp_out)
+        except OSError:
+            pass
+        try:
+            res = jp.concat_play_films(jobs, tmp_out)
         except Exception as exc:
+            try:
+                if os.path.isfile(tmp_out):
+                    os.remove(tmp_out)
+            except OSError:
+                pass
             return dict(base, ok=False, blocker="concat_failed", why="exc",
                         detail=repr(exc))
     if not res.get("ok"):
+        try:
+            if os.path.isfile(tmp_out):
+                os.remove(tmp_out)
+        except OSError:
+            pass
         return dict(base, ok=False, blocker="concat_failed",
                     why=res.get("why"), detail=res.get("detail"))
     _fr = res.get("frames")
@@ -4613,15 +4684,60 @@ def preview_film(name, ensure=True):
         # 写了下次就命中 cached 分支，把这条空预览一直当真值供下去。
         # 判据不许写成 `int(res.get("frames") or -1)`：0 是假值，会被 or 吃掉，
         # 这条拒绝分支就永远命中不了 —— 正是这次要消灭的那个写法。
+        try:
+            if os.path.isfile(tmp_out):
+                os.remove(tmp_out)
+        except OSError:
+            pass
         return dict(base, ok=False, blocker="empty_film", frames=0,
                     path=out, clips=len(rows))
+    final_out = out
+    replaced = False
+    for i in range(3):
+        try:
+            os.replace(tmp_out, out)
+            replaced = True
+            break
+        except PermissionError:
+            if i < 2:
+                time.sleep(0.15 * (i + 1))
+        except OSError:
+            break
+    if not replaced:
+        ver_out = os.path.join(d, "_preview.%s.mp4" % uuid.uuid4().hex[:8])
+        try:
+            os.replace(tmp_out, ver_out)
+            final_out = ver_out
+        except OSError as exc:
+            try:
+                if os.path.isfile(tmp_out):
+                    os.remove(tmp_out)
+            except OSError:
+                pass
+            return dict(base, ok=False, blocker="concat_failed", why="replace_failed",
+                        detail=repr(exc))
+    # 清理旧版 COW 整片残留（保留最新这份与正在被占用的旧文件）
     try:
-        with open(side, "w", encoding="utf-8") as fh:
-            fh.write(sig)
+        for fn in os.listdir(d):
+            if fn.startswith("_preview.") and fn.endswith(".mp4") and not fn.endswith(".tmp.mp4"):
+                fp = os.path.join(d, fn)
+                if os.path.abspath(fp) != os.path.abspath(final_out):
+                    try:
+                        os.remove(fp)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    try:
+        side_tmp = "%s.%d.%s.tmp" % (side, os.getpid(), uuid.uuid4().hex[:8])
+        sig_text = sig if os.path.abspath(final_out) == os.path.abspath(out) else (sig + "\n" + final_out)
+        with open(side_tmp, "w", encoding="utf-8") as fh:
+            fh.write(sig_text)
+        os.replace(side_tmp, side)
     except OSError:
         pass
     got = int(res.get("frames") or 0) or frames_total
-    return dict(base, ok=True, path=out, frames=got,
+    return dict(base, ok=True, path=final_out, frames=got,
                 seconds=float(res.get("video_seconds") or 0.0)
                         or (got / fps if fps else 0.0),
                 signature=sig, cached=False, clips=len(rows),
@@ -4714,9 +4830,10 @@ def prepare_push_film(name, expected_clips=0, expected_stage=""):
     return result
 
 
-# ---------------- 整片预览后台预热（20261011）----------------
+# ---------------- 整片预览后台预热（20261011 / 20261222 线程安全+脏标记补跑）----------------
 _prewarm_running = set()      # 已在后台预热的片名（去重）
-_prewarm_timers = {}          # 待启动的防抖计时器
+_prewarm_dirty = set()        # 预热运行期间收到新收片请求的片名，本轮结束后自动补跑
+_prewarm_timers = {}          # 待启动的防抖计时器（仅在主事件循环线程读写）
 
 
 async def _prewarm_task(name):
@@ -4743,11 +4860,17 @@ async def _prewarm_task(name):
         print("[H3 档案] 整片预览预热失败：%r" % (exc,))
     finally:
         _prewarm_running.discard(name)
+        if name in _prewarm_dirty:
+            _prewarm_dirty.discard(name)
+            _schedule_prewarm_on_loop(name, 0.4)
 
 
 def _launch_prewarm(name):
     _prewarm_timers.pop(name, None)
-    if not name or name in _prewarm_running:
+    if not name:
+        return
+    if name in _prewarm_running:
+        _prewarm_dirty.add(name)
         return
     _prewarm_running.add(name)
     try:
@@ -4756,19 +4879,47 @@ def _launch_prewarm(name):
         _prewarm_running.discard(name)
 
 
-def schedule_prewarm(name, delay=1.2):
-    """收片 / 全部渲染完成后调用：后台拼好整片预览片（不阻塞、同名去重、短延时
-    防抖以合并连续收片）。ffmpeg 是同步 subprocess，统一丢线程池、不堵事件循环。"""
+def _schedule_prewarm_on_loop(name, delay):
+    """仅在主事件循环线程内调用：设置防抖定时器或登记脏标记。"""
     if not name:
+        return
+    if name in _prewarm_running:
+        _prewarm_dirty.add(name)
         return
     old = _prewarm_timers.get(name)
     if old is not None:
         old.cancel()
     try:
-        loop = asyncio.get_event_loop()
-        _prewarm_timers[name] = loop.call_later(max(0.0, delay), _launch_prewarm, name)
+        loop = asyncio.get_running_loop()
+        _prewarm_timers[name] = loop.call_later(max(0.0, float(delay)), _launch_prewarm, name)
     except RuntimeError:
         pass
+
+
+def schedule_prewarm(name, delay=1.2):
+    """收片 / 全部渲染完成后调用：后台拼好整片预览片（线程安全、不阻塞、同名去重、
+    运行中来新请求不丢弃而是本轮结束后自动补跑）。"""
+    if not name:
+        return
+    try:
+        asyncio.get_running_loop()
+        _schedule_prewarm_on_loop(name, delay)
+        return
+    except RuntimeError:
+        pass
+    # 工作线程（collect_stage_live / collect_run 线程池）通过主事件循环安全投递
+    loop = None
+    try:
+        ps = getattr(PromptServer, "instance", None)
+        loop = getattr(ps, "loop", None)
+    except Exception:
+        loop = None
+    if loop is not None and not loop.is_closed():
+        try:
+            loop.call_soon_threadsafe(_schedule_prewarm_on_loop, name, delay)
+            return
+        except RuntimeError:
+            pass
 
 
 # ================= 工程库（P3）已于 20261012 应要求移除 =================
@@ -6130,10 +6281,9 @@ try:
         take = max(1, int(meta.get("current_take") or 1))
         dest = clip_film(name, cid, take)
         try:
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            # copy2 走线程池：几百兆的成片不该把事件循环堵住
-            await asyncio.get_running_loop().run_in_executor(
-                None, shutil.copy2, src, dest)
+            # 原子拷贝走线程池：几百兆的成片不该把事件循环堵住，同时防止截断正在读取的旧片
+            dest = await asyncio.get_running_loop().run_in_executor(
+                None, _safe_copy_video, src, dest)
         except Exception as e:
             return _json({"error": "收片失败：%s" % e}, 500)
 

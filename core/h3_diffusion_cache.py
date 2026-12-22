@@ -117,17 +117,20 @@ class H3DiffusionCache:
         if self.memory_guard is None:
             return True
         ram = self.memory_guard()
+        # 匿名 CPU 缓冲受物理可用与 Windows 提交额度共同约束；单次占用上限放宽至总内存 1/4。
+        avail_mib = getattr(ram, "commit_spare", ram.spare)
+        cap_bytes = ram.total * 1024**2 // 4
         # 本次输入和残差各一份，另留分片计算临时空间。宿主可能在前向中新增锁页。
         need = size * (1 if after else 2) + 64 * 1024**2
-        if need > ram.spare * 1024**2 or 2 * size > ram.total * 1024**2 // 8:
+        if need > avail_mib * 1024**2 or 2 * size > cap_bytes:
             self.windows.clear()
             self.pressure_count += 1
             if self.pressure_count == 1:
-                log.info("智能显存：系统内存余量不足，释放步间缓存，保留完整计算。")
+                log.info("智能显存：系统内存或提交额度余量不足，释放步间缓存，保留完整计算。")
             return False
         if not after:
             # 按实际张量字节限制多窗口总量，优先淘汰最久未访问的窗口。
-            remaining = ram.total * 1024**2 // 8 - 2 * size
+            remaining = cap_bytes - 2 * size
             for k in reversed(tuple(self.windows)):
                 if k == key:
                     continue

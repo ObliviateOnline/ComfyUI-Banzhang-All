@@ -69,6 +69,14 @@ Three ready-to-use workflows live in [`workflows/`](workflows/) — download a J
 
 ## Changelog
 
+### v2.2.6 — 2026-12-22
+
+- Fixed: **cross-project prompt leakage** — switching projects no longer carries over the previous script; compile payload and one-pass fingerprint now use only current-segment fields.
+- Updated: **H3 Ultimate Upscale Pro** — rebalanced panel layout and removed the de-smear option and model selector from both Pro and legacy upscale nodes.
+- Added: **Desk clear-script button** — top bar clears the current segment prompt and global tone after a 3-second confirmation.
+- Fixed: **multi-segment playback** — whole-film prewarm now works from background threads, with atomic preview replacement and copy-on-write fallback on Windows.
+- Fixed: **concurrent render crash** — atomic video archiving prevents PyAV crashes when several stages write the same MP4; frontend no longer hangs on lost backend connections.
+
 ### v2.2.5 — 2026-12-21
 
 - New: **per-stage live film collection** — each finished segment is archived to the timeline and monitor immediately, with the stage indicator updating live.
@@ -285,6 +293,14 @@ Please open a GitHub Issue and include your ComfyUI version plus the last lines 
 [`workflows/`](workflows/) 目录提供三个成品工作流，下载 JSON 直接拖进 ComfyUI 即可使用：标准三采、Tela 三采引擎、ACE Music 一键流。
 
 ## 更新日志
+
+### v2.2.6 — 2026-12-22
+
+- 修复：**跨工程提示词串词** —— 切换工程不再带走旧文案；编译提交与一采指纹只认当前段字段。
+- 更新：**H3 终极放大 Pro** —— 面板重排消除左下留白；Pro 与旧放大节点移除去拖影参数与模型选择。
+- 新增：**文案台清空提示词按钮** —— 顶栏二次确认后清空当前段提示词与片子级基调。
+- 修复：**多段监视器播放** —— 整片预热改为线程安全投递，预览原子替换，Windows 占用时自动写时复制。
+- 修复：**并发渲染崩溃** —— 阶段成片原子归档，避免多阶段同时写同名 MP4 触发 PyAV 崩溃；前端断连不再假死。
 
 ### v2.2.5 — 2026-12-21
 

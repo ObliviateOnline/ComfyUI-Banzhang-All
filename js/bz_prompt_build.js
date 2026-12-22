@@ -999,14 +999,20 @@ class PromptBuilder {
     if (rackNode) {
       const e = this._entry(out, rackNode, RACK);
       if (e) {
-        let d = {};
-        try { d = JSON.parse(e.inputs.rack_data || "{}"); } catch { d = {}; }
-        d.slots = clone(seg.rack.slots) || emptyRack().slots;
-        d.fps = seg.rack.fps || 0;
-        d.audio_out = seg.rack.audio_out || 0;
-        d.cur = seg.cid;
-        if (!d.segs) d.segs = {};
-        if (seg.cid) d.segs[seg.cid] = clone(seg.rack);
+        let prev = {};
+        try { prev = JSON.parse(e.inputs.rack_data || "{}"); } catch { prev = {}; }
+        /* 编译即从零构造当前段提交对象：只放本段 slots/fps/audio_out，
+           绝不继承画布旧底稿里的全片 segs，避免跨工程残留与多段指纹抖动。 */
+        const d = {
+          slots: clone(seg.rack.slots) || emptyRack().slots,
+          fps: seg.rack.fps || 0,
+          audio_out: seg.rack.audio_out || 0,
+          cur: seg.cid,
+          segs: seg.cid ? { [seg.cid]: clone(seg.rack) } : {},
+          chain: { name: seg.name, clip: seg.cid },
+        };
+        if (prev && typeof prev.ref_audio_seconds === "number") d.ref_audio_seconds = prev.ref_audio_seconds;
+        if (prev && typeof prev.shared === "boolean") d.shared = prev.shared;
         e.inputs.rack_data = JSON.stringify(d);
         patched.push("rack");
       } else missing.push("rack");
@@ -1016,22 +1022,22 @@ class PromptBuilder {
     if (deskNode) {
       const e = this._entry(out, deskNode, DESK);
       if (e) {
-        let d = {};
-        try { d = JSON.parse(e.inputs.desk_data || "{}"); } catch { d = {}; }
-        if (!d.chain) d.chain = { name: "", clip: "", shot: "" };
-        d.chain.name = seg.name;
-        d.chain.clip = seg.cid;
-        d.chain.shot = seg.shotId || d.chain.shot || "";
-        /* 片子级也要从段数据里写：它是全片唯一，但编辑框里的最新值可能还在
-           防抖窗口里没进 widget（graphToPrompt 读到旧值 = 整片词少一截）。 */
-        d.global = seg.deskGlobal;
+        let prev = {};
+        try { prev = JSON.parse(e.inputs.desk_data || "{}"); } catch { prev = {}; }
+        /* 编译即从零构造当前段提交对象：绝不继承画布旧底稿里的 segs / pending_seg / global，
+           防止跨工程门禁拦截内存后仍由画布旧底稿把旧词透传给后端。 */
+        const d = {
+          chain: {
+            name: seg.name,
+            clip: seg.cid,
+            shot: seg.shotId || (prev.chain && prev.chain.shot) || "",
+          },
+          global: seg.deskGlobal,
+          segs: {},
+        };
         if (seg.alias !== null) d.alias = seg.alias;
-        if (!d.segs) d.segs = {};
+        else if (prev && typeof prev.alias === "boolean") d.alias = prev.alias;
         /* 20261031：**文案台段表里没有这一段时，绝不写空键**。
-           以前无条件 `d.segs[cid] = deskWords`，取不到词就写 "" —— 后端
-           （csglide_desk.compose）的库兜底条件是"提交里没有这个键才问库"，
-           一个被编译器凭空造出来的空键就把兜底短路了，本段词当场丢失
-           （渲染循环逐段切时，后面的段最容易中招）。
            现在只有两种情况才写：有词；或文案台段表**真有**这个键（哪怕是空串
            —— 那是用户真删空，属 20261030 定下的用户意图，必须原样提交）。 */
         if (seg.cid && (seg.deskWords || seg.deskHasKey)) {

@@ -529,11 +529,12 @@ async function applyProjectBundle(castNode, name, data, opts) {
   const rn = await waitRack(castNode, waitMs);
   if (rn) hydrateRackNode(rn, racks, data.current || "");
 
-  /* 文案台：DB 工程灌回；老 JSON 工程没有档案，灌空包清掉旧工程的词。 */
+  /* 文案台：有档案就灌回；目标工程尚无文案记录时一律灌空包归零，
+     禁止传 null 导致旧工程 global/segs 留在内存并被后续 project_switch 洗白。 */
   const dn = await waitDesk(castNode, waitMs);
   if (dn) {
     const emptyDesk = { chain: {}, global: "", segs: {}, alias: false, presets: [] };
-    hydrateDeskNode(dn, data.desk || (data.backend === "json" ? emptyDesk : null));
+    hydrateDeskNode(dn, data.desk || emptyDesk);
   }
 
   /* 音轨：与 racks / desk 同一次整包、同一个库，直接灌给音频轴。

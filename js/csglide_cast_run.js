@@ -341,6 +341,8 @@ export function installRun(ui) {
     const graph = app.graph;
     const name = ui.castName();
     let livePreview = true;
+    let netFailCount = 0;
+    let prevNoteBeforeNetWarn = null;
     for (;;) {
       if (ui.run && ui.run.cancel) throw new Error("cancelled");
       await sleep(1200);
@@ -355,12 +357,28 @@ export function installRun(ui) {
         ? readLiveVideoOutputs(id, name, clip, graph).catch(() => true) : true;
       let entry = null;
       try {
-        const r = await api.fetchApi(`/history/${id}`);
+        const r = await api.fetchApi(`/history/${id}`, {
+          signal: AbortSignal.timeout?.(5000),
+        });
+        if (netFailCount >= 5 && ui.run && prevNoteBeforeNetWarn !== null) {
+          ui.run.note = prevNoteBeforeNetWarn;
+          prevNoteBeforeNetWarn = null;
+          paintRun();
+        }
+        netFailCount = 0;
         if (r.status === 200) {
           const h = await r.json();
           entry = h && h[id];
         }
-      } catch (e) { /* server busy or restarting: try again */ }
+      } catch (e) {
+        /* 连续断连超过 5 次（约 6 秒）必须显式告知用户，避免后端崩溃后前端假死装活。 */
+        netFailCount += 1;
+        if (netFailCount === 5 && ui.run) {
+          prevNoteBeforeNetWarn = ui.run.note || "已入队，等待渲染\u2026";
+          ui.run.note = "⚠ ComfyUI 后端无响应或已退出，请检查终端日志";
+          paintRun();
+        }
+      }
       livePreview = await live;
       if (!entry) continue;
       const s = entry.status || {};

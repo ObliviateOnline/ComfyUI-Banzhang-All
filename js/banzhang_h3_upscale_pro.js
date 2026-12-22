@@ -131,12 +131,21 @@ function installStyle() {
     color:var(--u-ink2); font:inherit; font-size:11.5px; cursor:pointer; box-shadow:var(--u-shadow); }
   .bz-h3up-theme:hover { border-color:var(--u-accent-line); color:var(--u-ink); }
 
-  .bz-h3up-cols { display:grid; grid-template-columns:minmax(0,1.06fr) minmax(0,.94fr); gap:10px; align-items:start; }
-  .bz-h3up-ui.is-narrow .bz-h3up-cols { grid-template-columns:minmax(0,1fr); }
+  .bz-h3up-cols { display:grid; grid-template-columns:minmax(0,1.04fr) minmax(0,.96fr); gap:10px; align-items:stretch; }
+  .bz-h3up-ui.is-narrow .bz-h3up-cols { grid-template-columns:minmax(0,1fr); align-items:start; }
   .bz-h3up-col { display:flex; flex-direction:column; gap:10px; min-width:0; }
 
   .bz-h3up-card { background:var(--u-card); border:1px solid var(--u-line); border-radius:12px;
     padding:10px 11px; box-shadow:var(--u-shadow); min-width:0; }
+  .bz-h3up-card-fill { display:flex; flex-direction:column; flex:1 1 auto; }
+  .bz-h3up-card-fill > .bz-h3up-stack { flex:1 1 auto; }
+  .bz-h3up-tile-card { margin-top:10px; }
+  .bz-h3up-tile-grid { display:grid; grid-template-columns:minmax(0,1.08fr) minmax(0,.92fr); gap:14px; align-items:start; }
+  .bz-h3up-tile-pane { display:flex; flex-direction:column; gap:6px; min-width:0; }
+  .bz-h3up-tile-pane + .bz-h3up-tile-pane { border-left:1px solid var(--u-line); padding-left:14px; }
+  .bz-h3up-ui.is-narrow .bz-h3up-tile-grid { grid-template-columns:minmax(0,1fr); gap:9px; }
+  .bz-h3up-ui.is-narrow .bz-h3up-tile-pane + .bz-h3up-tile-pane { border-left:0; padding-left:0;
+    border-top:1px solid var(--u-line); padding-top:9px; }
   .bz-h3up-card-h { display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:8px; }
   .bz-h3up-card-t { font-size:12px; font-weight:700; color:var(--u-ink); }
   .bz-h3up-card-sub { font-size:10.5px; color:var(--u-ink3); white-space:nowrap; }
@@ -144,6 +153,7 @@ function installStyle() {
 
   .bz-h3up-stack { display:flex; flex-direction:column; gap:7px; min-width:0; }
   .bz-h3up-grid2 { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:7px; }
+  .bz-h3up-grid-seed { display:grid; grid-template-columns:minmax(0,1.25fr) minmax(0,.75fr); gap:7px; }
   .bz-h3up-grid3 { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; }
 
   .bz-h3up-fld { display:flex; flex-direction:column; gap:3px; min-width:0; }
@@ -187,7 +197,7 @@ function installStyle() {
   .bz-h3up-file-nm { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .bz-h3up-file-arrow { color:var(--u-ink3); font-size:10px; }
 
-  .bz-h3up-sw-row { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px; }
+  .bz-h3up-sw-row { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:0; }
   .bz-h3up-sw-lbl { font-size:11.5px; font-weight:650; color:var(--u-ink); }
   .bz-h3up-switch { appearance:none; -webkit-appearance:none; width:31px; height:17px; border-radius:999px;
     background:var(--u-line2); position:relative; cursor:pointer; margin:0; transition:background .15s; flex-shrink:0; }
@@ -196,8 +206,8 @@ function installStyle() {
   .bz-h3up-switch:checked { background:var(--u-accent); }
   .bz-h3up-switch:checked::after { transform:translateX(14px); }
 
-  .bz-h3up-vram { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:4px; margin-bottom:9px; }
-  .bz-h3up-vram button { height:25px; padding:0 2px; border-radius:7px; background:var(--u-deep);
+  .bz-h3up-vram { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:4px; }
+  .bz-h3up-vram button { height:29px; padding:0 2px; border-radius:8px; background:var(--u-deep);
     border:1px solid var(--u-line2); color:var(--u-ink2); font:inherit; font-size:10.5px; font-weight:650;
     cursor:pointer; font-variant-numeric:tabular-nums; }
   .bz-h3up-vram button:hover:not(:disabled) { border-color:var(--u-accent-line); color:var(--u-ink); }
@@ -212,16 +222,19 @@ function installStyle() {
     color:var(--u-ink2); font:inherit; font-size:11.5px; font-weight:650; cursor:pointer; }
   .bz-h3up-segsw button[aria-pressed="true"] { background:var(--u-dark); color:var(--u-dark-ink); }
 
-  .bz-h3up-chart { background:var(--u-deep); border:1px solid var(--u-line); border-radius:9px; padding:6px 8px 4px; }
+  .bz-h3up-chart { flex:1 1 auto; display:flex; flex-direction:column; background:var(--u-deep);
+    border:1px solid var(--u-line); border-radius:9px; padding:6px 8px 4px; }
   .bz-h3up-chart-h { display:flex; align-items:center; justify-content:space-between; gap:6px;
-    font-size:10.5px; color:var(--u-ink3); margin-bottom:2px; font-variant-numeric:tabular-nums; }
+    font-size:10.5px; color:var(--u-ink3); margin-bottom:3px; font-variant-numeric:tabular-nums; }
   .bz-h3up-chart-h b { color:var(--u-accent); font-weight:650; }
   .bz-h3up-chart-h[data-err="true"] b { color:var(--u-err); }
-  .bz-h3up-svg { display:block; width:100%; height:64px; overflow:visible; user-select:none; touch-action:none; }
+  .bz-h3up-svg { display:block; width:100%; flex:1 1 auto; min-height:84px; height:100%; overflow:visible; user-select:none; touch-action:none; }
+  .bz-h3up-ui.is-narrow .bz-h3up-svg { flex:0 0 auto; height:86px; }
   .bz-h3up-pt { cursor:ns-resize; }
-  .bz-h3up-presets { display:flex; flex-wrap:wrap; gap:5px; }
-  .bz-h3up-presets button { padding:2px 8px; border-radius:999px; font:inherit; font-size:10.5px; font-weight:600;
-    background:var(--u-deep); border:1px solid var(--u-line2); color:var(--u-ink2); cursor:pointer; }
+  .bz-h3up-presets { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:4px; }
+  .bz-h3up-presets button { padding:3px 2px; border-radius:999px; font:inherit; font-size:10.5px; font-weight:600;
+    background:var(--u-deep); border:1px solid var(--u-line2); color:var(--u-ink2); cursor:pointer;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; text-align:center; }
   .bz-h3up-presets button:hover { border-color:var(--u-accent-line); color:var(--u-ink); }
   .bz-h3up-presets button.on { background:var(--u-accent-soft); border-color:var(--u-accent-line); color:var(--u-accent); }
 
@@ -298,12 +311,13 @@ function buildInteractiveChart(onDragChange) {
   const title = el("span", "", "衰减曲线预览");
   const badge = el("b", "", "");
   head.append(title, badge);
-  const svg = svgEl("svg", { class: "bz-h3up-svg", viewBox: "0 0 220 64", preserveAspectRatio: "none" });
+  const VB_H = 92;
+  const svg = svgEl("svg", { class: "bz-h3up-svg", viewBox: `0 0 220 ${VB_H}`, preserveAspectRatio: "none" });
   wrap.append(head, svg);
 
-  const padL = 22, padR = 8, padT = 8, padB = 8;
+  const padL = 22, padR = 8, padT = 10, padB = 10;
   const W = 220 - padL - padR;
-  const H = 64 - padT - padB;
+  const H = VB_H - padT - padB;
   let activeDrag = null;
   let lastVals = [];
   let isCustomMode = true;
@@ -312,7 +326,7 @@ function buildInteractiveChart(onDragChange) {
     if (!activeDrag) return;
     const rect = svg.getBoundingClientRect();
     const yRatio = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
-    const svgY = yRatio * 64;
+    const svgY = yRatio * VB_H;
     const v = Math.max(0.01, Math.min(1.0, 1 - (svgY - padT) / H));
     const idx = activeDrag.index;
     const next = lastVals.slice();
@@ -433,7 +447,7 @@ function attachProPanel(node) {
   installStyle();
 
   const knownNames = new Set([
-    "放大模型", "放大倍数", "去拖影", "去拖影模型",
+    "放大模型", "放大倍数",
     "Sigma模式", "自定义Sigmas", "采样器", "调度器", "步数", "去噪强度",
     "随机种子", "control_after_generate",
     "空间分块", "显存预设", "时间分块", "每块帧数", "重叠帧数",
@@ -581,29 +595,24 @@ function attachProPanel(node) {
   const triGrid = el("div", "bz-h3up-grid3");
   triGrid.append(fScale.fld, fSharp.fld, fAudio.fld);
 
-  const fDesmear = makeSelectField("去拖影", "去拖影");
-  const desmearModelPicker = createFilePicker(widgets.get("去拖影模型"), v => write("去拖影模型", v), {
-    label: "去拖影模型", folder: "h3_temporal_models",
-  });
-  const fDesmearModel = el("div", "bz-h3up-fld");
-  fDesmearModel.append(el("div", "bz-h3up-fld-h", "去拖影模型"), desmearModelPicker.btn);
-  const desmearRow = el("div", "bz-h3up-grid2");
-  desmearRow.append(fDesmear.fld, fDesmearModel);
-
-  upStack.append(upModelFld, triGrid, desmearRow);
+  upStack.append(upModelFld, triGrid);
   upCard.append(upHead, upStack);
 
-  // ── 左栏卡 2：时空分块与显存 ──
-  const tileCard = el("section", "bz-h3up-card");
+  // ── 中通栏卡：时空分块与显存（左右对称双列） ──
+  const tileCard = el("section", "bz-h3up-card bz-h3up-tile-card");
   const tileHead = el("div", "bz-h3up-card-h");
   tileHead.append(el("span", "bz-h3up-card-t", "时空分块与显存"), el("span", "bz-h3up-card-sub", "独立开关 · 自动兜底"));
 
+  const tileGrid = el("div", "bz-h3up-tile-grid");
+  const spPane = el("div", "bz-h3up-tile-pane");
   const spRow = el("div", "bz-h3up-sw-row");
   const spSwitch = el("input", "bz-h3up-switch");
   spSwitch.type = "checkbox";
   spSwitch.onchange = () => write("空间分块", spSwitch.checked);
   spRow.append(el("span", "bz-h3up-sw-lbl", "空间分块（长边单轴）"), spSwitch);
 
+  const vramFld = el("div", "bz-h3up-fld");
+  vramFld.append(el("div", "bz-h3up-fld-h", "显存预设"));
   const vramWrap = el("div", "bz-h3up-vram");
   const vramValues = widgets.get("显存预设")?.options?.values || ["4 GB", "6 GB", "8 GB", "12 GB", "16 GB", "24 GB"];
   const vramBtns = vramValues.map(val => {
@@ -614,7 +623,10 @@ function attachProPanel(node) {
     vramWrap.append(b);
     return [val, b];
   });
+  vramFld.append(vramWrap);
+  spPane.append(spRow, vramFld);
 
+  const tmPane = el("div", "bz-h3up-tile-pane");
   const tmRow = el("div", "bz-h3up-sw-row");
   const tmSwitch = el("input", "bz-h3up-switch");
   tmSwitch.type = "checkbox";
@@ -625,12 +637,13 @@ function attachProPanel(node) {
   const fOverlap = makeNumField("重叠帧数", "重叠帧数", { int: true, step: "17", min: 5, max: 1000, snapFn: snapH3Frames });
   const tmGrid = el("div", "bz-h3up-grid2");
   tmGrid.append(fChunk.fld, fOverlap.fld);
+  tmPane.append(tmRow, tmGrid);
 
-  tileCard.append(tileHead, spRow, vramWrap, tmRow, tmGrid);
-  colL.append(upCard, tileCard);
+  tileGrid.append(spPane, tmPane);
+  tileCard.append(tileHead, tileGrid);
 
-  // ── 右栏卡 3：Sigma 调度曲线 ──
-  const sigCard = el("section", "bz-h3up-card");
+  // ── 右栏卡：Sigma 调度曲线（独占右栏，与左栏等高齐平） ──
+  const sigCard = el("section", "bz-h3up-card bz-h3up-card-fill");
   const sigHead = el("div", "bz-h3up-card-h");
   const sigSub = el("span", "bz-h3up-card-sub", "已替代外部 Sigmas 节点");
   sigHead.append(el("span", "bz-h3up-card-t", "Sigma 调度曲线"), sigSub);
@@ -680,7 +693,7 @@ function attachProPanel(node) {
   sigStack.append(modeSeg, chart.view, customBox, autoBox);
   sigCard.append(sigHead, sigStack);
 
-  // ── 右栏卡 4：采样核心 ──
+  // ── 左栏卡 2：采样核心 ──
   const smpCard = el("section", "bz-h3up-card");
   const smpHead = el("div", "bz-h3up-card-h");
   const syncBadge = el("span", "bz-h3up-card-sub ok", "逐步同步分块 ✓");
@@ -688,7 +701,7 @@ function attachProPanel(node) {
   const smpStack = el("div", "bz-h3up-stack");
 
   const fSampler = makeSelectField("采样器", "采样器");
-  const seedCtrlRow = el("div", "bz-h3up-grid2");
+  const seedCtrlRow = el("div", "bz-h3up-grid-seed");
 
   const seedFld = el("label", "bz-h3up-fld");
   seedFld.append(el("div", "bz-h3up-fld-h", "随机种子"));
@@ -718,7 +731,8 @@ function attachProPanel(node) {
 
   smpStack.append(fSampler.fld, seedCtrlRow);
   smpCard.append(smpHead, smpStack);
-  colR.append(sigCard, smpCard);
+  colL.append(upCard, smpCard);
+  colR.append(sigCard);
 
   // ── 底部通栏：执行管线监控 ──
   const runCard = el("section", "bz-h3up-run");
@@ -744,7 +758,7 @@ function attachProPanel(node) {
   const logLine = el("div", "bz-h3up-log");
   runCard.append(runTop, segBar, logLine);
 
-  wrap.append(head, cols, runCard);
+  wrap.append(head, cols, tileCard, runCard);
 
   let runState = null;
 
@@ -779,28 +793,23 @@ function attachProPanel(node) {
             return p.valid ? (p.skip ? "仅放大" : `${p.values.length - 1}步自定义Sigma`) : "Sigma待修正";
           })()
         : `${widgets.get("步数").value}步自动(${widgets.get("调度器").value})`;
-      const dm = widgets.get("去拖影").value;
       const spOn = widgets.get("空间分块").value === true;
       const tmOn = widgets.get("时间分块").value === true;
       const tileDesc = [
         spOn ? `空间 ${widgets.get("显存预设").value}` : "空间自动",
         tmOn ? `时间 ${snapH3Frames(widgets.get("每块帧数").value)}/${snapH3Frames(widgets.get("重叠帧数").value)}` : "整条时间",
       ].join(" + ");
-      logLine.textContent = `${scale}× 放大 · ${sigDesc} · ${dm === "关闭" ? "去拖影关" : dm} · ${tileDesc}`;
+      logLine.textContent = `${scale}× 放大 · ${sigDesc} · ${tileDesc}`;
     }
     logLine.title = logLine.textContent;
   }
 
   function refresh() {
     upModelPicker.paint();
-    desmearModelPicker.paint();
 
     fScale.inp.value = String(widgets.get("放大倍数").value ?? 1.2);
     fSharp.inp.value = String(widgets.get("潜空间锐化").value ?? 0.1);
     fAudio.inp.value = String(widgets.get("音频重绘强度").value ?? 0);
-    fDesmear.sel.value = String(widgets.get("去拖影").value ?? "关闭");
-    const dmOff = fDesmear.sel.value === "关闭";
-    fDesmearModel.classList.toggle("bz-h3up-dim", dmOff);
 
     const spOn = widgets.get("空间分块").value === true;
     spSwitch.checked = spOn;
@@ -984,7 +993,6 @@ function attachProPanel(node) {
     api.removeEventListener(STATUS_EVENT, onStatus);
     chart.dispose();
     upModelPicker.close();
-    desmearModelPicker.close();
     prevRemoved?.apply(this, args);
   };
 

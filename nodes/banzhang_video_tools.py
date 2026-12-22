@@ -1944,14 +1944,26 @@ class banzhangVideoCombine:
         return ret
 
     def _出片后净化(self):
-        """与「🧹 全能系统净化」共用同一套清理实现（卸载模型 + 清缓存 + VBAR 深度回收）。"""
+        """与「🧹 全能系统净化」共用同一套清理实现（卸载模型 + 清缓存 + 离群 VBAR + 流缓存回收）。
+
+        默认不裁锁页内存与工作集，避免多段出片（如一采→二采）中途误伤主机权重缓存。
+        """
         try:
             import comfy.model_management as 模型管理
             清理前 = 模型管理.get_free_memory()
-            from .banzhang_vram_cleaner import 执行深度清理
-            执行深度清理(True, True)
-            释放 = (模型管理.get_free_memory() - 清理前) / 1024**3
-            print(f"🧹 [视频合并] 出片后自动净化 | 释放显存 {释放:.2f} GB")
+            from .banzhang_vram_cleaner import 执行深度清理, aimdo_enabled
+            执行深度清理(True, True, 裁工作集_=False)
+            清理后 = 模型管理.get_free_memory()
+            释放 = (清理后 - 清理前) / 1024**3
+            剩余显存 = 清理后 / 1024**3
+            aimdo_str = ""
+            try:
+                if aimdo_enabled():
+                    import comfy_aimdo.control as _aimdo_ctl
+                    aimdo_str = f" | AIMDO剩余 {_aimdo_ctl.get_total_vram_usage()/1024**3:.2f} GB"
+            except Exception:
+                pass
+            print(f"🧹 [视频合并] 出片后自动净化 | 释放显存 {释放:.2f} GB | 可用显存 {剩余显存:.2f} GB{aimdo_str}")
         except Exception as e:
             print(f"[视频合并] ⚠️ 自动净化失败（不影响出片）: {e}")
 

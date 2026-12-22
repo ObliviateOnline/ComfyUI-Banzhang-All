@@ -329,10 +329,14 @@ class _Budget:
             else:
                 share = max(PAGE, int(budget * a.max_size / total_max) // PAGE * PAGE)
             previous = self.shares.get(a)
-            self.shares[a] = share
-            a.set_watermark_limit(share)
             # 重新加载会 prioritize 抬回水位；只在水位越界时才降（降水位会同步 CUDA）
             current = a.get_watermark() * PAGE
+            # 弹性模式下消除 1 页（32 MiB）以内的微小抖动自砍，避免每轮因十几 MB 波动同步降水位。
+            if (elastic and previous is not None and 0 < current - share <= PAGE
+                    and free + PAGE >= self.headroom):
+                share = current
+            self.shares[a] = share
+            a.set_watermark_limit(share)
             if current > share:
                 before = a.loaded_size()
                 a.set_watermark(share)

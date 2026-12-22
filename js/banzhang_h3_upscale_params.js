@@ -18,8 +18,7 @@ const NODE_NAME = "BanZhang_MMH3_UpscaleParams";
 
 // 与 BanZhang_MMH3_UpscaleParams.INPUT_TYPES()["required"] 的字典顺序逐字对应。
 // 后端增删控件时，这张表和下面的 LAYOUTS 必须一起改。
-const NEW_NAMES = ["放大模型", "放大倍数", "显存预设", "每块帧数", "重叠帧数", "去拖影", "去拖影模型"];
-const DESMEAR_MODES = ["关闭", "智能去拖影（推荐）", "强力去拖影"];
+const NEW_NAMES = ["放大模型", "放大倍数", "显存预设", "每块帧数", "重叠帧数"];
 const VRAM_PRESETS = ["4 GB", "6 GB", "8 GB", "12 GB", "16 GB", "24 GB"];
 const OLD_MODES = ["按倍数", "目标尺寸", "兆像素"];
 const TAG = "[🎬 H3 终极放大参数]";
@@ -63,36 +62,18 @@ function legacyModelNotes(node) {
         + "如需改用真实放大模型请手动重选"];
 }
 
-function defaultDesmearModel(node) {
-    const w = widgetOf(node, "去拖影模型");
-    const vals = w?.options?.values;
-    return Array.isArray(vals) && vals.length > 0 ? vals[0] : "自动（优先V2）";
-}
-
 /** 把一份老 widgets_values 映射到新控件上；返回给用户看的提示行数组。 */
 export function migrateWidgetValues(node, info) {
     const old = info && info.widgets_values;
     if (!Array.isArray(old)) return [];
-    // 已经是新布局也要查一下老 ⚡ 模型标签（值可能随工程一起存下来了）。
-    if (old.length === NEW_NAMES.length) {
-        const curDesmear = widgetOf(node, "去拖影")?.value;
-        if (!DESMEAR_MODES.includes(curDesmear)) setValue(node, "去拖影", "关闭");
-        return legacyModelNotes(node);
-    }
-    // 2026-12-15 前的 5 项 / 6 项布局：前面位置完全一致，静默补齐新增的「去拖影」「去拖影模型」。
-    if (old.length === 5 || old.length === 6) {
-        if (old.length === 5) setValue(node, "去拖影", "关闭");
-        else {
-            const curDesmear = widgetOf(node, "去拖影")?.value;
-            if (!DESMEAR_MODES.includes(curDesmear)) setValue(node, "去拖影", "关闭");
-        }
-        setValue(node, "去拖影模型", defaultDesmearModel(node));
+    // 5 项新布局或曾含去拖影的 6/7 项布局：前 5 项位置完全一致，直接沿用并检查老 ⚡ 模型标签。
+    if (old.length === NEW_NAMES.length || old.length === 6 || old.length === 7) {
         return legacyModelNotes(node);
     }
     const layout = LAYOUTS[old.length];
     if (!layout) {
         return [`识别不了的 widgets_values 长度 ${old.length}，`
-            + "控件值可能错位，请手动核对本节点的 7 个参数。"];
+            + "控件值可能错位，请手动核对本节点的 5 个参数。"];
     }
     // 双重确认这确实是本节点的旧布局，避免别的原因造成的长度变化被误改。
     if (!OLD_MODES.includes(old[layout.mode])) return [];
@@ -105,8 +86,6 @@ export function migrateWidgetValues(node, info) {
         "显存预设": "24 GB",
         "每块帧数": 73,
         "重叠帧数": 22,
-        "去拖影": "关闭",
-        "去拖影模型": defaultDesmearModel(node),
     };
     for (const [name, value] of Object.entries(FALLBACK)) setValue(node, name, value);
     for (const [name, idx] of Object.entries(layout.map)) setValue(node, name, old[idx]);
